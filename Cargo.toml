@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/pear-core",
+    "crates/pear-audio",
     "crates/pear-app",
 ]
 
@@ -36,6 +37,10 @@ thiserror = "2"
 anyhow = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+
+# Аудіо та DSP
+ringbuf = "0.4"
+rustfft = "6"
 
 # Допоміжні примітиви
 uuid = { version = "1", features = ["v4", "serde"] }
