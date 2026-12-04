@@ -1,0 +1,60 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/pear-core",
+    "crates/pear-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+license = "GPL-3.0-or-later"
+authors = ["pear-rs contributors"]
+
+[workspace.dependencies]
+# Внутрішні крейти workspace
+pear-core = { path = "crates/pear-core" }
+
+# UI (єдина UI-залежність — gpui-kit 0.12.x, бекенд gpui-pre за замовчуванням)
+gpui-kit = "0.12"
+
+# Дата та час (узгоджено з gpui-kit)
+jiff = { version = "1.0", features = ["serde"] }
+
+# Асинхронність та канали
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+flume = "0.11"
+
+# Серіалізація та конфігурація
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1.2"
+
+# Помилки та логування
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+
+# Допоміжні примітиви
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+
+[profile.dev]
+# Оптимізуємо важкі залежності в dev-режимі для плавних 120 FPS під час розробки
+opt-level = 0
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

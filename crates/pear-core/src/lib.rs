@@ -1,0 +1,19 @@
+//! Ядро доменної логіки `pear-rs`: моделі, помилки, стан плеєра, шина подій та конфігурація.
+
+pub mod config;
+pub mod error;
+pub mod events;
+pub mod models;
+pub mod state;
+
+pub use config::{
+    AppConfig, AudioConfig, CONFIG_SCHEMA_VERSION, PluginsConfig, ThemeConfig, ThemeMode,
+};
+pub use error::{CoreError, CoreResult};
+pub use events::{AppCommand, AppEvent, EventBus, ToastLevel};
+pub use models::{
+    Album, AlbumId, AlbumRef, AlbumSummary, AlbumType, Artist, ArtistId, ArtistRef, ArtistSummary,
+    BrowseItem, BrowseSection, LikeStatus, PlaybackQueue, Playlist, PlaylistId, PlaylistSummary,
+    QueueEntry, QueueEntryId, RepeatMode, SearchFilter, SearchResults, Thumbnail, Track, TrackId,
+    format_duration,
+};pub use state::{BufferedRange, PlaybackStatus, PlayerSnapshot, SponsorCategory, SponsorSegment};

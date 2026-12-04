@@ -1,0 +1,194 @@
+use std::sync::{Arc, Mutex};
+
+use flume::{Receiver, Sender};
+use tracing::{debug, trace, warn};
+
+use crate::config::AppConfig;
+use crate::error::{CoreError, CoreResult};
+use crate::models::{LikeStatus, QueueEntry, RepeatMode, Track, TrackId};
+use crate::state::{PlayerSnapshot, SponsorSegment};
+
+/// Рівень важливості toast-сповіщення в інтерфейсі.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToastLevel {
+    Info,
+    Success,
+    Warning,
+    Error,
+}
+
+/// Команди, які надсилають UI, системні хоткеї, SMTC/MPRIS або плагіни до фонового координатора.
+#[derive(Debug, Clone)]
+pub enum AppCommand {
+    Play,
+    Pause,
+    TogglePlayPause,
+    Stop,
+    NextTrack,
+    PreviousTrack,
+    SeekTo { position_ms: u64 },
+    SetVolume(f32),
+    ToggleMute,
+    SetPlaybackSpeed(f32),
+    SetRepeatMode(RepeatMode),
+    CycleRepeatMode,
+    ToggleShuffle,
+    PlayTracks { tracks: Vec<Track>, start_index: usize },
+    EnqueueNext(Track),
+    EnqueueBack(Track),
+    JumpToQueueIndex(usize),
+    RemoveQueueIndex(usize),
+    MoveQueueEntry { from: usize, to: usize },
+    ClearQueue,
+    SetLikeStatus { track_id: TrackId, status: LikeStatus },
+    StartRadio(TrackId),
+    SetPluginEnabled { plugin_id: String, enabled: bool },
+    UpdateConfig(Box<AppConfig>),
+}
+
+/// Події, які розсилаються всім підписникам (GPUI UI, плагіни, SMTC/MPRIS, трей).
+#[derive(Debug, Clone)]
+pub enum AppEvent {
+    PlayerStateChanged(PlayerSnapshot),
+    PlaybackPositionTick { position_ms: u64, duration_ms: u64 },
+    TrackChanged(Option<Track>),
+    QueueChanged {
+        entries: Vec<QueueEntry>,
+        current_index: Option<usize>,
+    },
+    SponsorSegmentsLoaded {
+        track_id: TrackId,
+        segments: Vec<SponsorSegment>,
+    },
+    PluginToggled {
+        plugin_id: String,
+        enabled: bool,
+    },
+    ConfigChanged(Box<AppConfig>),
+    Toast {
+        level: ToastLevel,
+        message: String,
+    },
+}
+
+/// Неблокуюча шина команд і подій на базі `flume`, безпечна для мосту Tokio ↔ GPUI.
+#[derive(Clone)]
+pub struct EventBus {
+    inner: Arc<EventBusInner>,
+}
+
+struct EventBusInner {
+    command_tx: Sender<AppCommand>,
+    event_subscribers: Mutex<Vec<Sender<AppEvent>>>,
+}
+
+impl EventBus {
+    /// Створює нову шину подій і повертає пару `(EventBus, Receiver<AppCommand>)`
+    /// для фонового координатора команд.
+    #[must_use]
+    pub fn new() -> (Self, Receiver<AppCommand>) {
+        let (command_tx, command_rx) = flume::unbounded();
+        let bus = Self {
+            inner: Arc::new(EventBusInner {
+                command_tx,
+                event_subscribers: Mutex::new(Vec::new()),
+            }),
+        };
+        (bus, command_rx)
+    }
+
+    /// Надсилає команду без блокування поточного потоку.
+    pub fn send_command(&self, command: AppCommand) -> CoreResult<()> {
+        trace!(?command, "sending app command");
+        self.inner
+            .command_tx
+            .send(command)
+            .map_err(|_| CoreError::EventBusClosed)
+    }
+
+    /// Реєструє нового підписника на потік подій `AppEvent`.
+    ///
+    /// Повернутий `flume::Receiver` підтримує як синхронний `try_recv()` (для UI),
+    /// так і асинхронний `recv_async()` (для `cx.spawn` та Tokio-задач).
+    #[must_use]
+    pub fn subscribe_events(&self) -> Receiver<AppEvent> {
+        let (tx, rx) = flume::unbounded();
+        let mut subscribers = self
+            .inner
+            .event_subscribers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        subscribers.push(tx);
+        debug!(subscriber_count = subscribers.len(), "registered event subscriber");
+        rx
+    }
+
+    /// Публікує подію всім активним підписникам, автоматично прибираючи закриті канали.
+    pub fn publish_event(&self, event: AppEvent) {
+        trace!(?event, "publishing app event");
+        let mut subscribers = self
+            .inner
+            .event_subscribers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        let before = subscribers.len();
+        subscribers.retain(|tx| tx.send(event.clone()).is_ok());
+        let dropped = before.saturating_sub(subscribers.len());
+        if dropped > 0 {
+            warn!(dropped, remaining = subscribers.len(), "pruned disconnected event subscribers");
+        }
+    }
+
+    /// Кількість активних підписників на події.
+    #[must_use]
+    pub fn subscriber_count(&self) -> usize {
+        self.inner
+            .event_subscribers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_and_fanout_events_deliver_and_prune_disconnected() -> CoreResult<()> {
+        let (bus, cmd_rx) = EventBus::new();
+        let sub_a = bus.subscribe_events();
+        let sub_b = bus.subscribe_events();
+        assert_eq!(bus.subscriber_count(), 2);
+
+        bus.send_command(AppCommand::TogglePlayPause)?;
+        assert!(matches!(cmd_rx.try_recv(), Ok(AppCommand::TogglePlayPause)));
+
+        bus.publish_event(AppEvent::Toast {
+            level: ToastLevel::Info,
+            message: "Ready".to_owned(),
+        });
+        assert!(matches!(
+            sub_a.try_recv(),
+            Ok(AppEvent::Toast {
+                level: ToastLevel::Info,
+                ..
+            })
+        ));
+        assert!(matches!(
+            sub_b.try_recv(),
+            Ok(AppEvent::Toast {
+                level: ToastLevel::Info,
+                ..
+            })
+        ));
+
+        drop(sub_b);
+        bus.publish_event(AppEvent::TrackChanged(None));
+        assert_eq!(bus.subscriber_count(), 1);
+        assert!(matches!(sub_a.try_recv(), Ok(AppEvent::TrackChanged(None))));
+
+        Ok(())
+    }
+}
