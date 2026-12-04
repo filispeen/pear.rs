@@ -247,7 +247,7 @@ impl DspPipeline {
             let base = clamped * in_ch;
             let l = input[base];
             let r = if in_ch > 1 { input[base + 1] } else { l };
-            [l, r];
+            [l, r]
         };
 
         let mut pos = self.resample_phase;
