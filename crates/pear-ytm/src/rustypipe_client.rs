@@ -43,6 +43,12 @@ impl RustyPipeYtmProvider {
             .map_err(|err| YtmError::Client(err.to_string()))?;
         Ok(Self { client })
     }
+
+    /// Повертає внутрішній екземпляр `RustyPipe` для синхронізації сесії авторизації.
+    #[must_use]
+    pub fn inner_client(&self) -> &RustyPipe {
+        &self.client
+    }
 }
 
 impl Default for RustyPipeYtmProvider {

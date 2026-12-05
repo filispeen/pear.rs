@@ -8,10 +8,14 @@ authors.workspace = true
 description = "Native InnerTube YouTube Music API provider for pear-rs backed by rustypipe"
 
 [dependencies]
+jiff.workspace = true
 pear-audio.workspace = true
 pear-core.workspace = true
+pear-storage.workspace = true
+reqwest.workspace = true
 rustypipe.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 

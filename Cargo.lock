@@ -5603,10 +5603,14 @@ dependencies = [
 name = "pear-ytm"
 version = "0.1.0"
 dependencies = [
+ "jiff 1.1.0",
  "pear-audio",
  "pear-core",
+ "pear-storage",
+ "reqwest",
  "rustypipe",
  "serde",
+ "serde_json",
  "thiserror 2.0.21",
  "tokio",
  "tracing",

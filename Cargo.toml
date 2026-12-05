@@ -19,6 +19,7 @@ authors = ["pear-rs contributors"]
 # Внутрішні крейти workspace
 pear-core = { path = "crates/pear-core" }
 pear-audio = { path = "crates/pear-audio" }
+pear-storage = { path = "crates/pear-storage" }
 
 # UI (єдина UI-залежність — gpui-kit 0.12.x, бекенд gpui-pre за замовчуванням)
 gpui-kit = "0.12"
