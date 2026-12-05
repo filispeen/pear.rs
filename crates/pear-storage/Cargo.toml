@@ -19,5 +19,12 @@ thiserror.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+keyring.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+oo7.workspace = true
+tokio.workspace = true
+
 [lints]
 workspace = true

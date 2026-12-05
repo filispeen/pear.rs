@@ -26,6 +26,9 @@ pub enum StorageError {
 
     #[error("некоректні збережені дані: {0}")]
     InvalidData(String),
+
+    #[error("помилка системного сховища секретів: {0}")]
+    Keyring(String),
 }
 
 /// Уніфікований результат операцій `pear-storage`.

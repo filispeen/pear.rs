@@ -263,12 +263,12 @@ fn compute_accent_rgb(img: &DynamicImage) -> [u8; 3] {
             (weighted_g / weight_sum).round().clamp(0.0, 255.0) as u8,
             (weighted_b / weight_sum).round().clamp(0.0, 255.0) as u8,
         ]
-    } else if count > 0 {
-        [
-            (fallback_r / count) as u8,
-            (fallback_g / count) as u8,
-            (fallback_b / count) as u8,
-        ]
+    } else if let (Some(r), Some(g), Some(b)) = (
+        fallback_r.checked_div(count),
+        fallback_g.checked_div(count),
+        fallback_b.checked_div(count),
+    ) {
+        [r as u8, g as u8, b as u8]
     } else {
         [255, 0, 51]
     }

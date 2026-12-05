@@ -54,6 +54,8 @@ symphonia-opus = "0.1"
 rusqlite = { version = "0.43", features = ["bundled"] }
 directories = "6"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+keyring = { version = "3", features = ["apple-native", "windows-native"] }
+oo7 = "0.6"
 
 # Допоміжні примітиви
 uuid = { version = "1", features = ["v4", "serde"] }

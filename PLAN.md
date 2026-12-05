@@ -45,7 +45,7 @@
 ## Етап 3 — `pear-ytm` + `pear-storage` 🔄 У РОБОТІ
 
 - [x] **Крок 3.1 (`step-3.1-storage-db.patch`)**: `rusqlite = "0.43"` (`bundled`, WAL-режим) — міграції БД, кеш метаданих (треки/альбоми/плейлисти), локальні плейлисти, історія, збереження/відновлення черги, дисковий кеш обкладинок (`directories`, `image`).
-- [ ] **Крок 3.2 (`pear-storage`)**: системний keyring (`keyring` / `oo7`) для токенів/cookies без зберігання секретів у відкритому вигляді + завантаження/збереження `config.toml` та імпорт/експорт `settings.json`.
+- [x] **Крок 3.2 (`step-3.2-storage-secrets-config.patch`)**: системний keyring (`keyring` / `oo7`) для токенів/cookies без зберігання секретів у відкритому вигляді + завантаження/збереження `config.toml` та імпорт/експорт `settings.json`.
 - [ ] **Крок 3.3 (`pear-ytm`)**: трейт `YtmProvider`, інтеграція `rustypipe = "0.11"` (Home, Explore, Charts, Moods, Search + suggestions, Album, Playlist, Artist, Radio, Related, Lyrics fallback, резолвер аудіопотоків Opus/AAC із вибором бітрейту).
 - [ ] **Крок 3.4 (`pear-ytm`)**: авторизація (Google OAuth Device Flow + Cookie auth через `pear-storage` keyring) та тонкий модуль `actions.rs` (мутації: like/dislike, керування плейлистами, синхронізація бібліотеки/історії).
 
