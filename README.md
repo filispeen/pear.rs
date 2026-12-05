@@ -28,9 +28,9 @@ pear-rs/
 ├── PLAN.md                     # Поетапна дорожня карта та поточний прогрес
 └── crates/
     ├── pear-core/              # [Готово] Доменні моделі, черга, стан плеєра, EventBus, конфіг
-    ├── pear-audio/             # [У роботі] Lock-free DSP (готово), HTTP Range streaming, Symphonia, CPAL
-    ├── pear-ytm/               # [Етап 3] InnerTube клієнт (rustypipe), авторизація, мутації
-    ├── pear-storage/           # [Етап 3] SQLite кеш, кеш обкладинок, keyring, експорт settings.json
+    ├── pear-audio/             # [Готово] Lock-free DSP, HTTP Range streaming, Symphonia/Opus, CPAL
+    ├── pear-ytm/               # [Готово] InnerTube клієнт (rustypipe), OAuth/Cookie auth, мутації
+    ├── pear-storage/           # [Готово] SQLite (WAL), кеш обкладинок, keyring/oo7, config.toml/JSON
     ├── pear-plugins/           # [Етап 5] Trait PearPlugin, hot-toggle менеджер, 15 вбудованих плагінів
     └── pear-app/               # [Каркас готовий] GPUI Kit 0.12 інтерфейс, навігація, теми, інтеграції ОС
 ```
@@ -64,7 +64,9 @@ RUST_LOG=pear_app=debug,pear_core=debug,pear_audio=debug cargo run -p pear-app
 ## Поточний статус
 
 - **Етап 1 (`pear-core` + каркас `pear-app`)**: повністю завершено.
-- **Етап 2 (`pear-audio`)**: виконано Крок 2.1 (повний lock-free DSP-пайплайн); наступний крок — **Крок 2.2** (HTTP Range streaming + декодер `symphonia 0.6` / `symphonia-opus`).
+- **Етап 2 (`pear-audio`)**: повністю завершено (DSP-пайплайн, HTTP Range streaming, `symphonia 0.6` + `symphonia-opus`, `cpal 0.18`, `AudioEngine`, 20 тестів).
+- **Етап 3 (`pear-storage` + `pear-ytm`)**: повністю завершено (SQLite WAL, кеш обкладинок, `keyring`/`oo7`, `config.toml`/`settings.json`, `rustypipe 0.11`, OAuth/Cookie auth, InnerTube мутації, 18 тестів).
+- **Наступний крок — Етап 4, Крок 4.1**: підключення реального `AppController` (`pear-audio` + `pear-ytm` + `pear-storage`) у `pear-app`, реальне відтворення YouTube Music, `SeekBar` та динамічний акцент з обкладинки.
 
 Детальний чекліст див. у [`PLAN.md`](PLAN.md).
 

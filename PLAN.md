@@ -49,11 +49,13 @@
 - [x] **Крок 3.3 (`step-3.3-ytm-provider.patch`)**: трейт `YtmProvider`, інтеграція `rustypipe = "0.11"` (Home, Explore, Charts, Moods, Search + suggestions, Album, Playlist, Artist, Radio, Related, Lyrics fallback, резолвер аудіопотоків Opus/AAC із вибором бітрейту).
 - [x] **Крок 3.4 (`step-3.4-ytm-auth-actions.patch`)**: авторизація (Google OAuth Device Flow + Cookie auth через `pear-storage` keyring) та тонкий модуль `actions.rs` (мутації: like/dislike, керування плейлистами, синхронізація бібліотеки/історії).
 
+**Перевірено:** `cargo test --workspace` (53 тести: 14 `pear-core`, 20 `pear-audio`, 9 `pear-storage`, 9 `pear-ytm`, 1 `pear-app`) + `cargo clippy --workspace --all-targets` — 0 помилок, 0 попереджень.
+
 ---
 
-## Етап 4 — Інтеграція UI з реальним аудіо, API та ОС ⏳ ЗАПЛАНОВАНО
+## Етап 4 — Інтеграція UI з реальним аудіо, API та ОС 🔄 У РОБОТІ
 
-- [ ] **Крок 4.1**: Заміна `spawn_stage1_coordinator` у `pear-app` на реальний `AppController` (`pear-audio` + `pear-ytm` + `pear-storage`), реальне відтворення YouTube Music, піксельно-точний `SeekBar` із відображенням буферизації та SponsorBlock-маркерів, динамічний акцент з обкладинки.
+- [ ] **Крок 4.1 (НАСТУПНИЙ КРОК)**: Заміна `spawn_stage1_coordinator` у `pear-app` на реальний `AppController` (`pear-audio` + `pear-ytm` + `pear-storage`), реальне відтворення YouTube Music, піксельно-точний `SeekBar` із відображенням буферизації та SponsorBlock-маркерів, динамічний акцент з обкладинки.
 - [ ] **Крок 4.2**: Віртуалізовані списки (`uniform_list` / `gpui-base` virtual list) на 1000+ треків, асинхронний кеш обкладинок у GPUI, повноцінні екрани Home / Explore / Library / Search (інпут із live-підказками) / Album / Playlist / Artist.
 - [ ] **Крок 4.3**: Command Palette (`Ctrl+K` / `Cmd+K`), повна клавіатурна навігація, drag-and-drop у черзі, Mini-Player / Picture-in-Picture вікно, AccessKit-ролі.
 - [ ] **Крок 4.4**: Системні інтеграції ОС — `souvlaki` (Windows SMTC, Linux MPRIS2, macOS Now Playing), системний трей (`tray-icon`), глобальні гарячі клавіші (`global-hotkey`).
