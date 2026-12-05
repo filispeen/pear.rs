@@ -1,4 +1,4 @@
-//! Ядро доменної логіки `pear-rs`: моделі, помилки, стан плеєра, шина подій та конфігурація.
+//! Core domain logic for `pear-rs`: models, errors, player state, event bus, and configuration.
 
 pub mod config;
 pub mod error;

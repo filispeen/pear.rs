@@ -9,7 +9,7 @@ use crate::app::AppShell;
 use crate::router::Route;
 use crate::theme;
 
-/// Кастомний titlebar із браузерною навігацією Back/Forward, тригером пошуку та перемикачем теми.
+/// Custom titlebar with browser-style Back/Forward navigation, search trigger, and theme toggle.
 pub fn render_titlebar(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoElement {
     let can_back = shell.history.can_go_back();
     let can_forward = shell.history.can_go_forward();

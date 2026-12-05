@@ -5,7 +5,7 @@ use directories::ProjectDirs;
 
 use crate::error::{StorageError, StorageResult};
 
-/// Кросплатформні каталоги даних, конфігурації та кешу `pear-rs`.
+/// Cross-platform data, config, and cache directories for `pear-rs`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppPaths {
     pub config_dir: PathBuf,
@@ -14,7 +14,7 @@ pub struct AppPaths {
 }
 
 impl AppPaths {
-    /// Визначає стандартні каталоги ОС (AppData / XDG / Application Support).
+    /// Resolves standard OS directories (AppData / XDG / Application Support).
     pub fn resolve() -> StorageResult<Self> {
         let dirs = ProjectDirs::from("org", "pear-rs", "pear-rs")
             .ok_or(StorageError::UnavailableDirectory)?;
@@ -25,7 +25,7 @@ impl AppPaths {
         })
     }
 
-    /// Створює набір шляхів усередині одного кореневого каталогу (портативний режим або тести).
+    /// Creates all paths under a single root directory (portable mode or tests).
     #[must_use]
     pub fn from_root(root: impl AsRef<Path>) -> Self {
         let base = root.as_ref();
@@ -36,7 +36,7 @@ impl AppPaths {
         }
     }
 
-    /// Створює всі необхідні каталоги на диску, якщо вони ще не існують.
+    /// Creates all required directories on disk if they do not exist yet.
     pub fn ensure_dirs(&self) -> StorageResult<()> {
         fs::create_dir_all(&self.config_dir)?;
         fs::create_dir_all(&self.data_dir)?;
@@ -44,19 +44,19 @@ impl AppPaths {
         Ok(())
     }
 
-    /// Шлях до основної бази даних SQLite.
+    /// Path to the main SQLite database.
     #[must_use]
     pub fn db_path(&self) -> PathBuf {
         self.data_dir.join("pear.db")
     }
 
-    /// Каталог дискового кешу обкладинок.
+    /// Disk cover art cache directory.
     #[must_use]
     pub fn cover_cache_dir(&self) -> PathBuf {
         self.cache_dir.join("covers")
     }
 
-    /// Шлях до основного файлу конфігурації `config.toml`.
+    /// Path to the main `config.toml` configuration file.
     #[must_use]
     pub fn config_file_path(&self) -> PathBuf {
         self.config_dir.join("config.toml")

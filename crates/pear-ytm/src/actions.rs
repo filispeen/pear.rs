@@ -14,7 +14,7 @@ const INNERTUBE_BASE_URL: &str = "https://music.youtube.com/youtubei/v1";
 const WEB_REMIX_CLIENT_NAME: &str = "WEB_REMIX";
 const WEB_REMIX_CLIENT_VERSION: &str = "1.20250310.01.00";
 
-/// Рівень приватності створюваного плейлиста YouTube Music.
+/// Privacy level for a newly created YouTube Music playlist.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum PlaylistPrivacy {
@@ -35,7 +35,7 @@ impl PlaylistPrivacy {
     }
 }
 
-/// Знімок синхронізованої бібліотеки та історії YouTube Music.
+/// Snapshot of synced YouTube Music library and playback history.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LibrarySnapshot {
     pub liked_tracks: Vec<Track>,
@@ -43,16 +43,16 @@ pub struct LibrarySnapshot {
     pub history: Vec<Track>,
 }
 
-/// Контракт авторизованих мутацій і синхронізації бібліотеки YouTube Music.
+/// Contract for authenticated YouTube Music mutations and library sync.
 pub trait YtmActions: Send + Sync {
-    /// Встановлює оцінку треку (`Like` / `Dislike` / `Indifferent`).
+    /// Sets a track rating (`Like` / `Dislike` / `Indifferent`).
     fn set_like_status<'a>(
         &'a self,
         track_id: &'a TrackId,
         status: LikeStatus,
     ) -> YtmFuture<'a, ()>;
 
-    /// Створює новий плейлист у бібліотеці YouTube Music.
+    /// Creates a new playlist in the YouTube Music library.
     fn create_playlist<'a>(
         &'a self,
         title: &'a str,
@@ -61,14 +61,14 @@ pub trait YtmActions: Send + Sync {
         track_ids: &'a [TrackId],
     ) -> YtmFuture<'a, PlaylistId>;
 
-    /// Додає треки до існуючого плейлиста YouTube Music.
+    /// Adds tracks to an existing YouTube Music playlist.
     fn add_tracks_to_playlist<'a>(
         &'a self,
         playlist_id: &'a PlaylistId,
         track_ids: &'a [TrackId],
     ) -> YtmFuture<'a, ()>;
 
-    /// Видаляє трек із плейлиста YouTube Music (вимагає `playlist_set_video_id`).
+    /// Removes a track from a YouTube Music playlist (requires `playlist_set_video_id`).
     fn remove_track_from_playlist<'a>(
         &'a self,
         playlist_id: &'a PlaylistId,
@@ -76,23 +76,23 @@ pub trait YtmActions: Send + Sync {
         set_video_id: &'a str,
     ) -> YtmFuture<'a, ()>;
 
-    /// Видаляє плейлист користувача в YouTube Music.
+    /// Deletes a user playlist in YouTube Music.
     fn delete_playlist<'a>(&'a self, playlist_id: &'a PlaylistId) -> YtmFuture<'a, ()>;
 
-    /// Синхронізує вподобані треки (`FEmusic_liked_videos`).
+    /// Syncs liked tracks (`FEmusic_liked_videos`).
     fn sync_liked_songs(&self) -> YtmFuture<'_, Vec<Track>>;
 
-    /// Синхронізує плейлисти бібліотеки (`FEmusic_liked_playlists`).
+    /// Syncs library playlists (`FEmusic_liked_playlists`).
     fn sync_library_playlists(&self) -> YtmFuture<'_, Vec<PlaylistSummary>>;
 
-    /// Синхронізує історію прослуховувань (`FEmusic_history`).
+    /// Syncs listening history (`FEmusic_history`).
     fn sync_history(&self) -> YtmFuture<'_, Vec<Track>>;
 
-    /// Повна синхронізація бібліотеки та історії.
+    /// Full library and listening history sync.
     fn sync_library(&self) -> YtmFuture<'_, LibrarySnapshot>;
 }
 
-/// Тонкий клієнт авторизованих InnerTube `WEB_REMIX` мутацій поверх `reqwest` + `YtmAuthManager`.
+/// Thin client for authenticated InnerTube `WEB_REMIX` mutations over `reqwest` and `YtmAuthManager`.
 #[derive(Clone)]
 pub struct InnerTubeActionsClient {
     auth: YtmAuthManager,
@@ -110,7 +110,7 @@ impl InnerTubeActionsClient {
         }
     }
 
-    /// Перевизначає базовий URL InnerTube API (корисно для локальних тестів).
+    /// Overrides the InnerTube API base URL (useful for local tests).
     #[must_use]
     pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
         self.base_url = base_url.into().trim_end_matches('/').to_owned();
@@ -125,7 +125,7 @@ impl InnerTubeActionsClient {
 
         let url = format!("{}/{endpoint}?prettyPrint=false", self.base_url);
         let auth_header = creds.authorization_header(YTM_ORIGIN);
-        debug!(endpoint, "надсилаю авторизований запит InnerTube");
+        debug!(endpoint, "sending authenticated InnerTube request");
 
         let resp = self
             .http
@@ -148,7 +148,7 @@ impl InnerTubeActionsClient {
         }
         if !status.is_success() {
             return Err(YtmError::Client(format!(
-                "InnerTube {endpoint} повернув HTTP {status}"
+                "InnerTube {endpoint} returned HTTP {status}"
             )));
         }
         resp.json::<Value>()
@@ -190,7 +190,7 @@ impl YtmActions for InnerTubeActionsClient {
         Box::pin(async move {
             if title.is_empty() {
                 return Err(YtmError::InvalidQuery(
-                    "назва плейлиста не може бути порожньою".to_owned(),
+                    "playlist title cannot be empty".to_owned(),
                 ));
             }
             let mut payload = json!({
@@ -208,7 +208,7 @@ impl YtmActions for InnerTubeActionsClient {
                 .get("playlistId")
                 .and_then(Value::as_str)
                 .ok_or_else(|| {
-                    YtmError::Client("відповідь playlist/create не містить playlistId".to_owned())
+                    YtmError::Client("playlist/create response does not contain playlistId".to_owned())
                 })?;
             Ok(PlaylistId::new(playlist_id))
         })
@@ -255,7 +255,7 @@ impl YtmActions for InnerTubeActionsClient {
         Box::pin(async move {
             if set_video_id.trim().is_empty() {
                 return Err(YtmError::InvalidQuery(
-                    "для видалення треку з плейлиста потрібен setVideoId".to_owned(),
+                    "setVideoId is required to remove a track from a playlist".to_owned(),
                 ));
             }
             let _ = self

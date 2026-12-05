@@ -1,6 +1,6 @@
 use pear_core::{AlbumId, ArtistId, PlaylistId};
 
-/// Маршрут поточного екрана застосунку.
+/// Route of the active application screen.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Route {
     Home,
@@ -15,7 +15,7 @@ pub enum Route {
 }
 
 impl Route {
-    /// Заголовок сторінки для titlebar / хлібних крихт.
+    /// Page title for the titlebar and breadcrumbs.
     #[must_use]
     pub const fn title(&self) -> &'static str {
         match self {
@@ -32,7 +32,7 @@ impl Route {
     }
 }
 
-/// Браузерна історія навігації зі стеком Back / Forward.
+/// Browser-style navigation history with Back and Forward stacks.
 #[derive(Debug, Clone)]
 pub struct NavigationHistory {
     entries: Vec<Route>,
@@ -41,7 +41,7 @@ pub struct NavigationHistory {
 }
 
 impl NavigationHistory {
-    /// Створює історію навігації з початковим маршрутом.
+    /// Creates a navigation history with an initial route.
     #[must_use]
     pub fn new(initial: Route) -> Self {
         Self {
@@ -51,26 +51,26 @@ impl NavigationHistory {
         }
     }
 
-    /// Поточний активний маршрут.
+    /// Currently active route.
     #[must_use]
     pub fn current(&self) -> &Route {
         self.entries.get(self.cursor).unwrap_or(&Route::Home)
     }
 
-    /// Чи можливий перехід назад (Back).
+    /// Whether navigating back is possible.
     #[must_use]
     pub const fn can_go_back(&self) -> bool {
         self.cursor > 0
     }
 
-    /// Чи можливий перехід уперед (Forward).
+    /// Whether navigating forward is possible.
     #[must_use]
     pub fn can_go_forward(&self) -> bool {
         self.cursor + 1 < self.entries.len()
     }
 
-    /// Переходить на новий маршрут, відкидаючи forward-гілку.
-    /// Повертає `true`, якщо маршрут реально змінився.
+    /// Navigates to a new route, discarding the forward branch.
+    /// Returns `true` if the route actually changed.
     pub fn navigate(&mut self, route: Route) -> bool {
         if self.current() == &route {
             return false;
@@ -89,7 +89,7 @@ impl NavigationHistory {
         true
     }
 
-    /// Крок назад в історії навігації.
+    /// Steps back in navigation history.
     pub fn go_back(&mut self) -> bool {
         if !self.can_go_back() {
             return false;
@@ -98,7 +98,7 @@ impl NavigationHistory {
         true
     }
 
-    /// Крок уперед в історії навігації.
+    /// Steps forward in navigation history.
     pub fn go_forward(&mut self) -> bool {
         if !self.can_go_forward() {
             return false;
@@ -119,7 +119,7 @@ mod tests {
         assert!(!history.can_go_back());
         assert!(!history.can_go_forward());
 
-        // Повторний перехід на той самий маршрут ігнорується.
+        // Navigating to the same route again is ignored.
         assert!(!history.navigate(Route::Home));
 
         assert!(history.navigate(Route::Explore));
@@ -131,7 +131,7 @@ mod tests {
         assert_eq!(history.current(), &Route::Explore);
         assert!(history.can_go_forward());
 
-        // Перехід на нову гілку очищує forward-історію.
+        // Navigating to a new branch clears forward history.
         assert!(history.navigate(Route::Plugins));
         assert_eq!(history.current(), &Route::Plugins);
         assert!(!history.can_go_forward());

@@ -1,35 +1,35 @@
 use thiserror::Error;
 
-/// Помилки підсистеми локального сховища, SQLite та дискового кешу.
+/// Errors for the local storage, SQLite, and disk cache subsystem.
 #[derive(Debug, Error)]
 pub enum StorageError {
-    #[error("помилка SQLite: {0}")]
+    #[error("SQLite error: {0}")]
     Sqlite(#[from] rusqlite::Error),
 
-    #[error("помилка файлової системи: {0}")]
+    #[error("filesystem error: {0}")]
     Io(#[from] std::io::Error),
 
-    #[error("помилка серіалізації JSON: {0}")]
+    #[error("JSON serialization error: {0}")]
     Json(#[from] serde_json::Error),
 
-    #[error("помилка обробки зображення обкладинки: {0}")]
+    #[error("cover image processing error: {0}")]
     Image(#[from] image::ImageError),
 
-    #[error("помилка доменної моделі: {0}")]
+    #[error("domain model error: {0}")]
     Core(#[from] pear_core::CoreError),
 
-    #[error("не вдалося визначити системні каталоги застосунку")]
+    #[error("failed to determine application system directories")]
     UnavailableDirectory,
 
-    #[error("об'єкт сховища не знайдено: {0}")]
+    #[error("storage item not found: {0}")]
     NotFound(String),
 
-    #[error("некоректні збережені дані: {0}")]
+    #[error("invalid stored data: {0}")]
     InvalidData(String),
 
-    #[error("помилка системного сховища секретів: {0}")]
+    #[error("system secret store error: {0}")]
     Keyring(String),
 }
 
-/// Уніфікований результат операцій `pear-storage`.
+/// Unified result type for `pear-storage` operations.
 pub type StorageResult<T> = Result<T, StorageError>;

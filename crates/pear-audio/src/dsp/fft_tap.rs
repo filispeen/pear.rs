@@ -6,10 +6,10 @@ use ringbuf::{HeapCons, HeapProd, HeapRb};
 use rustfft::num_complex::Complex;
 use rustfft::{Fft, FftPlanner};
 
-/// Розмір вікна FFT (степінь двійки для максимальної швидкодії SIMD).
+/// FFT window size (power of two for SIMD efficiency).
 pub const FFT_SIZE: usize = 1024;
 
-/// Lock-free продюсер у гарячому DSP-ланцюгу, що передає моно-мікс до візуалізатора.
+/// Lock-free producer in the hot DSP chain that feeds a mono mix to the visualizer.
 pub struct FftTapProducer {
     producer: HeapProd<f32>,
     enabled: bool,
@@ -25,8 +25,8 @@ impl FftTapProducer {
         self.enabled
     }
 
-    /// Неблокуюче копіює моно-зведення поточного PCM-блоку в кільцевий буфер FFT.
-    /// Якщо візуалізатор не встигає читати, зайві семпли просто пропускаються без блокування аудіо.
+    /// Copies a mono downmix of the current PCM block into the FFT ring buffer without blocking.
+    /// If the visualizer falls behind, excess samples are dropped without blocking audio.
     pub fn tap_interleaved(&mut self, samples: &[f32], channels: usize) {
         if !self.enabled || channels == 0 {
             return;
@@ -42,7 +42,7 @@ impl FftTapProducer {
     }
 }
 
-/// Споживач FFT-потоку для UI-візуалізатора (працює поза real-time audio thread).
+/// FFT stream consumer for the UI visualizer (runs off the real-time audio thread).
 pub struct SpectrumAnalyzer {
     consumer: HeapCons<f32>,
     fft: Arc<dyn Fft<f32>>,
@@ -71,11 +71,11 @@ impl SpectrumAnalyzer {
         }
     }
 
-    /// Зчитує нові семпли, обчислює FFT і повертає згладжені логарифмічні стовпчики в `0.0..=1.0`.
+    /// Reads new samples, computes the FFT, and returns smoothed logarithmic bars in `0.0..=1.0`.
     pub fn update_spectrum(&mut self) -> &[f32] {
         let available = self.consumer.occupied_len();
         if available > 0 {
-            // Якщо накопичилося більше за FFT_SIZE — пропускаємо застарілі семпли.
+            // If more than FFT_SIZE samples accumulated, skip stale samples.
             let skip = available.saturating_sub(FFT_SIZE);
             if skip > 0 {
                 self.consumer.skip(skip);
@@ -99,7 +99,7 @@ impl SpectrumAnalyzer {
         let norm = (FFT_SIZE as f32) * 0.5;
 
         for bar_idx in 0..bars {
-            // Логарифмічний розподіл частот для музичного спектра.
+            // Logarithmic frequency spacing for a musical spectrum.
             let t0 = (bar_idx as f32) / (bars as f32);
             let t1 = ((bar_idx + 1) as f32) / (bars as f32);
             let start = ((half as f32).powf(t0) as usize).clamp(1, half - 1);
@@ -117,7 +117,7 @@ impl SpectrumAnalyzer {
             };
             let normalized = ((db + 65.0) / 65.0).clamp(0.0, 1.0);
 
-            // Плавна атака та загасання для 120 FPS візуалізатора.
+            // Smooth attack and decay for a 120 FPS visualizer.
             let prev = self.smoothed_bins[bar_idx];
             self.smoothed_bins[bar_idx] = if normalized > prev {
                 prev * 0.35 + normalized * 0.65
@@ -130,7 +130,7 @@ impl SpectrumAnalyzer {
     }
 }
 
-/// Створює lock-free пару `(FftTapProducer, SpectrumAnalyzer)`.
+/// Creates a lock-free `(FftTapProducer, SpectrumAnalyzer)` pair.
 #[must_use]
 pub fn create_fft_tap(bar_count: usize) -> (FftTapProducer, SpectrumAnalyzer) {
     let rb = HeapRb::<f32>::new(FFT_SIZE * 4);

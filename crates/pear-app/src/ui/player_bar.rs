@@ -12,7 +12,7 @@ use pear_core::{AppCommand, LikeStatus, RepeatMode, format_duration};
 
 use crate::app::{AppShell, RightPanelTab};
 
-/// Нижня панель плеєра з метаданими, транспортом, таймлайном, гучністю та перемикачами правої панелі.
+/// Bottom player bar with metadata, transport controls, timeline, volume, and right-panel toggles.
 pub fn render_player_bar(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoElement {
     let snap = &shell.snapshot;
     let has_track = snap.current_track.is_some();
@@ -62,7 +62,7 @@ pub fn render_player_bar(shell: &AppShell, cx: &mut Context<AppShell>) -> impl I
         .bg(cx.theme().sidebar)
         .border_t_1()
         .border_color(cx.theme().border)
-        // Ліва секція: обкладинка + назва/виконавець + Like/Dislike
+        // Left section: cover art, title/artist, and Like/Dislike
         .child(
             h_flex()
                 .w(px(300.0))
@@ -157,7 +157,7 @@ pub fn render_player_bar(shell: &AppShell, cx: &mut Context<AppShell>) -> impl I
                         }),
                 ),
         )
-        // Центральна секція: транспортні кнопки + таймлайн
+        // Center section: transport controls and timeline
         .child(
             v_flex()
                 .flex_1()
@@ -295,7 +295,7 @@ pub fn render_player_bar(shell: &AppShell, cx: &mut Context<AppShell>) -> impl I
                         ),
                 ),
         )
-        // Права секція: гучність + кнопки правої панелі (Queue / Lyrics / Related)
+        // Right section: volume and right-panel toggles (Queue / Lyrics / Related)
         .child(
             h_flex()
                 .w(px(280.0))

@@ -3,23 +3,23 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{YtmError, YtmResult};
 
-/// Бажана якість аудіопотоку при виборі серед доступних форматів YouTube Music.
+/// Preferred audio stream quality when choosing among available YouTube Music formats.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AudioQuality {
-    /// Економія трафіку (~48–64 кбіт/с).
+    /// Data saver (~48 to 64 kbps).
     Low,
-    /// Збалансована якість (~128 кбіт/с).
+    /// Balanced quality (~128 kbps).
     Normal,
-    /// Висока якість (~160 кбіт/с Opus або ~128–192 кбіт/с AAC).
+    /// High quality (~160 kbps Opus or ~128 to 192 kbps AAC).
     #[default]
     High,
-    /// Максимально доступний бітрейт (пріоритет Opus).
+    /// Highest available bitrate (preferring Opus).
     Best,
 }
 
 impl AudioQuality {
-    /// Цільовий верхній бітрейт у біт/с (`None` = без обмеження, беремо максимум).
+    /// Target upper bitrate in bps (`None` means unlimited, picking the maximum).
     #[must_use]
     pub const fn target_max_bitrate(self) -> Option<u32> {
         match self {
@@ -31,7 +31,7 @@ impl AudioQuality {
     }
 }
 
-/// Незалежний від клієнта опис кандидата аудіопотоку для алгоритму відбору.
+/// Client-agnostic description of a candidate audio stream for selection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamCandidate {
     pub url: String,
@@ -63,7 +63,7 @@ impl StreamCandidate {
     }
 }
 
-/// Обраний готовий аудіопотік YouTube Music для передачі в `pear-audio`.
+/// Selected ready-to-play YouTube Music audio stream for `pear-audio`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolvedAudioStream {
     pub url: String,
@@ -75,7 +75,7 @@ pub struct ResolvedAudioStream {
 }
 
 impl ResolvedAudioStream {
-    /// Конвертує результат у `pear_audio::ResolvedStreamUrl` для `HttpRangeStream`.
+    /// Converts the result into `pear_audio::ResolvedStreamUrl` for `HttpRangeStream`.
     #[must_use]
     pub fn into_audio_resolved(self) -> ResolvedStreamUrl {
         ResolvedStreamUrl {
@@ -86,11 +86,11 @@ impl ResolvedAudioStream {
     }
 }
 
-/// Обирає найкращий аудіопотік без DRM (Opus/AAC) згідно з бажаною якістю.
+/// Selects the best DRM-free audio stream (Opus/AAC) for the requested quality.
 ///
-/// Пріоритет: чистий Opus (найкраща якість на біт і 100% pure-Rust `symphonia-opus`),
-/// резерв — AAC (`audio/mp4`). У межах ліміту `AudioQuality` обирається найвищий бітрейт;
-/// якщо всі потоки вищі за ліміт — найближчий до нього знизу.
+/// Prefers pure Opus (best quality per bit and 100% pure-Rust `symphonia-opus`),
+/// with AAC (`audio/mp4`) as fallback. Picks the highest bitrate within the `AudioQuality` cap;
+/// if all streams exceed the cap, picks the closest one below or nearest to it.
 pub fn select_best_audio_stream(
     candidates: &[StreamCandidate],
     quality: AudioQuality,

@@ -10,10 +10,10 @@ use tracing::{debug, info, warn};
 
 use crate::error::{AudioError, AudioResult};
 
-/// Мінімальна ємність кільцевого буфера виводу у семплах.
+/// Minimum output ring buffer capacity in samples.
 const MIN_RING_SAMPLES: usize = 4_096;
 
-/// Опис доступного аудіопристрою виводу.
+/// Description of an available audio output device.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioOutputDevice {
     pub id: String,
@@ -21,17 +21,17 @@ pub struct AudioOutputDevice {
     pub is_default: bool,
 }
 
-/// Активний формат аудіовиводу.
+/// Active audio output format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OutputFormat {
     pub sample_rate: u32,
-    /// Кількість каналів DSP-пайплайну (1 або 2).
+    /// Channel count of the DSP pipeline (1 or 2).
     pub channels: u16,
-    /// Фактична кількість каналів апаратного пристрою (може бути 6/8 для 5.1/7.1).
+    /// Actual hardware channel count (may be 6 or 8 for 5.1/7.1).
     pub device_channels: u16,
 }
 
-/// Повертає список доступних пристроїв виводу аудіо в ОС.
+/// Lists available OS audio output devices.
 pub fn list_output_devices() -> AudioResult<Vec<AudioOutputDevice>> {
     let host = cpal::default_host();
     let default_id = host.default_output_device().and_then(|dev| dev.id().ok());
@@ -58,7 +58,7 @@ pub fn list_output_devices() -> AudioResult<Vec<AudioOutputDevice>> {
     Ok(list)
 }
 
-/// Абстракція виводу PCM для `AudioEngine` (реальний CPAL або headless mock у тестах).
+/// PCM output abstraction for `AudioEngine` (real CPAL or headless mock in tests).
 pub trait AudioSink {
     fn format(&self) -> OutputFormat;
     fn active_device_id(&self) -> Option<String>;
@@ -73,7 +73,7 @@ pub trait AudioSink {
     fn take_stream_error(&self) -> Option<String>;
 }
 
-/// Lock-free атомарний стан, спільний між worker-потоком та real-time callback CPAL.
+/// Lock-free atomic state shared between the worker thread and the real-time CPAL callback.
 struct CallbackState {
     playing: AtomicBool,
     flush_epoch: AtomicU64,
@@ -92,9 +92,9 @@ impl CallbackState {
     }
 }
 
-/// Real-time вивід аудіо через CPAL із lock-free кільцевим буфером `HeapRb<f32>`.
+/// Real-time audio output via CPAL with a lock-free `HeapRb<f32>` ring buffer.
 ///
-/// У аудіо-callback немає жодних алокацій, mutex-локів або системних викликів.
+/// The audio callback performs zero allocations, mutex locks, or syscalls.
 pub struct CpalAudioOutput {
     _stream: Stream,
     producer: HeapProd<f32>,
@@ -106,7 +106,7 @@ pub struct CpalAudioOutput {
 }
 
 impl CpalAudioOutput {
-    /// Відкриває пристрій виводу (`None` = системний за замовчуванням) та запускає callback.
+    /// Opens the output device (`None` uses the system default) and starts the callback.
     pub fn open(device_id: Option<&str>, buffer_ms: u32) -> AudioResult<Self> {
         let device = resolve_output_device(device_id)?;
         let resolved_id = device.id().ok().map(|id| id.to_string());
@@ -123,7 +123,7 @@ impl CpalAudioOutput {
         let device_channels = supported.channels();
         if sample_rate == 0 || device_channels == 0 {
             return Err(AudioError::OutputDevice(
-                "пристрій виводу повідомив некоректний формат (0 Гц або 0 каналів)".to_owned(),
+                "output device reported an invalid format (0 Hz or 0 channels)".to_owned(),
             ));
         }
 
@@ -155,14 +155,14 @@ impl CpalAudioOutput {
         )?;
         stream
             .play()
-            .map_err(|err| AudioError::OutputDevice(format!("не вдалося запустити потік: {err}")))?;
+            .map_err(|err| AudioError::OutputDevice(format!("failed to start stream: {err}")))?;
 
         info!(
             device = %device_name,
             ?format,
             ?sample_format,
             ring_samples,
-            "відкрито real-time аудіовивід CPAL"
+            "opened real-time CPAL audio output"
         );
 
         Ok(Self {
@@ -212,7 +212,7 @@ impl AudioSink for CpalAudioOutput {
         replacement.set_playing(was_playing);
         let next_format = replacement.format;
         *self = replacement;
-        debug!(?next_format, ?device_id, "перемкнуто аудіопристрій виводу на льоту");
+        debug!(?next_format, ?device_id, "switched audio output device on the fly");
         Ok(next_format)
     }
 
@@ -233,7 +233,7 @@ fn resolve_output_device(device_id: Option<&str>) -> AudioResult<Device> {
     let host = cpal::default_host();
     let Some(requested) = device_id.map(str::trim).filter(|s| !s.is_empty()) else {
         return host.default_output_device().ok_or_else(|| {
-            AudioError::OutputDevice("системний аудіопристрій виводу не знайдено".to_owned())
+            AudioError::OutputDevice("default system audio output device not found".to_owned())
         });
     };
 
@@ -254,7 +254,7 @@ fn resolve_output_device(device_id: Option<&str>) -> AudioResult<Device> {
     }
 
     Err(AudioError::OutputDevice(format!(
-        "аудіопристрій виводу '{requested}' не знайдено"
+        "audio output device '{requested}' not found"
     )))
 }
 
@@ -305,7 +305,7 @@ fn build_stream_for_format(
             build_typed_stream::<u64>(device, config, format, consumer, shared, error_tx)
         }
         other => Err(AudioError::OutputDevice(format!(
-            "непідтримуваний формат семплів пристрою: {other:?}"
+            "unsupported device sample format: {other:?}"
         ))),
     }
 }
@@ -326,7 +326,7 @@ where
     let device_ch = usize::from(format.device_channels);
 
     let err_fn = move |err: cpal::Error| {
-        warn!("помилка потоку CPAL: {err}");
+        warn!("CPAL stream error: {err}");
         let _ = error_tx.try_send(err.to_string());
     };
 
@@ -346,11 +346,11 @@ where
             err_fn,
             None,
         )
-        .map_err(|err| AudioError::OutputDevice(format!("не вдалося створити потік CPAL: {err}")))
+        .map_err(|err| AudioError::OutputDevice(format!("failed to build CPAL stream: {err}")))
 }
 
-/// Real-time функція заповнення буфера CPAL:
-/// 0 алокацій пам'яті, 0 mutex-локів, 0 системних викликів.
+/// Real-time CPAL buffer fill function:
+/// 0 memory allocations, 0 mutex locks, 0 syscalls.
 #[inline]
 fn fill_output_buffer<T>(
     data: &mut [T],
@@ -410,8 +410,8 @@ fn fill_output_buffer<T>(
     }
 }
 
-/// Програмний headless-вивід для детермінованого тестування `AudioEngine`
-/// без залежності від апаратного аудіодрайвера.
+/// Software headless output for deterministic `AudioEngine` testing
+/// without depending on a hardware audio driver.
 pub struct NullAudioSink {
     format: OutputFormat,
     device_id: Option<String>,
@@ -422,7 +422,7 @@ pub struct NullAudioSink {
 }
 
 impl NullAudioSink {
-    /// Створює headless-вивід із заданою частотою дискретизації та кількістю каналів.
+    /// Creates a headless output with the given sample rate and channel count.
     #[must_use]
     pub fn new(sample_rate: u32, channels: u16) -> Self {
         let ch = channels.clamp(1, 2);
@@ -440,7 +440,7 @@ impl NullAudioSink {
         }
     }
 
-    /// Вмикає запис усіх виведених семплів у спільний буфер для перевірки в тестах.
+    /// Enables capturing all output samples into a shared buffer for test assertions.
     #[must_use]
     pub fn with_capture(mut self, target: Arc<std::sync::Mutex<Vec<f32>>>) -> Self {
         self.captured = Some(target);
@@ -522,13 +522,13 @@ mod tests {
 
         let _ = prod.push_slice(&[0.25, -0.25, 0.5, -0.5]);
 
-        // На паузі вихід заповнюється тишею, а буфер не спорожнюється.
+        // While paused, output is filled with silence and the buffer is not drained.
         let mut out = [9.0_f32; 4];
         fill_output_buffer(&mut out, &mut cons, &shared, &mut epoch, 2, 2);
         assert_eq!(out, [0.0, 0.0, 0.0, 0.0]);
         assert_eq!(cons.occupied_len(), 4);
 
-        // Увімкнення відтворення на 4-канальному пристрої: L/R грають, додаткові канали = 0.
+        // Playing on a 4-channel device: L/R play, extra channels stay 0.
         shared.playing.store(true, Ordering::Release);
         let mut quad = [0.0_f32; 8];
         fill_output_buffer(&mut quad, &mut cons, &shared, &mut epoch, 2, 4);
@@ -536,13 +536,13 @@ mod tests {
         assert_eq!(shared.frames_played.load(Ordering::Relaxed), 2);
         assert_eq!(shared.underrun_count.load(Ordering::Relaxed), 0);
 
-        // Порожній буфер при активному відтворенні фіксує underrun і видає тишу.
+        // An empty buffer during active playback records an underrun and outputs silence.
         let mut dry = [1.0_f32; 4];
         fill_output_buffer(&mut dry, &mut cons, &shared, &mut epoch, 2, 2);
         assert_eq!(dry, [0.0, 0.0, 0.0, 0.0]);
         assert_eq!(shared.underrun_count.load(Ordering::Relaxed), 1);
 
-        // Lock-free flush миттєво очищує накопичені семпли.
+        // Lock-free flush immediately clears buffered samples.
         let _ = prod.push_slice(&[0.8, 0.8, 0.8, 0.8]);
         shared.flush_epoch.fetch_add(1, Ordering::AcqRel);
         let mut after_flush = [1.0_f32; 4];

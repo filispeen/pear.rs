@@ -1,63 +1,77 @@
-# AGENTS.md — Інженерні правила для `pear-rs`
+# AGENTS.md: Engineering rules for `pear-rs`
 
-Цей файл описує жорсткі технічні обмеження, перевірені API-патерни та формат парної розробки в репозиторії `pear-rs`. Дотримуйтесь їх у кожній зміні.
+This file defines the technical constraints, verified API patterns, pair-development workflow, and writing style rules for the `pear-rs` repository. Follow them in every change.
 
----
+## 1. Architectural constraints
 
-## 1. Жорсткі архітектурні обмеження
+1. Toolchain and lints:
+   - Rust `1.92+`, Edition 2024, Cargo `resolver = "3"`.
+   - `[workspace.lints]` forbids `unsafe_code = "deny"`, `clippy::unwrap_used = "deny"`, and `clippy::expect_used = "deny"`.
+   - Error handling: `thiserror` in library crates (`pear-core`, `pear-audio`, `pear-ytm`, `pear-storage`, `pear-plugins`), `anyhow` in `pear-app`.
+   - Logging: `tracing` and `tracing-subscriber` (`RUST_LOG`).
+   - Cargo `1.100+` warns on `unused_dependencies` and `unused_workspace_dependencies` by default. Add a dependency to `Cargo.toml` only in the step where it is actually imported.
 
-1. **Тулчейн та лінти**:
-   - Rust `1.92+`, **Edition 2024**, Cargo `resolver = "3"`.
-   - У `[workspace.lints]` заборонено: `unsafe_code = "deny"`, `clippy::unwrap_used = "deny"`, `clippy::expect_used = "deny"`.
-   - Помилки: `thiserror` у бібліотечних крейтах (`pear-core`, `pear-audio`, `pear-ytm`, `pear-storage`, `pear-plugins`), `anyhow` у `pear-app`.
-   - Логування: `tracing` + `tracing-subscriber` (`RUST_LOG`).
-   - Cargo `1.100+` видає попередження `unused_dependencies` / `unused_workspace_dependencies` за замовчуванням: **додавайте залежність у `Cargo.toml` лише в тому кроці, де вона реально імпортується**.
+2. UI framework (`gpui-kit 0.12.x`):
+   - The only UI dependency is `gpui-kit = "0.12"` (default `gpui-pre` backend). Never add `gpui` as a separate dependency.
+   - Initialization: call `gpui_kit::application().with_assets(gpui_kit::assets::AllAssets).run(...)` and run `gpui_kit::init(cx)` before opening windows.
+   - Window creation: use `gpui_kit::open_window(options, cx, ...)` (wraps the view in `Root` automatically) with `TitleBar::window_options()`.
+   - Themes: use `Theme::change(UiThemeMode::Dark | Light, None, cx)`, `Theme::sync_system_appearance(None, cx)`, and `Theme::update(cx, |theme| { ... })` (public theme structs are `#[non_exhaustive]`).
+   - Date and time: use `jiff = "1.0"` only (never add `chrono`).
+   - No blocking operations (network, disk I/O, SQLite, audio decoding) on the main GPUI UI thread. Run all blocking work on the background `tokio` runtime and communicate through `EventBus` (`flume`) with `cx.spawn` and `this.update(cx, ...)`.
 
-2. **UI-фреймворк (`gpui-kit 0.12.x`)**:
-   - **Єдина** UI-залежність — `gpui-kit = "0.12"` (дефолтний бекенд `gpui-pre`). **Ніколи** не додавайте `gpui` окремою залежністю.
-   - Ініціалізація: `gpui_kit::application().with_assets(gpui_kit::assets::AllAssets).run(...)` → `gpui_kit::init(cx)` до відкриття вікон.
-   - Створення вікна: `gpui_kit::open_window(options, cx, ...)` (автоматично обгортає view у `Root`) + `TitleBar::window_options()`.
-   - Теми: використовуйте `Theme::change(UiThemeMode::Dark | Light, None, cx)`, `Theme::sync_system_appearance(None, cx)` та `Theme::update(cx, |theme| { ... })` (публічні структури тем мають `#[non_exhaustive]`).
-   - Дата і час: тільки **`jiff = "1.0"`** (ніколи не додавайте `chrono`).
-   - **Жодних блокуючих операцій** (мережа, дисковий I/O, SQLite, декодування аудіо) у головному UI-потоці GPUI. Уся робота — у фоновому `tokio` runtime; зв'язок — через `EventBus` (`flume`) та `cx.spawn` + `this.update(cx, ...)`.
+3. Verified `gpui-kit 0.12` and Rust Edition 2024 details:
+   - For `.when(...)`, import `gpui_kit::prelude::FluentBuilder as _`.
+   - `Button::outline()` is an inherent method on `Button`; `.ghost()` and `.primary()` require `gpui_kit::component::button::ButtonVariants as _`. Do not import `ButtonVariants` if you only use `.outline()`.
+   - For dynamic `ElementId`, use a tuple `(&'static str, usize)` (for example `("queue-row", idx)`), not `(&'static str, &str)`.
+   - Edition 2024 RPIT: helper functions that take `cx: &mut Context<T>` and are called inside `.map(...)` must return a concrete owned type (`Button`, `AnyElement`, `Div`), not `-> impl IntoElement`, or the closure will fail borrow checking.
 
-3. **Перевірені нюанси `gpui-kit 0.12` + Rust Edition 2024**:
-   - Для `.when(...)` імпортуйте `gpui_kit::prelude::FluentBuilder as _`.
-   - `Button::outline()` — власний метод `Button`; `.ghost()` і `.primary()` потребують `gpui_kit::component::button::ButtonVariants as _`. Не імпортуйте `ButtonVariants`, якщо використовуєте лише `.outline()`.
-   - Для динамічних `ElementId` використовуйте кортеж `(&'static str, usize)` (наприклад `("queue-row", idx)`), а не `(&'static str, &str)`.
-   - **Edition 2024 RPIT**: функції-хелпери, що приймають `cx: &mut Context<T>` і викликаються всередині `.map(...)`, мають повертати конкретний володіючий тип (`Button`, `AnyElement`, `Div`), а не `-> impl IntoElement`, інакше замикання не пройде borrow-checker.
+4. Audio and real-time playback (`pear-audio`):
+   - Inside the `cpal` audio callback, memory allocations, mutex locks, and syscalls are forbidden. Use only lock-free `ringbuf`.
+   - Decoding: `symphonia = "0.6"` with `symphonia-opus = "0.1"` (100% pure-Rust Opus with no C or CMake dependencies).
+   - The DSP chain receives parameter updates without blocking through `flume::Receiver<DspCommand>` before each block.
 
-4. **Аудіо та реальний час (`pear-audio`)**:
-   - У `cpal` audio callback заборонені алокації пам'яті, mutex-локи та системні виклики — тільки lock-free `ringbuf`.
-   - Декодування: `symphonia = "0.6"` + `symphonia-opus = "0.1"` (100% pure-Rust Opus без C/CMake залежностей).
-   - DSP-ланцюг приймає зміни параметрів без блокування через `flume::Receiver<DspCommand>` перед кожним блоком.
+5. InnerTube and secrets (`pear-ytm`, `pear-storage`):
+   - Selected client: Option A, `rustypipe` (`0.11`) plus a thin authenticated mutations module (`like/dislike`, `edit_playlist`), isolated behind the `YtmProvider` trait (returning only `pear-core` types).
+   - No external subprocesses (`yt-dlp`, Python, Node.js).
+   - Store tokens and cookies exclusively in the system keyring (`keyring` on Windows/macOS, `oo7` on Linux).
 
-5. **InnerTube та секрети (`pear-ytm`, `pear-storage`)**:
-   - Обраний клієнт: **Варіант А** — `rustypipe` (`0.11`) + тонкий модуль авторизованих мутацій (`like/dislike`, `edit_playlist`), повністю ізольований за трейтом `YtmProvider` (повертає лише типи `pear-core`).
-   - Жодних зовнішніх subprocess-ів (`yt-dlp`, Python, Node.js).
-   - Токени/cookies зберігаються виключно в системному keyring (`keyring` на Windows/macOS, `oo7` на Linux).
+## 2. Pair-development workflow and `.patch` format
 
----
+Work proceeds in stages (the user compiles locally on Windows / PowerShell):
 
-## 2. Режим парної розробки та формат `.patch`
-
-Робота ведеться поетапно (користувач компілює код локально на Windows / PowerShell):
-
-1. **Малі атомарні кроки**: 2–4 логічно пов'язані файли (або один невеликий підмодуль) за повідомлення.
-2. **Тільки єдиний Git `.patch`**:
-   - Усі нові файли та правки поточного кроку видаються **одним** блоком ` ```diff ` у стандартному форматі `git diff` (переноси `LF`, мінімум 3 рядки контексту, точні лічильники `@@ -a,b +c,d @@`).
-   - Без жодних скорочень (`// ... решта коду`) і без коментарів усередині `diff`-блоку.
-   - У кінці кожного патча обов'язково ставиться стандартний Git-трейлер:
+1. Small atomic steps: 2 to 4 logically related files (or one small submodule) per message.
+2. Single Git `.patch` only:
+   - Output all new files and edits for the current step in one ` ```diff ` block in standard `git diff` format (`LF` line endings, at least 3 lines of context, exact `@@ -a,b +c,d @@` hunk headers).
+   - No omissions (`// ... rest of code`) and no commentary inside the `diff` block.
+   - End every patch with the standard Git trailer:
      ```text
      --
      2.47.0
      ```
-     Це гарантує коректний `git apply`, навіть якщо копіювання з Markdown обрізає фінальний `\n`.
-   - Завжди вказуйте коротку назву файлу патча (наприклад, `step-2.2-audio-stream.patch`, `fix-2.2-seek.patch`).
-3. **Команда застосування та перевірки**:
-   Одразу після блоку `diff` надавайте точну команду застосування з `F:/Downloads/` і команду перевірки, після чого зупиняйтесь і чекайте лог компіляції:
+     This keeps `git apply` working even if copying from Markdown strips the trailing `\n`.
+   - Always provide a short patch filename (for example `step-2.2-audio-stream.patch` or `fix-2.2-seek.patch`).
+3. Apply and verification commands:
+   Immediately after the `diff` block, provide the exact apply command from `F:/Downloads/` and the verification command, then stop and wait for the build log:
    ```bash
    git apply --ignore-whitespace F:/Downloads/<patch-name>.patch
    cargo test -p <crate> && cargo clippy --workspace --all-targets
    ```
-4. **Не вгадуйте сигнатури**: якщо для виправлення помилки бракує вмісту файлу або `Cargo.lock`, прямо попросіть користувача надати їх.
+4. Do not guess signatures: if you need a file's contents or `Cargo.lock` to fix an error, ask the user for it directly.
+
+## 3. Writing and formatting style
+
+Apply these rules to all documentation, Markdown files, code comments, docstrings, commit messages, and UI text:
+
+1. English only: write all prose, comments, docstrings, log messages, error messages, and UI strings in English.
+2. No emojis: never use emojis or pictographs in Markdown files, headings, list items, code comments, log messages, or UI text.
+3. No em dashes, en dashes, or spaced dashes: never use em dashes, en dashes, or spaced double hyphens (` -- `) in prose, Markdown, or code comments. Replace them with periods, commas, colons, or parentheses, or rewrite the sentence. Leave hyphens inside identifiers, CLI flags, commands, paths, numeric ranges in code, and URLs untouched.
+4. No decorative formatting:
+   - Do not put decorative arrows or symbols in headings or prose.
+   - Do not insert horizontal rules (`---`) between sections in Markdown files.
+   - Use sentence case for headings instead of Title Case.
+   - Do not bold labels on every bullet item by default. Use plain text or prose when bold adds no meaning.
+   - Use straight quotes (`"..."`), not curly quotes.
+5. Plain, direct technical prose:
+   - State facts directly. Avoid staged openers ("Let's dive in", "Here's what you need to know"), one-line dramatic closers, and "not X, but Y" contrasts unless correcting a real misconception.
+   - Avoid forced triads, inflated claims ("pivotal", "crucial", "robust", "seamless", "testament"), and vague filler ("serves as", "stands as", "in order to"). Use simple verbs like "is", "are", and "has".
+   - Write about the code or behavior itself rather than narrating what a change replaced (save change history for commit messages and changelogs).

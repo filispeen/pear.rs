@@ -18,18 +18,18 @@ use crate::stream::{
     HttpRangeStream, ResolvedStreamUrl, StreamBufferHandle, StreamConfig, StreamUrlResolver,
 };
 
-/// Конфігурація запуску [`AudioEngine`].
+/// Startup configuration for [`AudioEngine`].
 #[derive(Debug, Clone)]
 pub struct AudioEngineConfig {
-    /// Розмір кільцевого буфера CPAL у мілісекундах (типово 250 мс).
+    /// CPAL ring buffer size in milliseconds (default 250 ms).
     pub output_buffer_ms: u32,
-    /// Бажаний ідентифікатор аудіопристрою виводу (`None` = системний за замовчуванням).
+    /// Preferred audio output device ID (`None` uses the system default).
     pub output_device_id: Option<String>,
-    /// Кількість логарифмічних смуг спектра для [`SpectrumAnalyzer`].
+    /// Number of logarithmic spectrum bands for [`SpectrumAnalyzer`].
     pub spectrum_bars: usize,
-    /// Період публікації `AppEvent::PlaybackPositionTick` у `EventBus`.
+    /// Interval for publishing `AppEvent::PlaybackPositionTick` to `EventBus`.
     pub tick_interval: Duration,
-    /// Налаштування HTTP Range streaming.
+    /// HTTP Range streaming configuration.
     pub stream_config: StreamConfig,
 }
 
@@ -45,28 +45,28 @@ impl Default for AudioEngineConfig {
     }
 }
 
-/// Джерело аудіопотоку для завантаження в [`AudioEngine`].
+/// Audio stream source to load into [`AudioEngine`].
 pub enum AudioSource {
-    /// Мережевий потік YouTube Music через HTTP Range із автооновленням URL.
+    /// YouTube Music network stream over HTTP Range with automatic URL refresh.
     HttpStream {
         track_id: TrackId,
         resolved: ResolvedStreamUrl,
         hint: DecodeHint,
         resolver: Option<Arc<dyn StreamUrlResolver>>,
     },
-    /// Аудіоконтейнер у пам'яті (кеш, тести, локальні ресурси).
+    /// In-memory audio container (cache, tests, local assets).
     Bytes {
         data: Vec<u8>,
         hint: DecodeHint,
     },
-    /// Довільне джерело `MediaSource` (наприклад, файл на диску).
+    /// Custom `MediaSource` (for example a file on disk).
     Custom {
         source: Box<dyn MediaSource>,
         hint: DecodeHint,
     },
 }
 
-/// Події стану та життєвого циклу відтворення від [`AudioEngine`].
+/// Playback state and lifecycle events emitted by [`AudioEngine`].
 #[derive(Debug, Clone)]
 pub enum AudioEngineEvent {
     StateChanged {
@@ -78,25 +78,25 @@ pub enum AudioEngineEvent {
         track_id: Option<TrackId>,
         ranges: Vec<BufferedRange>,
     },
-    /// Хук для плагіна Crossfade: наблизилося вікно зведення перед кінцем треку.
+    /// Hook for the Crossfade plugin when the fade window approaches the end of a track.
     CrossfadePrepareNext {
         remaining_ms: u64,
     },
-    /// Поточний трек повністю дограв до кінця.
+    /// The current track finished playing to the end.
     TrackEnded,
-    /// Зведення crossfade завершилося — наступний трек став активним.
+    /// Crossfade completed and the next track is now active.
     CrossfadeCompleted {
         track_id: Option<TrackId>,
         duration_ms: u64,
     },
-    /// Спрацювання або вихід із режиму тривалої тиші (Skip Silences).
+    /// Entered or exited sustained silence (Skip Silences).
     SilenceChanged(bool),
-    /// Успішне перемикання пристрою виводу аудіо.
+    /// Audio output device switched successfully.
     OutputDeviceChanged {
         device_id: Option<String>,
         format: OutputFormat,
     },
-    /// Помилка декодування, мережі або аудіопристрою.
+    /// Decoding, network, or audio output device error.
     Error(String),
 }
 
@@ -175,15 +175,15 @@ impl Drop for AudioEngineInner {
     }
 }
 
-/// Оркестратор аудіо-підсистеми `pear-rs`:
-/// `SymphoniaDecoder` ↔ `DspPipeline` ↔ `ringbuf` ↔ `CpalAudioOutput` ↔ `EventBus`.
+/// Orchestrator for the `pear-rs` audio subsystem,
+/// connecting `SymphoniaDecoder`, `DspPipeline`, `ringbuf`, `CpalAudioOutput`, and `EventBus`.
 #[derive(Clone)]
 pub struct AudioEngine {
     inner: Arc<AudioEngineInner>,
 }
 
 impl AudioEngine {
-    /// Запускає аудіо-рушій із реальним real-time виводом CPAL у виділеному OS-потоці.
+    /// Starts the audio engine with real-time CPAL output on a dedicated OS thread.
     pub fn start(
         event_bus: EventBus,
         http_client: Client,
@@ -198,7 +198,7 @@ impl AudioEngine {
         })
     }
 
-    /// Запускає аудіо-рушій із довільним реалізатором [`AudioSink`] (наприклад [`crate::NullAudioSink`]).
+    /// Starts the audio engine with a custom [`AudioSink`] (such as [`crate::NullAudioSink`]).
     pub fn start_with_sink<S>(
         event_bus: EventBus,
         http_client: Client,
@@ -279,7 +279,7 @@ impl AudioEngine {
         })
     }
 
-    /// Завантажує аудіоджерело та одразу починає відтворення.
+    /// Loads an audio source and starts playback immediately.
     pub fn load_and_play(
         &self,
         source: AudioSource,
@@ -293,7 +293,7 @@ impl AudioEngine {
         })
     }
 
-    /// Попередньо завантажує наступний трек для плавного зведення (Crossfade).
+    /// Preloads the next track for smooth crossfading.
     pub fn queue_crossfade_next(
         &self,
         source: AudioSource,
@@ -323,11 +323,11 @@ impl AudioEngine {
         self.send_cmd(EngineCommand::Seek { position_ms })
     }
 
-    /// Встановлює гучність у діапазоні `0.0..=1.0` (неблокуюче через `DspCommand`).
+    /// Sets volume in `0.0..=1.0` (non-blocking via `DspCommand`).
     pub fn set_volume(&self, volume: f32) -> AudioResult<()> {
         if !volume.is_finite() || !(0.0..=1.0).contains(&volume) {
             return Err(AudioError::InvalidDspParameter(format!(
-                "гучність поза діапазоном 0.0..=1.0: {volume}"
+                "volume out of range 0.0..=1.0: {volume}"
             )));
         }
         self.send_dsp(DspCommand::SetVolume(volume))
@@ -337,17 +337,17 @@ impl AudioEngine {
         self.send_dsp(DspCommand::SetMuted(muted))
     }
 
-    /// Встановлює швидкість відтворення у діапазоні `0.25..=4.0`.
+    /// Sets playback speed in `0.25..=4.0`.
     pub fn set_playback_speed(&self, speed: f32) -> AudioResult<()> {
         if !speed.is_finite() || !(0.25..=4.0).contains(&speed) {
             return Err(AudioError::InvalidDspParameter(format!(
-                "швидкість відтворення поза діапазоном 0.25..=4.0: {speed}"
+                "playback speed out of range 0.25..=4.0: {speed}"
             )));
         }
         self.send_dsp(DspCommand::SetPlaybackSpeed(speed))
     }
 
-    /// Надсилає довільну lock-free команду в [`DspPipeline`].
+    /// Sends a lock-free command to [`DspPipeline`].
     pub fn send_dsp(&self, cmd: DspCommand) -> AudioResult<()> {
         self.inner
             .dsp_tx
@@ -355,18 +355,18 @@ impl AudioEngine {
             .map_err(|_| AudioError::EngineClosed)
     }
 
-    /// Повертає канал `Sender<DspCommand>` для прямої інтеграції з плагінами.
+    /// Returns the `Sender<DspCommand>` channel for direct plugin integration.
     #[must_use]
     pub fn dsp_sender(&self) -> Sender<DspCommand> {
         self.inner.dsp_tx.clone()
     }
 
-    /// Перемикає пристрій виводу аудіо на льоту (`None` = системний за замовчуванням).
+    /// Switches the audio output device on the fly (`None` uses the system default).
     pub fn switch_output_device(&self, device_id: Option<String>) -> AudioResult<()> {
         self.send_cmd(EngineCommand::SwitchOutputDevice { device_id })
     }
 
-    /// Передає володіння lock-free [`SpectrumAnalyzer`] UI-візуалізатору.
+    /// Transfers ownership of the lock-free [`SpectrumAnalyzer`] to the UI visualizer.
     #[must_use]
     pub fn take_spectrum_analyzer(&self) -> Option<SpectrumAnalyzer> {
         self.inner
@@ -376,7 +376,7 @@ impl AudioEngine {
             .take()
     }
 
-    /// Підписується на події аудіо-рушія (`TrackEnded`, `CrossfadePrepareNext`, `BufferedUpdated` тощо).
+    /// Subscribes to audio engine events (`TrackEnded`, `CrossfadePrepareNext`, `BufferedUpdated`, etc.).
     #[must_use]
     pub fn subscribe_events(&self) -> Receiver<AudioEngineEvent> {
         let (tx, rx) = flume::unbounded();
@@ -415,7 +415,7 @@ impl AudioEngine {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Явно зупиняє фоновий потік декодування та виводу.
+    /// Explicitly stops the background decoding and output thread.
     pub fn shutdown(&self) {
         let _ = self.inner.cmd_tx.send(EngineCommand::Shutdown);
         let handle = self
@@ -619,7 +619,7 @@ impl EngineWorker {
     }
 
     fn run(&mut self) {
-        debug!("потік pear-audio-engine запущено");
+        debug!("pear-audio-engine thread started");
         while self.running {
             self.drain_commands();
             if !self.running {
@@ -637,7 +637,7 @@ impl EngineWorker {
                 continue;
             }
 
-            // 1. Якщо є незаписаний залишок PCM — дописуємо в кільцевий буфер.
+            // 1. Flush any pending PCM samples into the ring buffer.
             if self.pending_offset < self.dsp_buf.len() {
                 let written = self.sink.push_samples(&self.dsp_buf[self.pending_offset..]);
                 self.pending_offset += written;
@@ -651,7 +651,7 @@ impl EngineWorker {
                 }
             }
 
-            // 2. Якщо основний трек уже на EOF — дограємо залишок у буфері або перемикаємося.
+            // 2. If the primary track reached EOF, drain the buffer or transition.
             let primary_eof = self.primary.as_ref().is_some_and(|t| t.eof_reached);
             if primary_eof {
                 if self.secondary.is_some() {
@@ -667,14 +667,14 @@ impl EngineWorker {
                 continue;
             }
 
-            // 3. Декодуємо черговий пакет, змішуємо crossfade за потреби і проганяємо через DSP.
+            // 3. Decode the next packet, mix crossfade if active, and run DSP.
             self.decode_and_process_step();
             self.maybe_emit_tick(false);
             self.maybe_emit_buffered();
         }
         self.sink.set_playing(false);
         self.sink.flush();
-        debug!("потік pear-audio-engine зупинено");
+        debug!("pear-audio-engine thread stopped");
     }
 
     fn wait_briefly_for_buffer(&mut self) {
@@ -730,11 +730,11 @@ impl EngineWorker {
                 known_duration_ms,
             } => match self.open_track(source, track_id, known_duration_ms) {
                 Ok(track) => {
-                    debug!(track_id = ?track.track_id, "підготовлено наступний трек для crossfade");
+                    debug!(track_id = ?track.track_id, "prepared next track for crossfade");
                     self.secondary = Some(track);
                 }
                 Err(err) => {
-                    warn!("не вдалося підготувати трек для crossfade: {err}");
+                    warn!("failed to prepare track for crossfade: {err}");
                 }
             },
             EngineCommand::Play => {
@@ -805,7 +805,7 @@ impl EngineWorker {
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner) = format;
                         let active_id = self.sink.active_device_id();
-                        info!(device_id = ?active_id, ?format, "пристрій виводу оновлено");
+                        info!(device_id = ?active_id, ?format, "output device updated");
                         self.telemetry
                             .publish(AudioEngineEvent::OutputDeviceChanged {
                                 device_id: active_id,
@@ -1004,12 +1004,12 @@ impl EngineWorker {
 
     fn check_sink_errors(&mut self) {
         if let Some(err_msg) = self.sink.take_stream_error() {
-            self.report_error(format!("помилка пристрою виводу: {err_msg}"));
+            self.report_error(format!("output device error: {err_msg}"));
         }
     }
 
     fn report_error(&mut self, message: String) {
-        warn!(error = %message, "помилка аудіо-рушія");
+        warn!(error = %message, "audio engine error");
         self.sink.set_playing(false);
         let pos = self.audible_position_ms();
         let dur = self.current_duration_ms();
@@ -1248,14 +1248,14 @@ mod tests {
                 break;
             }
         }
-        assert!(saw_ended, "очікувалася подія TrackEnded");
+        assert!(saw_ended, "expected TrackEnded event");
 
         let rendered = captured.lock().unwrap_or_else(PoisonError::into_inner);
         assert_eq!(rendered.len(), 12_000 * 2);
 
         let bars = analyzer.update_spectrum();
         let peak = bars.iter().copied().fold(0.0_f32, f32::max);
-        assert!(peak > 0.1, "очікувався помітний пік спектра, отримано {peak}");
+        assert!(peak > 0.1, "expected a visible spectrum peak, got {peak}");
 
         let mut saw_tick = false;
         while let Ok(ev) = bus_events.try_recv() {
@@ -1263,7 +1263,7 @@ mod tests {
                 saw_tick = true;
             }
         }
-        assert!(saw_tick, "очікувалася подія PlaybackPositionTick у EventBus");
+        assert!(saw_tick, "expected PlaybackPositionTick event in EventBus");
         engine.shutdown();
         Ok(())
     }
@@ -1281,7 +1281,7 @@ mod tests {
         )?;
         let events = engine.subscribe_events();
 
-        // Довгий 10-секундний WAV, щоб гарантовано встигнути поставити на паузу й перемотати.
+        // Long 10-second WAV to ensure enough time to pause and seek.
         let wav = build_sine_wav(48_000, 480_000, 440.0);
         engine.load_and_play(
             AudioSource::Bytes {
@@ -1318,7 +1318,7 @@ mod tests {
                 break;
             }
         }
-        assert!(switched, "очікувалася подія OutputDeviceChanged");
+        assert!(switched, "expected OutputDeviceChanged event");
 
         engine.stop()?;
         assert!(wait_until(Duration::from_secs(2), || {
@@ -1384,9 +1384,9 @@ mod tests {
                 }
             }
         }
-        assert!(saw_prepare, "очікувався хук CrossfadePrepareNext");
-        assert!(saw_completed, "очікувалося завершення crossfade у track-b");
-        assert!(saw_ended, "очікувалося фінальне завершення track-b");
+        assert!(saw_prepare, "expected CrossfadePrepareNext hook");
+        assert!(saw_completed, "expected crossfade completion into track-b");
+        assert!(saw_ended, "expected final completion of track-b");
         engine.shutdown();
         Ok(())
     }

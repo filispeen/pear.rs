@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::models::track::{AlbumId, ArtistId, ArtistRef, PlaylistId, Thumbnail, Track};
 
-/// Тип релізу альбому в YouTube Music.
+/// YouTube Music album release type.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AlbumType {
@@ -14,7 +14,7 @@ pub enum AlbumType {
     Unknown,
 }
 
-/// Скорочена картка альбому для списків, рекомендацій та пошуку.
+/// Compact album card for lists, recommendations, and search.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AlbumSummary {
     pub id: AlbumId,
@@ -28,7 +28,7 @@ pub struct AlbumSummary {
     pub thumbnails: Vec<Thumbnail>,
 }
 
-/// Повна сторінка альбому з треками.
+/// Full album page with tracks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Album {
     pub id: AlbumId,
@@ -43,11 +43,11 @@ pub struct Album {
     pub thumbnails: Vec<Thumbnail>,
     #[serde(default)]
     pub tracks: Vec<Track>,
-    /// Ідентифікатор аудіоплейлиста YouTube для запуску радіо/відтворення альбому.
+    /// YouTube audio playlist ID for starting radio or album playback.
     pub audio_playlist_id: Option<PlaylistId>,
 }
 
-/// Скорочена картка плейлиста для бібліотеки, головної сторінки та пошуку.
+/// Compact playlist card for the library, home page, and search.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlaylistSummary {
     pub id: PlaylistId,
@@ -60,7 +60,7 @@ pub struct PlaylistSummary {
     pub is_local: bool,
 }
 
-/// Повна сторінка плейлиста (віддаленого YouTube Music або локального SQLite).
+/// Full playlist page (remote YouTube Music or local SQLite).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Playlist {
     pub id: PlaylistId,
@@ -77,7 +77,7 @@ pub struct Playlist {
     pub updated_at: Option<Timestamp>,
 }
 
-/// Скорочена картка виконавця.
+/// Compact artist card.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArtistSummary {
     pub id: ArtistId,
@@ -87,7 +87,7 @@ pub struct ArtistSummary {
     pub thumbnails: Vec<Thumbnail>,
 }
 
-/// Повна сторінка виконавця.
+/// Full artist page.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Artist {
     pub id: ArtistId,
@@ -106,7 +106,7 @@ pub struct Artist {
     pub related_artists: Vec<ArtistSummary>,
 }
 
-/// Універсальний елемент вітрин Home / Explore.
+/// Generic showcase item for Home and Explore screens.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum BrowseItem {
@@ -116,7 +116,7 @@ pub enum BrowseItem {
     Artist(ArtistSummary),
 }
 
-/// Горизонтальна або спискова секція на екранах Home / Explore.
+/// Horizontal or list section on Home and Explore screens.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BrowseSection {
     pub title: String,
@@ -126,7 +126,7 @@ pub struct BrowseSection {
     pub more_browse_id: Option<String>,
 }
 
-/// Фільтр пошуку YouTube Music.
+/// YouTube Music search filter.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SearchFilter {
@@ -140,7 +140,7 @@ pub enum SearchFilter {
 }
 
 impl SearchFilter {
-    /// Повертає підпис фільтра для інтерфейсу.
+    /// Returns the UI label for the filter.
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
@@ -153,7 +153,7 @@ impl SearchFilter {
         }
     }
 
-    /// Усі доступні фільтри в порядку відображення.
+    /// All available filters in display order.
     #[must_use]
     pub const fn all() -> &'static [Self] {
         &[
@@ -167,7 +167,7 @@ impl SearchFilter {
     }
 }
 
-/// Результати пошукового запиту з підтримкою пагінації.
+/// Paginated search query results.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchResults {
     pub query: String,

@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{CoreError, CoreResult};
 use crate::models::{RepeatMode, Track};
 
-/// Поточний життєвий стан відтворення.
+/// Current playback lifecycle state.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PlaybackStatus {
@@ -15,14 +15,14 @@ pub enum PlaybackStatus {
     Error,
 }
 
-/// Завантажений у кільцевий буфер діапазон аудіопотоку (у мілісекундах).
+/// Audio stream range loaded into the ring buffer (in milliseconds).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BufferedRange {
     pub start_ms: u64,
     pub end_ms: u64,
 }
 
-/// Категорія сегмента SponsorBlock для відображення на таймлайні та автопропуску.
+/// SponsorBlock segment category for timeline display and auto-skip.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SponsorCategory {
@@ -34,7 +34,7 @@ pub enum SponsorCategory {
     SelfPromo,
 }
 
-/// Окремий сегмент SponsorBlock (у мілісекундах).
+/// A single SponsorBlock segment (in milliseconds).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SponsorSegment {
     pub start_ms: u64,
@@ -43,14 +43,14 @@ pub struct SponsorSegment {
 }
 
 impl SponsorSegment {
-    /// Перевіряє, чи потрапляє позиція `position_ms` усередину сегмента.
+    /// Checks whether `position_ms` falls within the segment.
     #[must_use]
     pub const fn contains(&self, position_ms: u64) -> bool {
         position_ms >= self.start_ms && position_ms < self.end_ms
     }
 }
 
-/// Консистентний знімок стану плеєра для UI, системних медіаконтролів та плагінів.
+/// Consistent player state snapshot for the UI, system media controls, and plugins.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PlayerSnapshot {
     pub status: PlaybackStatus,
@@ -93,7 +93,7 @@ impl Default for PlayerSnapshot {
 }
 
 impl PlayerSnapshot {
-    /// Валідує значення гучності в діапазоні `0.0..=1.0`.
+    /// Validates volume within `0.0..=1.0`.
     pub fn validate_volume(volume: f32) -> CoreResult<f32> {
         if !volume.is_finite() || !(0.0..=1.0).contains(&volume) {
             return Err(CoreError::InvalidVolume(volume));
@@ -101,7 +101,7 @@ impl PlayerSnapshot {
         Ok(volume)
     }
 
-    /// Валідує швидкість відтворення в діапазоні `0.25..=4.0`.
+    /// Validates playback speed within `0.25..=4.0`.
     pub fn validate_speed(speed: f32) -> CoreResult<f32> {
         if !speed.is_finite() || !(0.25..=4.0).contains(&speed) {
             return Err(CoreError::InvalidPlaybackSpeed(speed));
@@ -109,7 +109,7 @@ impl PlayerSnapshot {
         Ok(speed)
     }
 
-    /// Повертає прогрес відтворення у діапазоні `0.0..=1.0`.
+    /// Returns playback progress within `0.0..=1.0`.
     #[must_use]
     pub fn progress(&self) -> f32 {
         if self.duration_ms == 0 {
@@ -118,19 +118,19 @@ impl PlayerSnapshot {
         ((self.position_ms as f64) / (self.duration_ms as f64)).clamp(0.0, 1.0) as f32
     }
 
-    /// Ефективна гучність із урахуванням стану `muted`.
+    /// Effective volume taking `muted` into account.
     #[must_use]
     pub fn effective_volume(&self) -> f32 {
         if self.muted { 0.0 } else { self.volume }
     }
 
-    /// Чи відтворюється аудіо просто зараз.
+    /// Whether audio is currently playing.
     #[must_use]
     pub const fn is_playing(&self) -> bool {
         matches!(self.status, PlaybackStatus::Playing)
     }
 
-    /// Чи доступна кнопка переходу до наступного треку.
+    /// Whether navigating to the next track is available.
     #[must_use]
     pub const fn can_go_next(&self) -> bool {
         if self.queue_len == 0 {
@@ -142,7 +142,7 @@ impl PlayerSnapshot {
         }
     }
 
-    /// Чи доступна кнопка переходу до попереднього треку.
+    /// Whether navigating to the previous track is available.
     #[must_use]
     pub const fn can_go_previous(&self) -> bool {
         if self.queue_len == 0 {

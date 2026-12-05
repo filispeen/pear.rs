@@ -1,4 +1,4 @@
-//! Нативний провайдер YouTube Music (InnerTube) для `pear-rs` поверх `rustypipe`.
+//! Native YouTube Music (InnerTube) provider for `pear-rs` built on `rustypipe`.
 
 pub mod actions;
 pub mod auth;

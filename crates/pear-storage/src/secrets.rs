@@ -7,73 +7,73 @@ use tracing::{debug, trace};
 
 use crate::error::{StorageError, StorageResult};
 
-/// Ім'я сервісу застосунку в системному сховищі секретів.
+/// Application service name in the system secret store.
 pub const KEYRING_SERVICE: &str = "org.pear-rs.pear-rs";
 
-/// Стандартні ключі секретів (зберігаються виключно в системному keyring, ніколи на диску).
+/// Standard secret keys (stored exclusively in the system keyring, never on disk).
 pub const SECRET_YTM_OAUTH_TOKEN: &str = "ytm_oauth_token";
 pub const SECRET_YTM_COOKIES: &str = "ytm_cookies";
 pub const SECRET_LASTFM_SESSION: &str = "lastfm_session";
 pub const SECRET_LISTENBRAINZ_TOKEN: &str = "listenbrainz_token";
 
-/// Абстракція захищеного сховища секретів (системний keyring або in-memory для тестів).
+/// Abstraction for a secure secret store (system keyring or in-memory for tests).
 pub trait SecretStore: Send + Sync {
     fn set_secret(&self, key: &str, value: &str) -> StorageResult<()>;
     fn get_secret(&self, key: &str) -> StorageResult<Option<String>>;
     fn delete_secret(&self, key: &str) -> StorageResult<()>;
 }
 
-/// Типізована обгортка над [`SecretStore`] для токенів OAuth, cookies та API-ключів плагінів.
+/// Typed wrapper over [`SecretStore`] for OAuth tokens, cookies, and plugin API keys.
 #[derive(Clone)]
 pub struct SecretVault {
     store: Arc<dyn SecretStore>,
 }
 
 impl SecretVault {
-    /// Створює сховище поверх системного keyring ОС
+    /// Creates a store backed by the OS system keyring
     /// (Windows Credential Manager / macOS Keychain / Linux `oo7` Secret Service).
     #[must_use]
     pub fn system() -> Self {
         Self::with_store(Arc::new(SystemSecretStore::new(KEYRING_SERVICE)))
     }
 
-    /// Створює ізольоване in-memory сховище для тестів без звернення до ОС.
+    /// Creates an isolated in-memory store for tests without touching the OS.
     #[must_use]
     pub fn in_memory() -> Self {
         Self::with_store(Arc::new(MemorySecretStore::default()))
     }
 
-    /// Створює сховище з довільною реалізацією [`SecretStore`].
+    /// Creates a store with a custom [`SecretStore`] implementation.
     #[must_use]
     pub fn with_store(store: Arc<dyn SecretStore>) -> Self {
         Self { store }
     }
 
-    /// Зберігає текстовий секрет під ключем `key`.
+    /// Stores a string secret under `key`.
     pub fn set(&self, key: &str, value: &str) -> StorageResult<()> {
         let key = validate_key(key)?;
         self.store.set_secret(key, value)
     }
 
-    /// Зчитує текстовий секрет за ключем `key` (`Ok(None)`, якщо запис відсутній).
+    /// Reads a string secret by `key` (`Ok(None)` if not present).
     pub fn get(&self, key: &str) -> StorageResult<Option<String>> {
         let key = validate_key(key)?;
         self.store.get_secret(key)
     }
 
-    /// Видаляє секрет за ключем `key` (ідемпотентно, якщо запису вже немає).
+    /// Deletes a secret by `key` (idempotent if already absent).
     pub fn delete(&self, key: &str) -> StorageResult<()> {
         let key = validate_key(key)?;
         self.store.delete_secret(key)
     }
 
-    /// Серіалізує структуру у JSON і зберігає в системному keyring.
+    /// Serializes a struct to JSON and saves it in the system keyring.
     pub fn set_json<T: Serialize>(&self, key: &str, value: &T) -> StorageResult<()> {
         let encoded = serde_json::to_string(value)?;
         self.set(key, &encoded)
     }
 
-    /// Зчитує та десеріалізує JSON-структуру з системного keyring.
+    /// Reads and deserializes a JSON struct from the system keyring.
     pub fn get_json<T: DeserializeOwned>(&self, key: &str) -> StorageResult<Option<T>> {
         let Some(raw) = self.get(key)? else {
             return Ok(None);
@@ -106,7 +106,7 @@ impl SecretVault {
     }
 }
 
-/// Реалізація [`SecretStore`] поверх нативного системного keyring ОС.
+/// [`SecretStore`] implementation backed by the native OS system keyring.
 #[derive(Debug, Clone)]
 pub struct SystemSecretStore {
     service: String,
@@ -129,7 +129,7 @@ impl SecretStore for SystemSecretStore {
         entry
             .set_password(value)
             .map_err(|err| StorageError::Keyring(err.to_string()))?;
-        debug!(service = %self.service, key, "збережено секрет у системний keyring");
+        debug!(service = %self.service, key, "saved secret to system keyring");
         Ok(())
     }
 
@@ -138,7 +138,7 @@ impl SecretStore for SystemSecretStore {
             .map_err(|err| StorageError::Keyring(err.to_string()))?;
         match entry.get_password() {
             Ok(secret) => {
-                trace!(service = %self.service, key, "зчитано секрет із системного keyring");
+                trace!(service = %self.service, key, "read secret from system keyring");
                 Ok(Some(secret))
             }
             Err(keyring::Error::NoEntry) => Ok(None),
@@ -151,7 +151,7 @@ impl SecretStore for SystemSecretStore {
             .map_err(|err| StorageError::Keyring(err.to_string()))?;
         match entry.delete_credential() {
             Ok(()) | Err(keyring::Error::NoEntry) => {
-                debug!(service = %self.service, key, "видалено секрет із системного keyring");
+                debug!(service = %self.service, key, "deleted secret from system keyring");
                 Ok(())
             }
             Err(err) => Err(StorageError::Keyring(err.to_string())),
@@ -178,7 +178,7 @@ impl SecretStore for SystemSecretStore {
                 .create_item(&label, &attrs, value_owned.as_bytes(), true)
                 .await
                 .map_err(|err| StorageError::Keyring(err.to_string()))?;
-            debug!(service = %service, key = %key_owned, "збережено секрет у oo7 keyring");
+            debug!(service = %service, key = %key_owned, "saved secret to oo7 keyring");
             Ok(())
         })
     }
@@ -206,9 +206,9 @@ impl SecretStore for SystemSecretStore {
                 .await
                 .map_err(|err| StorageError::Keyring(err.to_string()))?;
             let text = String::from_utf8(secret.to_vec()).map_err(|err| {
-                StorageError::InvalidData(format!("секрет у keyring не є валідним UTF-8: {err}"))
+                StorageError::InvalidData(format!("secret in keyring is not valid UTF-8: {err}"))
             })?;
-            trace!(service = %service, key = %key_owned, "зчитано секрет із oo7 keyring");
+            trace!(service = %service, key = %key_owned, "read secret from oo7 keyring");
             Ok(Some(text))
         })
     }
@@ -228,7 +228,7 @@ impl SecretStore for SystemSecretStore {
                 .delete(&attrs)
                 .await
                 .map_err(|err| StorageError::Keyring(err.to_string()))?;
-            debug!(service = %service, key = %key_owned, "видалено секрет із oo7 keyring");
+            debug!(service = %service, key = %key_owned, "deleted secret from oo7 keyring");
             Ok(())
         })
     }
@@ -246,7 +246,7 @@ where
     rt.block_on(fut)
 }
 
-/// Ізольоване in-memory сховище секретів для тестів (ніколи не пише на диск).
+/// Isolated in-memory secret store for tests (never writes to disk).
 #[derive(Debug, Default)]
 pub struct MemorySecretStore {
     entries: Mutex<BTreeMap<String, String>>,
@@ -275,7 +275,7 @@ fn validate_key(key: &str) -> StorageResult<&str> {
     let trimmed = key.trim();
     if trimmed.is_empty() {
         return Err(StorageError::InvalidData(
-            "ключ секрету не може бути порожнім".to_owned(),
+            "secret key cannot be empty".to_owned(),
         ));
     }
     Ok(trimmed)
@@ -303,7 +303,7 @@ mod tests {
 
         vault.clear_ytm_cookies()?;
         assert_eq!(vault.get_ytm_cookies()?, None);
-        // Повторне видалення ідемпотентне.
+        // Repeated deletion is idempotent.
         vault.clear_ytm_cookies()?;
 
         let payload = OAuthPayload {

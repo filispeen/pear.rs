@@ -13,10 +13,10 @@ use uuid::Uuid;
 
 use crate::error::{StorageError, StorageResult};
 
-/// Актуальна версія SQLite-схеми (`PRAGMA user_version`).
+/// Current SQLite schema version (`PRAGMA user_version`).
 pub const CURRENT_SCHEMA_VERSION: u32 = 1;
 
-/// Запис історії прослуховування треку.
+/// Track playback history entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistoryEntry {
     pub id: i64,
@@ -25,7 +25,7 @@ pub struct HistoryEntry {
     pub played_ms: u64,
 }
 
-/// Збережений стан черги відтворення для відновлення після перезапуску.
+/// Persisted playback queue state for restoring after restart.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedQueueState {
     pub queue: PlaybackQueue,
@@ -33,17 +33,17 @@ pub struct SavedQueueState {
     pub updated_at: Timestamp,
 }
 
-/// Потокобезпечний інтерфейс локальної бази даних SQLite (WAL-режим).
+/// Thread-safe interface to the local SQLite database (WAL mode).
 ///
-/// Усі методи є синхронними і мають викликатися з фонового `tokio::task::spawn_blocking`
-/// (ніколи з UI-потоку GPUI).
+/// All methods are synchronous and must be called from background `tokio::task::spawn_blocking`
+/// (never from the GPUI UI thread).
 #[derive(Clone)]
 pub struct StorageDb {
     conn: Arc<Mutex<Connection>>,
 }
 
 impl StorageDb {
-    /// Відкриває або створює файл SQLite БД у WAL-режимі та застосовує міграції.
+    /// Opens or creates the SQLite database file in WAL mode and runs migrations.
     pub fn open(path: impl AsRef<Path>) -> StorageResult<Self> {
         let path = path.as_ref();
         if let Some(parent) = path.parent()
@@ -54,13 +54,13 @@ impl StorageDb {
         let conn = Connection::open(path)?;
         configure_connection(&conn, true)?;
         apply_migrations(&conn)?;
-        info!(path = %path.display(), schema_version = CURRENT_SCHEMA_VERSION, "відкрито SQLite сховище");
+        info!(path = %path.display(), schema_version = CURRENT_SCHEMA_VERSION, "opened SQLite storage");
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
     }
 
-    /// Відкриває ізольовану in-memory базу даних для тестів.
+    /// Opens an isolated in-memory database for tests.
     pub fn open_in_memory() -> StorageResult<Self> {
         let conn = Connection::open_in_memory()?;
         configure_connection(&conn, false)?;
@@ -74,21 +74,21 @@ impl StorageDb {
         self.conn.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Повертає поточну версію схеми (`PRAGMA user_version`).
+    /// Returns the current schema version (`PRAGMA user_version`).
     pub fn schema_version(&self) -> StorageResult<u32> {
         let conn = self.lock();
         let version: u32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
         Ok(version)
     }
 
-    /// Повертає активний режим журналу SQLite (наприклад `"wal"` для файлової БД).
+    /// Returns the active SQLite journal mode (for example `"wal"` for file-backed DBs).
     pub fn journal_mode(&self) -> StorageResult<String> {
         let conn = self.lock();
         let mode: String = conn.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
         Ok(mode)
     }
 
-    // ── Кеш метаданих ────────────────────────────────────────────────────────
+    // Metadata cache
 
     pub fn upsert_track(&self, track: &Track) -> StorageResult<()> {
         let json = serde_json::to_string(track)?;
@@ -168,7 +168,7 @@ impl StorageDb {
             .transpose()
     }
 
-    /// Видаляє застарілі записи з кешів метаданих, старіші за `max_age_secs`.
+    /// Removes stale metadata cache entries older than `max_age_secs`.
     pub fn prune_metadata_cache(&self, max_age_secs: i64) -> StorageResult<usize> {
         let cutoff_ms = Timestamp::now()
             .as_millisecond()
@@ -190,9 +190,9 @@ impl StorageDb {
         Ok(deleted)
     }
 
-    // ── Локальні плейлисти ───────────────────────────────────────────────────
+    // Local playlists
 
-    /// Створює новий локальний плейлист у SQLite.
+    /// Creates a new local playlist in SQLite.
     pub fn create_local_playlist(
         &self,
         title: &str,
@@ -201,7 +201,7 @@ impl StorageDb {
         let trimmed = title.trim();
         if trimmed.is_empty() {
             return Err(StorageError::InvalidData(
-                "назва локального плейлиста не може бути порожньою".to_owned(),
+                "local playlist title cannot be empty".to_owned(),
             ));
         }
         let id = PlaylistId::new(format!("local:{}", Uuid::new_v4()));
@@ -226,7 +226,7 @@ impl StorageDb {
         })
     }
 
-    /// Повертає список усіх локальних плейлистів (відсортований за останнім оновленням).
+    /// Returns all local playlists sorted by last update.
     pub fn list_local_playlists(&self) -> StorageResult<Vec<PlaylistSummary>> {
         let conn = self.lock();
         let mut stmt = conn.prepare(
@@ -256,7 +256,7 @@ impl StorageDb {
         Ok(list)
     }
 
-    /// Завантажує локальний плейлист разом із усіма треками у збереженому порядку.
+    /// Loads a local playlist along with all tracks in saved order.
     pub fn get_local_playlist(&self, id: &PlaylistId) -> StorageResult<Option<Playlist>> {
         let conn = self.lock();
         let meta: Option<(String, Option<String>, i64)> = conn
@@ -301,7 +301,7 @@ impl StorageDb {
         }))
     }
 
-    /// Перейменовує або оновлює опис локального плейлиста.
+    /// Renames or updates the description of a local playlist.
     pub fn rename_local_playlist(
         &self,
         id: &PlaylistId,
@@ -311,7 +311,7 @@ impl StorageDb {
         let trimmed = title.trim();
         if trimmed.is_empty() {
             return Err(StorageError::InvalidData(
-                "назва локального плейлиста не може бути порожньою".to_owned(),
+                "local playlist title cannot be empty".to_owned(),
             ));
         }
         let now_ms = Timestamp::now().as_millisecond();
@@ -326,7 +326,7 @@ impl StorageDb {
         Ok(())
     }
 
-    /// Видаляє локальний плейлист (каскадно видаляє всі його треки).
+    /// Deletes a local playlist (cascading to all its tracks).
     pub fn delete_local_playlist(&self, id: &PlaylistId) -> StorageResult<bool> {
         let conn = self.lock();
         let changed = conn.execute(
@@ -336,7 +336,7 @@ impl StorageDb {
         Ok(changed > 0)
     }
 
-    /// Додає трек у кінець локального плейлиста.
+    /// Appends a track to the end of a local playlist.
     pub fn add_track_to_local_playlist(
         &self,
         playlist_id: &PlaylistId,
@@ -376,14 +376,14 @@ impl StorageDb {
         Ok(())
     }
 
-    /// Видаляє трек на позиції `position` із локального плейлиста та ущільнює індекси.
+    /// Removes the track at `position` from a local playlist and compacts indices.
     pub fn remove_track_from_local_playlist(
         &self,
         playlist_id: &PlaylistId,
         position: usize,
     ) -> StorageResult<()> {
         let pos_i64 = i64::try_from(position)
-            .map_err(|_| StorageError::InvalidData(format!("позиція поза межами: {position}")))?;
+            .map_err(|_| StorageError::InvalidData(format!("position out of bounds: {position}")))?;
         let now_ms = Timestamp::now().as_millisecond();
         let mut conn = self.lock();
         let tx = conn.transaction()?;
@@ -398,7 +398,7 @@ impl StorageDb {
             )));
         }
 
-        // Ущільнюємо позиції в порядку зростання (без колізій PRIMARY KEY).
+        // Compact positions in ascending order (avoiding PRIMARY KEY collisions).
         let mut remaining_positions = Vec::new();
         {
             let mut stmt = tx.prepare(
@@ -425,9 +425,9 @@ impl StorageDb {
         Ok(())
     }
 
-    // ── Історія прослуховувань ───────────────────────────────────────────────
+    // Playback history
 
-    /// Додає запис прослуховування в локальну історію.
+    /// Records a playback entry in local history.
     pub fn record_history(&self, track: &Track, played_ms: u64) -> StorageResult<i64> {
         let track_json = serde_json::to_string(track)?;
         let now_ms = Timestamp::now().as_millisecond();
@@ -441,7 +441,7 @@ impl StorageDb {
         Ok(conn.last_insert_rowid())
     }
 
-    /// Повертає останні `limit` записів історії (від найновіших до найстаріших).
+    /// Returns the latest `limit` history entries (newest first).
     pub fn recent_history(&self, limit: usize) -> StorageResult<Vec<HistoryEntry>> {
         let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
         let conn = self.lock();
@@ -464,7 +464,7 @@ impl StorageDb {
             let (id, json, played_at_ms, played_ms) = row?;
             let track: Track = serde_json::from_str(&json)?;
             let played_at = Timestamp::from_millisecond(played_at_ms).map_err(|err| {
-                StorageError::InvalidData(format!("некоректний timestamp історії: {err}"))
+                StorageError::InvalidData(format!("invalid history timestamp: {err}"))
             })?;
             out.push(HistoryEntry {
                 id,
@@ -476,15 +476,15 @@ impl StorageDb {
         Ok(out)
     }
 
-    /// Очищає всю локальну історію прослуховувань.
+    /// Clears all local playback history.
     pub fn clear_history(&self) -> StorageResult<usize> {
         let conn = self.lock();
         Ok(conn.execute("DELETE FROM play_history", [])?)
     }
 
-    // ── Збереження та відновлення черги ──────────────────────────────────────
+    // Queue persistence
 
-    /// Атомарно зберігає поточну чергу відтворення та позицію у треку.
+    /// Atomically saves the current playback queue and track position.
     pub fn save_queue(&self, queue: &PlaybackQueue, position_ms: u64) -> StorageResult<()> {
         let queue_json = serde_json::to_string(queue)?;
         let pos_i64 = i64::try_from(position_ms).unwrap_or(i64::MAX);
@@ -502,7 +502,7 @@ impl StorageDb {
         Ok(())
     }
 
-    /// Відновлює збережену чергу відтворення після перезапуску.
+    /// Restores the persisted playback queue after restart.
     pub fn load_queue(&self) -> StorageResult<Option<SavedQueueState>> {
         let conn = self.lock();
         let row: Option<(String, i64, i64)> = conn
@@ -517,7 +517,7 @@ impl StorageDb {
         };
         let queue: PlaybackQueue = serde_json::from_str(&json)?;
         let updated_at = Timestamp::from_millisecond(updated_at_ms).map_err(|err| {
-            StorageError::InvalidData(format!("некоректний timestamp черги: {err}"))
+            StorageError::InvalidData(format!("invalid queue timestamp: {err}"))
         })?;
         Ok(Some(SavedQueueState {
             queue,
@@ -526,7 +526,7 @@ impl StorageDb {
         }))
     }
 
-    /// Очищає збережений стан черги.
+    /// Clears the persisted queue state.
     pub fn clear_saved_queue(&self) -> StorageResult<()> {
         let conn = self.lock();
         conn.execute("DELETE FROM saved_queue WHERE slot = 1", [])?;
@@ -539,7 +539,7 @@ fn configure_connection(conn: &Connection, enable_wal: bool) -> StorageResult<()
     conn.pragma_update(None, "foreign_keys", "ON")?;
     if enable_wal {
         let mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
-        debug!(journal_mode = %mode, "налаштовано WAL-режим SQLite");
+        debug!(journal_mode = %mode, "configured SQLite WAL mode");
         conn.pragma_update(None, "synchronous", "NORMAL")?;
     }
     Ok(())
@@ -549,12 +549,12 @@ fn apply_migrations(conn: &Connection) -> StorageResult<()> {
     let current: u32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if current > CURRENT_SCHEMA_VERSION {
         return Err(StorageError::InvalidData(format!(
-            "версія БД ({current}) новіша за підтримувану ({CURRENT_SCHEMA_VERSION})"
+            "DB version ({current}) is newer than supported ({CURRENT_SCHEMA_VERSION})"
         )));
     }
 
     if current < 1 {
-        debug!("застосування міграції SQLite v1");
+        debug!("applying SQLite migration v1");
         conn.execute_batch(MIGRATION_V1)?;
         conn.pragma_update(None, "user_version", 1u32)?;
     }

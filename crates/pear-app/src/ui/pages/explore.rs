@@ -19,7 +19,7 @@ const GENRES: &[&str] = &[
     "Focus",
 ];
 
-/// Екран Explore: нові релізи, чарти та категорії настроїв/жанрів.
+/// Explore screen: new releases, charts, and mood/genre categories.
 pub fn render_explore(cx: &mut Context<AppShell>) -> impl IntoElement {
     let tiles = [
         ("New Releases", "Fresh albums & singles", IconName::Star),

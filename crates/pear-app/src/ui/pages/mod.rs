@@ -15,7 +15,7 @@ use pear_core::AppCommand;
 use crate::app::AppShell;
 use crate::router::Route;
 
-/// Відображає активну сторінку відповідно до поточного маршруту `NavigationHistory`.
+/// Renders the active page based on the current `NavigationHistory` route.
 pub fn render_active_page(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElement {
     match shell.history.current() {
         Route::Home => home::render_home(shell, cx).into_any_element(),
@@ -28,7 +28,7 @@ pub fn render_active_page(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyEl
             render_entity_detail("Album", id.as_str(), "Tracks and album info will load from InnerTube in Stage 3.", cx)
         }
         Route::Playlist(id) => {
-            render_entity_detail("Playlist", id.as_str(), "Playlist tracks and controls will load in Stage 3–4.", cx)
+            render_entity_detail("Playlist", id.as_str(), "Playlist tracks and controls will load in Stages 3 and 4.", cx)
         }
         Route::Artist(id) => {
             render_entity_detail("Artist", id.as_str(), "Top songs, albums, and related artists will load in Stage 3.", cx)

@@ -12,10 +12,10 @@ use serde::{Deserialize, Serialize};
 use crate::error::YtmResult;
 use crate::stream_select::{AudioQuality, ResolvedAudioStream};
 
-/// Асинхронний результат виклику [`YtmProvider`].
+/// Asynchronous result of a [`YtmProvider`] call.
 pub type YtmFuture<'a, T> = Pin<Box<dyn Future<Output = YtmResult<T>> + Send + 'a>>;
 
-/// Категорія настроїв або жанрів на екрані Explore.
+/// Mood or genre category on the Explore screen.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MoodCategory {
     pub id: String,
@@ -24,58 +24,58 @@ pub struct MoodCategory {
     pub is_mood: bool,
 }
 
-/// Текст пісні (fallback із YouTube Music, коли синхронізований LRCLib недоступний).
+/// Song lyrics (fallback from YouTube Music when synced LRCLib lyrics are unavailable).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LyricsResult {
     pub text: String,
     pub source: Option<String>,
 }
 
-/// Ізольований контракт провайдера YouTube Music API.
+/// Isolated contract for the YouTube Music API provider.
 ///
-/// Повертає виключно доменні типи `pear-core` і власні легкі моделі — жоден тип
-/// зовнішнього клієнта (`rustypipe`) не протікає назовні.
+/// Returns exclusively `pear-core` domain types and lightweight local models so no
+/// external client types (`rustypipe`) leak outside.
 pub trait YtmProvider: Send + Sync {
-    /// Головна вітрина (нові релізи, тренди, рекомендації).
+    /// Home feed (new releases, trends, recommendations).
     fn home(&self) -> YtmFuture<'_, Vec<BrowseSection>>;
 
-    /// Сторінка Explore (нові альбоми, музичні відео, хіт-паради).
+    /// Explore page (new albums, music videos, charts).
     fn explore(&self) -> YtmFuture<'_, Vec<BrowseSection>>;
 
-    /// Чарти YouTube Music для вказаної країни (`None` або `"ZZ"` = глобальні).
+    /// YouTube Music charts for the specified country (`None` or `"ZZ"` for global).
     fn charts<'a>(&'a self, country_code: Option<&'a str>) -> YtmFuture<'a, Vec<BrowseSection>>;
 
-    /// Перелік жанрів і настроїв.
+    /// List of genres and moods.
     fn moods(&self) -> YtmFuture<'_, Vec<MoodCategory>>;
 
-    /// Плейлисти для обраного жанру чи настрою.
+    /// Playlists for a selected genre or mood.
     fn mood_playlists<'a>(&'a self, mood_id: &'a str) -> YtmFuture<'a, Vec<BrowseSection>>;
 
-    /// Пошук по каталогу YouTube Music із підтримкою фільтрів.
+    /// Searches the YouTube Music catalog with filter support.
     fn search<'a>(&'a self, query: &'a str, filter: SearchFilter) -> YtmFuture<'a, SearchResults>;
 
-    /// Живі підказки пошуку (autocomplete).
+    /// Live search autocomplete suggestions.
     fn search_suggestions<'a>(&'a self, query: &'a str) -> YtmFuture<'a, Vec<String>>;
 
-    /// Повна сторінка альбому з треками.
+    /// Full album page with tracks.
     fn album<'a>(&'a self, id: &'a AlbumId) -> YtmFuture<'a, Album>;
 
-    /// Повна сторінка плейлиста з треками.
+    /// Full playlist page with tracks.
     fn playlist<'a>(&'a self, id: &'a PlaylistId) -> YtmFuture<'a, Playlist>;
 
-    /// Повна сторінка виконавця (топ-треки, альбоми, сингли, схожі).
+    /// Full artist page (top tracks, albums, singles, related artists).
     fn artist<'a>(&'a self, id: &'a ArtistId) -> YtmFuture<'a, Artist>;
 
-    /// Автоматична радіо-черга на основі `track_id`.
+    /// Automatic radio queue seeded from `track_id`.
     fn radio<'a>(&'a self, track_id: &'a TrackId) -> YtmFuture<'a, Vec<Track>>;
 
-    /// Пов'язані треки, альбоми, плейлисти та виконавці для `track_id`.
+    /// Related tracks, albums, playlists, and artists for `track_id`.
     fn related<'a>(&'a self, track_id: &'a TrackId) -> YtmFuture<'a, Vec<BrowseSection>>;
 
-    /// Текст пісні з YouTube Music (fallback для плагіна Synced Lyrics).
+    /// Song lyrics from YouTube Music (fallback for the Synced Lyrics plugin).
     fn lyrics<'a>(&'a self, track_id: &'a TrackId) -> YtmFuture<'a, Option<LyricsResult>>;
 
-    /// Резолвить прямий URL аудіопотоку (Opus/AAC) із вибором бітрейту.
+    /// Resolves a direct audio stream URL (Opus/AAC) with bitrate selection.
     fn resolve_audio_stream<'a>(
         &'a self,
         track_id: &'a TrackId,
@@ -83,8 +83,8 @@ pub trait YtmProvider: Send + Sync {
     ) -> YtmFuture<'a, ResolvedAudioStream>;
 }
 
-/// Адаптер [`YtmProvider`] → [`pear_audio::StreamUrlResolver`] для автоматичного
-/// оновлення протухлих URL (HTTP 403/410) усередині `HttpRangeStream`.
+/// Adapter from [`YtmProvider`] to [`pear_audio::StreamUrlResolver`] for automatic
+/// refresh of expired URLs (HTTP 403/410) inside `HttpRangeStream`.
 #[derive(Clone)]
 pub struct YtmStreamUrlResolver {
     provider: Arc<dyn YtmProvider>,

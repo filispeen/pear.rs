@@ -8,10 +8,10 @@ use uuid::Uuid;
 use crate::error::{CoreError, CoreResult};
 use crate::models::track::Track;
 
-/// Унікальний ідентифікатор запису в черзі відтворення.
+/// Unique identifier for an entry in the playback queue.
 ///
-/// Відрізняється від `TrackId`, оскільки той самий трек може траплятися в черзі
-/// декілька разів, а віртуалізованим спискам і drag-and-drop потрібен стабільний ключ.
+/// Distinct from `TrackId` because the same track can appear in the queue
+/// multiple times, and virtualized lists and drag-and-drop need a stable key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct QueueEntryId(Uuid);
@@ -40,7 +40,7 @@ impl fmt::Display for QueueEntryId {
     }
 }
 
-/// Окремий елемент черги відтворення.
+/// A single entry in the playback queue.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueueEntry {
     pub entry_id: QueueEntryId,
@@ -59,7 +59,7 @@ impl QueueEntry {
     }
 }
 
-/// Режим повтору черги.
+/// Queue repeat mode.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RepeatMode {
@@ -70,7 +70,7 @@ pub enum RepeatMode {
 }
 
 impl RepeatMode {
-    /// Перемикає режим по колу: `Off -> All -> One -> Off`.
+    /// Cycles through repeat modes: `Off`, `All`, `One`, then back to `Off`.
     #[must_use]
     pub const fn cycle(self) -> Self {
         match self {
@@ -81,14 +81,14 @@ impl RepeatMode {
     }
 }
 
-/// Стан черги відтворення з підтримкою `RepeatMode` та неруйнівного `Shuffle`.
+/// Playback queue state supporting `RepeatMode` and non-destructive `Shuffle`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlaybackQueue {
     entries: Vec<QueueEntry>,
     current_index: Option<usize>,
     repeat_mode: RepeatMode,
     shuffled: bool,
-    /// Вихідний порядок `entry_id` до ввімкнення `Shuffle`, щоб можна було коректно відновити чергу.
+    /// Original `entry_id` order before enabling `Shuffle` so the queue can be restored accurately.
     original_order: Option<Vec<QueueEntryId>>,
 }
 
@@ -147,7 +147,7 @@ impl PlaybackQueue {
         self.shuffled
     }
 
-    /// Повністю замінює чергу новим списком треків і встановлює поточний індекс.
+    /// Replaces the entire queue with a new track list and sets the current index.
     pub fn replace_with(&mut self, tracks: Vec<Track>, start_index: usize) -> CoreResult<()> {
         if tracks.is_empty() {
             self.clear();
@@ -171,7 +171,7 @@ impl PlaybackQueue {
         Ok(())
     }
 
-    /// Додає трек у кінець черги.
+    /// Appends a track to the end of the queue.
     pub fn push_back(&mut self, track: Track) -> QueueEntryId {
         let entry = QueueEntry::new(track);
         let id = entry.entry_id;
@@ -185,7 +185,7 @@ impl PlaybackQueue {
         id
     }
 
-    /// Вставляє трек одразу після поточного ("Play Next").
+    /// Inserts a track immediately after the current one ("Play Next").
     pub fn insert_next(&mut self, track: Track) -> QueueEntryId {
         let entry = QueueEntry::new(track);
         let id = entry.entry_id;
@@ -205,7 +205,7 @@ impl PlaybackQueue {
         id
     }
 
-    /// Видаляє елемент за індексом, коректно оновлюючи `current_index`.
+    /// Removes the entry at `index`, updating `current_index` accordingly.
     pub fn remove_at(&mut self, index: usize) -> CoreResult<QueueEntry> {
         if index >= self.entries.len() {
             return Err(CoreError::InvalidQueueIndex {
@@ -230,7 +230,7 @@ impl PlaybackQueue {
         Ok(removed)
     }
 
-    /// Переміщує елемент із позиції `from` на позицію `to` (для drag-and-drop).
+    /// Moves an entry from `from` to `to` (for drag-and-drop).
     pub fn move_entry(&mut self, from: usize, to: usize) -> CoreResult<()> {
         let len = self.entries.len();
         if from >= len {
@@ -254,14 +254,14 @@ impl PlaybackQueue {
         Ok(())
     }
 
-    /// Очищає всю чергу.
+    /// Clears the entire queue.
     pub fn clear(&mut self) {
         self.entries.clear();
         self.current_index = None;
         self.original_order = None;
     }
 
-    /// Переходить до конкретного індексу в черзі.
+    /// Jumps to a specific index in the queue.
     pub fn jump_to(&mut self, index: usize) -> CoreResult<&QueueEntry> {
         if index >= self.entries.len() {
             return Err(CoreError::InvalidQueueIndex {
@@ -278,24 +278,24 @@ impl PlaybackQueue {
             })
     }
 
-    /// Повертає наступний трек без зміни стану (для pre-buffering і Crossfade).
+    /// Returns the next track without mutating state (for pre-buffering and crossfade).
     #[must_use]
     pub fn peek_next(&self) -> Option<&QueueEntry> {
         let idx = self.next_index(false)?;
         self.entries.get(idx)
     }
 
-    /// Переводить вказівник на наступний трек.
+    /// Advances the pointer to the next track.
     ///
-    /// Якщо `manual == false` (природне завершення треку) і активний `RepeatMode::One`,
-    /// повертає поточний трек для повторного відтворення.
+    /// When `manual == false` (natural track end) and `RepeatMode::One` is active,
+    /// returns the current track to repeat it.
     pub fn advance_next(&mut self, manual: bool) -> Option<&QueueEntry> {
         let next_idx = self.next_index(manual)?;
         self.current_index = Some(next_idx);
         self.entries.get(next_idx)
     }
 
-    /// Переводить вказівник на попередній трек.
+    /// Moves the pointer to the previous track.
     pub fn step_previous(&mut self) -> Option<&QueueEntry> {
         if self.entries.is_empty() {
             return None;
@@ -310,7 +310,7 @@ impl PlaybackQueue {
         self.entries.get(prev_idx)
     }
 
-    /// Вмикає або вимикає перемішування без переривання поточного треку.
+    /// Enables or disables shuffle without interrupting the current track.
     pub fn set_shuffled(&mut self, enabled: bool) {
         if self.shuffled == enabled {
             return;
@@ -324,7 +324,7 @@ impl PlaybackQueue {
         }
     }
 
-    /// Перемикає стан `Shuffle`.
+    /// Toggles `Shuffle` state.
     pub fn toggle_shuffle(&mut self) -> bool {
         let next = !self.shuffled;
         self.set_shuffled(next);
@@ -362,7 +362,7 @@ impl PlaybackQueue {
             self.original_order = Some(self.entries.iter().map(|e| e.entry_id).collect());
         }
 
-        // Переміщуємо поточний трек на позицію 0 і перемішуємо решту.
+        // Move the current track to position 0 and shuffle the rest.
         let start = if let Some(curr) = self.current_index {
             if curr < self.entries.len() {
                 self.entries.swap(0, curr);
@@ -401,7 +401,7 @@ impl PlaybackQueue {
                 restored.push(entry);
             }
         }
-        // Будь-які елементи, не зафіксовані в `original_order`, додаємо наприкінці.
+        // Append any entries not recorded in `original_order` at the end.
         restored.extend(by_id.into_values());
         self.entries = restored;
 
@@ -484,7 +484,7 @@ mod tests {
             queue.advance_next(false).map(|e| e.track.id.as_str()),
             Some("track_2")
         );
-        // Ручне натискання Next на останньому треку в RepeatMode::One не зациклюється.
+        // Pressing Next manually on the last track in RepeatMode::One does not loop.
         assert!(queue.advance_next(true).is_none());
 
         Ok(())

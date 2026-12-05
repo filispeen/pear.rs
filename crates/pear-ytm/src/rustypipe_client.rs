@@ -18,16 +18,16 @@ use crate::stream_select::{
     AudioQuality, ResolvedAudioStream, StreamCandidate, select_best_audio_stream,
 };
 
-/// Реалізація [`YtmProvider`] на базі нативного InnerTube-клієнта `rustypipe 0.11`.
+/// [`YtmProvider`] implementation backed by the native `rustypipe 0.11` InnerTube client.
 ///
-/// Усі типи `rustypipe` повністю ізольовані всередині цього модуля.
+/// All `rustypipe` types remain fully isolated inside this module.
 #[derive(Clone)]
 pub struct RustyPipeYtmProvider {
     client: RustyPipe,
 }
 
 impl RustyPipeYtmProvider {
-    /// Створює клієнт із налаштуваннями за замовчуванням (без збереження кешу на диск).
+    /// Creates a client with default settings (no disk cache).
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -35,7 +35,7 @@ impl RustyPipeYtmProvider {
         }
     }
 
-    /// Створює клієнт із каталогом кешу для клієнтських версій і деобфускатора JS.
+    /// Creates a client with a cache directory for client versions and JS deobfuscation.
     pub fn with_storage_dir(storage_dir: impl AsRef<Path>) -> YtmResult<Self> {
         let client = RustyPipe::builder()
             .storage_dir(storage_dir.as_ref())
@@ -44,7 +44,7 @@ impl RustyPipeYtmProvider {
         Ok(Self { client })
     }
 
-    /// Повертає внутрішній екземпляр `RustyPipe` для синхронізації сесії авторизації.
+    /// Returns the inner `RustyPipe` instance for syncing authentication sessions.
     #[must_use]
     pub fn inner_client(&self) -> &RustyPipe {
         &self.client
@@ -162,7 +162,7 @@ impl YtmProvider for RustyPipeYtmProvider {
         let trimmed = query.trim().to_owned();
         Box::pin(async move {
             if trimmed.is_empty() {
-                return Err(YtmError::InvalidQuery("пошуковий запит порожній".to_owned()));
+                return Err(YtmError::InvalidQuery("search query is empty".to_owned()));
             }
             let mut results = SearchResults {
                 query: trimmed.clone(),
@@ -497,7 +497,7 @@ impl YtmProvider for RustyPipeYtmProvider {
                 track_id = %id,
                 codec = %chosen.codec,
                 bitrate_bps = chosen.bitrate_bps,
-                "обрано аудіопотік YouTube Music"
+                "selected YouTube Music audio stream"
             );
             Ok(chosen)
         })

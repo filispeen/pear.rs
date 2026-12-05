@@ -17,8 +17,8 @@ use crate::error::{AudioError, AudioResult};
 
 static CODEC_REGISTRY: OnceLock<CodecRegistry> = OnceLock::new();
 
-/// Глобальний реєстр кодеків Symphonia із 100% pure-Rust `OpusDecoder` та
-/// стандартними декодерами (AAC, MP3, FLAC, Vorbis, PCM).
+/// Global Symphonia codec registry with 100% pure-Rust `OpusDecoder` and
+/// standard decoders (AAC, MP3, FLAC, Vorbis, PCM).
 #[must_use]
 pub fn codec_registry() -> &'static CodecRegistry {
     CODEC_REGISTRY.get_or_init(|| {
@@ -29,7 +29,7 @@ pub fn codec_registry() -> &'static CodecRegistry {
     })
 }
 
-/// Параметри відкритої аудіодоріжки.
+/// Parameters of an opened audio track.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioStreamInfo {
     pub sample_rate: u32,
@@ -39,7 +39,7 @@ pub struct AudioStreamInfo {
     pub codec_name: String,
 }
 
-/// Підказки формату контейнера для прискорення розпізнавання Symphonia.
+/// Container format hints to speed up Symphonia probing.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DecodeHint {
     pub extension: Option<String>,
@@ -47,7 +47,7 @@ pub struct DecodeHint {
 }
 
 impl DecodeHint {
-    /// Створює підказку за розширенням контейнера (наприклад `"webm"`, `"m4a"`, `"wav"`).
+    /// Creates a hint from a container extension (for example `"webm"`, `"m4a"`, `"wav"`).
     #[must_use]
     pub fn from_extension(ext: impl Into<String>) -> Self {
         Self {
@@ -56,7 +56,7 @@ impl DecodeHint {
         }
     }
 
-    /// Створює підказку за MIME-типом (наприклад `"audio/webm"`, `"audio/mp4"`).
+    /// Creates a hint from a MIME type (for example `"audio/webm"`, `"audio/mp4"`).
     #[must_use]
     pub fn from_mime_type(mime: impl Into<String>) -> Self {
         Self {
@@ -77,19 +77,19 @@ impl DecodeHint {
     }
 }
 
-/// Один декодований пакет interleaved `f32` PCM.
+/// A single decoded interleaved `f32` PCM packet.
 #[derive(Debug, Clone)]
 pub struct DecodedPacket {
-    /// Інтерлівні семпли `f32` довжиною `frames * channels`.
+    /// Interleaved `f32` samples with length `frames * channels`.
     pub samples: Vec<f32>,
     pub sample_rate: u32,
     pub channels: u16,
     pub frames: usize,
-    /// Позиція кінця пакета в мілісекундах.
+    /// End position of the packet in milliseconds.
     pub position_ms: u64,
 }
 
-/// Декодер аудіопотоків на базі `symphonia 0.6` + `symphonia-opus`.
+/// Audio stream decoder built on `symphonia 0.6` and `symphonia-opus`.
 pub struct SymphoniaDecoder {
     format: Box<dyn FormatReader>,
     decoder: Box<dyn AudioDecoder>,
@@ -99,8 +99,8 @@ pub struct SymphoniaDecoder {
 }
 
 impl SymphoniaDecoder {
-    /// Відкриває довільний [`MediaSource`] (наприклад [`crate::HttpRangeStream`]
-    /// або локальний файл), визначає аудіодоріжку та створює декодер.
+    /// Opens any [`MediaSource`] (such as [`crate::HttpRangeStream`]
+    /// or a local file), selects the audio track, and initializes the decoder.
     pub fn open(source: Box<dyn MediaSource>, decode_hint: &DecodeHint) -> AudioResult<Self> {
         let mss = MediaSourceStream::new(source, MediaSourceStreamOptions::default());
         let hint = decode_hint.to_symphonia_hint();
@@ -111,7 +111,7 @@ impl SymphoniaDecoder {
                 FormatOptions::default(),
                 MetadataOptions::default(),
             )
-            .map_err(|err| AudioError::Decode(format!("не вдалося розпізнати контейнер: {err}")))?;
+            .map_err(|err| AudioError::Decode(format!("failed to probe container: {err}")))?;
 
         let track = format
             .default_track(TrackType::Audio)
@@ -134,7 +134,7 @@ impl SymphoniaDecoder {
 
         let decoder = codec_registry()
             .make_audio_decoder(&audio_params, &AudioDecoderOptions::default())
-            .map_err(|err| AudioError::Decode(format!("не вдалося створити декодер: {err}")))?;
+            .map_err(|err| AudioError::Decode(format!("failed to create decoder: {err}")))?;
 
         let sample_rate = audio_params.sample_rate.unwrap_or(48_000);
         let channels = audio_params
@@ -153,7 +153,7 @@ impl SymphoniaDecoder {
             num_frames,
             codec_name,
         };
-        debug!(?info, track_id, "відкрито аудіодекодер Symphonia");
+        debug!(?info, track_id, "opened Symphonia audio decoder");
 
         Ok(Self {
             format,
@@ -164,27 +164,27 @@ impl SymphoniaDecoder {
         })
     }
 
-    /// Зручний конструктор для декодування аудіоконтейнера з буфера в пам'яті.
+    /// Convenience constructor for decoding an audio container from an in-memory buffer.
     pub fn from_bytes(bytes: Vec<u8>, decode_hint: &DecodeHint) -> AudioResult<Self> {
         Self::open(Box::new(Cursor::new(bytes)), decode_hint)
     }
 
-    /// Повертає метадані відкритої аудіодоріжки.
+    /// Returns metadata for the opened audio track.
     #[must_use]
     pub const fn info(&self) -> &AudioStreamInfo {
         &self.info
     }
 
-    /// Поточна позиція декодера в мілісекундах.
+    /// Current decoder position in milliseconds.
     #[must_use]
     pub fn position_ms(&self) -> u64 {
         frames_to_ms(self.position_frames, self.info.sample_rate)
     }
 
-    /// Декодує наступний пакет аудіо в `out` як interleaved `f32` PCM.
+    /// Decodes the next audio packet into `out` as interleaved `f32` PCM.
     ///
-    /// Повертає `Ok(Some(frames))` або `Ok(None)` при досягненні кінця потоку (EOF).
-    /// Буфер `out` очищується перед записом, але зберігає виділену місткість.
+    /// Returns `Ok(Some(frames))` or `Ok(None)` upon reaching end of stream (EOF).
+    /// Clears `out` before writing while retaining its allocated capacity.
     pub fn decode_next(&mut self, out: &mut Vec<f32>) -> AudioResult<Option<usize>> {
         out.clear();
         loop {
@@ -229,7 +229,7 @@ impl SymphoniaDecoder {
                     return Ok(Some(frames));
                 }
                 Err(SymphoniaError::DecodeError(msg)) => {
-                    warn!("пропущено пошкоджений аудіопакет: {msg}");
+                    warn!("skipped corrupted audio packet: {msg}");
                 }
                 Err(SymphoniaError::ResetRequired) => {
                     self.decoder.reset();
@@ -242,7 +242,7 @@ impl SymphoniaDecoder {
         }
     }
 
-    /// Декодує наступний пакет і повертає його як володіючий [`DecodedPacket`].
+    /// Decodes the next packet and returns it as an owned [`DecodedPacket`].
     pub fn next_packet(&mut self) -> AudioResult<Option<DecodedPacket>> {
         let mut samples = Vec::new();
         let Some(frames) = self.decode_next(&mut samples)? else {
@@ -257,14 +257,14 @@ impl SymphoniaDecoder {
         }))
     }
 
-    /// Виконує точне перемотування до `position_ms` та скидає внутрішній стан декодера.
+    /// Seeks accurately to `position_ms` and resets internal decoder state.
     pub fn seek(&mut self, position_ms: u64) -> AudioResult<u64> {
         let clamped_ms = self
             .info
             .duration_ms
             .map_or(position_ms, |dur| position_ms.min(dur));
         let target = Time::try_from_nanos_u128(u128::from(clamped_ms) * 1_000_000).ok_or_else(
-            || AudioError::Decode(format!("позиція seek {clamped_ms} мс виходить за межі Time")),
+            || AudioError::Decode(format!("seek position {clamped_ms} ms exceeds Time bounds")),
         )?;
         self.format
             .seek(
@@ -274,11 +274,11 @@ impl SymphoniaDecoder {
                     track_id: Some(self.track_id),
                 },
             )
-            .map_err(|err| AudioError::Decode(format!("помилка seek до {clamped_ms} мс: {err}")))?;
+            .map_err(|err| AudioError::Decode(format!("failed to seek to {clamped_ms} ms: {err}")))?;
 
         self.decoder.reset();
         self.position_frames = ms_to_frames(clamped_ms, self.info.sample_rate);
-        debug!(position_ms = clamped_ms, "виконано seek аудіодекодера");
+        debug!(position_ms = clamped_ms, "seeked audio decoder");
         Ok(clamped_ms)
     }
 }
@@ -311,8 +311,8 @@ mod tests {
 
     use super::*;
 
-    /// Генерує валідний 16-бітний PCM WAV-контейнер у пам'яті:
-    /// лівий канал — лінійна рампа `0.0 -> 0.9`, правий — `-0.5 -> +0.5`.
+    /// Generates a valid 16-bit PCM WAV container in memory:
+    /// left channel is a linear ramp `0.0..0.9`, right channel is `-0.5..+0.5`.
     fn build_ramp_wav_i16(sample_rate: u32, total_frames: usize) -> Vec<u8> {
         let channels: u16 = 2;
         let bits_per_sample: u16 = 16;

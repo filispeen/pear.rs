@@ -63,7 +63,7 @@ const BUILTIN_PLUGINS: &[PluginCatalogItem] = &[
         id: "crossfade",
         name: "Crossfade",
         category: "Audio DSP",
-        description: "Smooth overlap transitions between tracks (1–12 seconds).",
+        description: "Smooth overlap transitions between tracks (1 to 12 seconds).",
         default_enabled: false,
     },
     PluginCatalogItem {
@@ -124,7 +124,7 @@ const BUILTIN_PLUGINS: &[PluginCatalogItem] = &[
     },
 ];
 
-/// Екран Plugins Manager з миттєвим перемиканням усіх 15 вбудованих плагінів PEAR Desktop.
+/// Plugins Manager screen with instant toggling for all 15 built-in PEAR Desktop plugins.
 pub fn render_plugins(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoElement {
     let enabled_count = BUILTIN_PLUGINS
         .iter()

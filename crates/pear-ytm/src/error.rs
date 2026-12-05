@@ -1,23 +1,23 @@
 use thiserror::Error;
 
-/// Помилки підсистеми YouTube Music API (`pear-ytm`).
+/// Errors for the YouTube Music API subsystem (`pear-ytm`).
 #[derive(Debug, Error)]
 pub enum YtmError {
-    #[error("помилка клієнта YouTube Music: {0}")]
+    #[error("YouTube Music client error: {0}")]
     Client(String),
 
-    #[error("для треку не знайдено жодного доступного аудіопотоку без DRM")]
+    #[error("no DRM-free audio stream found for track")]
     NoAudioStream,
 
-    #[error("ресурс YouTube Music не знайдено: {0}")]
+    #[error("YouTube Music resource not found: {0}")]
     NotFound(String),
 
-    #[error("некоректний запит до YouTube Music: {0}")]
+    #[error("invalid YouTube Music request: {0}")]
     InvalidQuery(String),
 
-    #[error("для цієї дії потрібна авторизація в акаунті Google")]
+    #[error("Google account authentication is required for this action")]
     AuthRequired,
 }
 
-/// Уніфікований результат операцій `pear-ytm`.
+/// Unified result type for `pear-ytm` operations.
 pub type YtmResult<T> = Result<T, YtmError>;

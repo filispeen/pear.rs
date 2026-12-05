@@ -50,7 +50,7 @@ fn featured_cards() -> [ShelfCard; 4] {
     ]
 }
 
-/// Головний екран Home: швидкі настрої, Quick Picks (інтерактивні з чергою) та вітрина рекомендацій.
+/// Home screen: mood chips, interactive Quick Picks, and recommendation showcase.
 pub fn render_home(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoElement {
     let selected_mood = shell.selected_mood;
     let current_idx = shell.queue_current_index;
@@ -63,7 +63,7 @@ pub fn render_home(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoEle
         .overflow_y_scroll()
         .p_6()
         .gap_6()
-        // Панель настроїв
+        // Mood chips bar
         .child(
             h_flex()
                 .flex_wrap()
@@ -183,7 +183,7 @@ pub fn render_home(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoEle
                     ),
                 ),
         )
-        // Вітрина рекомендацій
+        // Recommendation showcase
         .child(
             v_flex()
                 .gap_3()

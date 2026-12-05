@@ -2,21 +2,21 @@ use gpui_kit::component::{ActiveTheme as _, Theme, ThemeMode as UiThemeMode};
 use gpui_kit::{App, Hsla, hsla};
 use pear_core::ThemeMode;
 
-/// Фірмовий акцентний колір YouTube Music / PEAR Desktop (`#FF0033`).
+/// Brand accent color for YouTube Music / PEAR Desktop (`#FF0033`).
 #[must_use]
 pub fn pear_brand_accent() -> Hsla {
     hsla(348.0 / 360.0, 1.0, 0.50, 1.0)
 }
 
-/// Застосовує початковий режим теми та фірмові акценти PEAR Desktop.
+/// Applies the initial theme mode and PEAR Desktop brand accents.
 ///
-/// Має викликатися одразу після `gpui_kit::init(cx)` до створення вікон.
+/// Must be called right after `gpui_kit::init(cx)` before creating windows.
 pub fn configure_initial_theme(mode: ThemeMode, cx: &mut App) {
     apply_theme_mode(mode, cx);
     apply_accent_color(pear_brand_accent(), cx);
 }
 
-/// Перемикає глобальний режим теми через `Theme::change` (оновлює `colors`, `tokens` і `Base`).
+/// Switches the global theme mode via `Theme::change` (updating `colors`, `tokens`, and `Base`).
 pub fn apply_theme_mode(mode: ThemeMode, cx: &mut App) {
     let target = match mode {
         ThemeMode::Dark => UiThemeMode::Dark,
@@ -29,7 +29,7 @@ pub fn apply_theme_mode(mode: ThemeMode, cx: &mut App) {
     Theme::change(target, None, cx);
 }
 
-/// Перемикає між темною та світлою темою зі збереженням PEAR-акценту.
+/// Toggles between dark and light themes while preserving the PEAR accent.
 pub fn toggle_theme_mode(cx: &mut App) {
     let next_mode = if cx.theme().mode.is_dark() {
         ThemeMode::Light
@@ -41,10 +41,10 @@ pub fn toggle_theme_mode(cx: &mut App) {
     apply_accent_color(current_accent, cx);
 }
 
-/// Оновлює акцентну палітру теми (підтримує динамічний акцент з обкладинки треку).
+/// Updates the theme accent palette (supports dynamic accent from track cover art).
 ///
-/// Використовує `Theme::update`, щоб `colors`, `tokens` та `Base`-проєкція залишалися
-/// синхронізованими, а всі відкриті вікна автоматично перемальовувалися.
+/// Uses `Theme::update` so `colors`, `tokens`, and the `Base` projection stay
+/// in sync and all open windows repaint automatically.
 pub fn apply_accent_color(accent: Hsla, cx: &mut App) {
     let hover = hsla(accent.h, accent.s, (accent.l + 0.06).min(0.92), accent.a);
     let active = hsla(accent.h, accent.s, (accent.l - 0.06).max(0.12), accent.a);

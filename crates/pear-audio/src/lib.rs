@@ -1,4 +1,4 @@
-//! Аудіо-рушій та модульний lock-free DSP-пайплайн для `pear-rs`.
+//! Audio engine and modular lock-free DSP pipeline for `pear-rs`.
 
 pub mod decoder;
 pub mod dsp;

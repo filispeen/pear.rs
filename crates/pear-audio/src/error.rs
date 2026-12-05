@@ -1,32 +1,32 @@
 use thiserror::Error;
 
-/// Помилки підсистеми потокового аудіо, декодування, DSP та виводу.
+/// Errors for the audio streaming, decoding, DSP, and output subsystem.
 #[derive(Debug, Error)]
 pub enum AudioError {
-    #[error("помилка мережевого потоку аудіо: {0}")]
+    #[error("audio network stream error: {0}")]
     Network(String),
 
-    #[error("URL аудіопотоку застарів або недоступний (HTTP {status})")]
+    #[error("audio stream URL expired or unavailable (HTTP {status})")]
     StreamExpired { status: u16 },
 
-    #[error("помилка декодування аудіо: {0}")]
+    #[error("audio decoding error: {0}")]
     Decode(String),
 
-    #[error("не знайдено підтримуваної аудіодоріжки в контейнері")]
+    #[error("no supported audio track found in container")]
     NoAudioTrack,
 
-    #[error("помилка аудіопристрою виводу: {0}")]
+    #[error("audio output device error: {0}")]
     OutputDevice(String),
 
-    #[error("некоректний параметр DSP: {0}")]
+    #[error("invalid DSP parameter: {0}")]
     InvalidDspParameter(String),
 
-    #[error("аудіо-рушій зупинено")]
+    #[error("audio engine is stopped")]
     EngineClosed,
 
-    #[error("помилка вводу-виводу: {0}")]
+    #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 }
 
-/// Уніфікований результат операцій `pear-audio`.
+/// Unified result type for `pear-audio` operations.
 pub type AudioResult<T> = Result<T, AudioError>;

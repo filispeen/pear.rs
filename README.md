@@ -1,77 +1,68 @@
 # pear-rs
 
-Нативна кросплатформна альтернатива **PEAR Desktop** (YouTube Music desktop client, раніше `th-ch/youtube-music`), написана мовою **Rust** із використанням **GPUI Kit** (`longbridge/gpui-kit`).
+A native cross-platform alternative to PEAR Desktop (YouTube Music desktop client, formerly `th-ch/youtube-music`), written in Rust with GPUI Kit (`longbridge/gpui-kit`).
 
-Мета проєкту — відмовитися від Electron/Chromium і забезпечити надшвидкий GPU-рендеринг (**120 FPS**), низьке споживання пам'яті (**< 120 МБ RAM**) та повну модульну систему плагінів в один клік для **Windows**, **Linux (Wayland/X11)** і **macOS**.
+The project replaces Electron and Chromium with GPU rendering (120 FPS), low memory usage (< 120 MB RAM), and a one-click modular plugin system for Windows, Linux (Wayland/X11), and macOS.
 
----
+## Key technologies
 
-## Ключові технології
+- Rust: Edition 2024, MSRV `1.92+` (verified on `1.100.1`), Cargo Workspace (`resolver = "3"`).
+- UI: `gpui-kit = "0.12"` (the sole UI dependency, re-exporting `gpui`, `gpui-base`, `gpui-component`, and assets; `gpui-pre` backend).
+- Async runtime: background `tokio` runtime with a non-blocking `EventBus` on `flume` (no blocking operations on the GPUI UI thread).
+- Audio and DSP: HTTP Range streaming (`reqwest 0.12`), `symphonia 0.6` with 100% pure-Rust Opus (`symphonia-opus 0.1`), a lock-free DSP chain (`ringbuf 0.4`, `rustfft 6`, RBJ biquad EQ, dynamic compressor, silence detector, resampler), and real-time `cpal 0.18` output.
+- YouTube Music API: native InnerTube client `rustypipe 0.11` plus a thin authenticated mutations module behind the `YtmProvider` trait (no `yt-dlp`, Python, or Node.js).
+- Storage and secrets: `rusqlite` (SQLite in WAL mode, `bundled`) and system keyring (`keyring` / `oo7`).
+- OS integrations: `souvlaki` (SMTC / MPRIS2 / Now Playing), `tray-icon`, `global-hotkey`, and native OS notifications.
 
-- **Rust** — Edition 2024, MSRV `1.92+` (перевірено на `1.100.1`), Cargo Workspace (`resolver = "3"`).
-- **UI** — `gpui-kit = "0.12"` (єдина UI-залежність, реекспортує `gpui`, `gpui-base`, `gpui-component` та асети; бекенд `gpui-pre`).
-- **Асинхронність** — фоновий `tokio` runtime + неблокуюча шина команд і подій `EventBus` на `flume` (жодних блокуючих операцій у UI-потоці GPUI).
-- **Аудіо та DSP** — HTTP Range streaming (`reqwest 0.12`) + `symphonia 0.6` із 100% pure-Rust Opus (`symphonia-opus 0.1`) + lock-free DSP-ланцюг (`ringbuf 0.4`, `rustfft 6`, RBJ biquad EQ, динамічний компресор, детектор тиші, ресемплер) + real-time вивід `cpal 0.18`.
-- **YouTube Music API** — нативний InnerTube-клієнт `rustypipe 0.11` + тонкий модуль авторизованих мутацій за трейтом `YtmProvider` (без `yt-dlp`, Python або Node.js).
-- **Сховище та секрети** — `rusqlite` (SQLite у WAL-режимі, `bundled`) + системний keyring (`keyring` / `oo7`).
-- **Системні інтеграції** — `souvlaki` (SMTC / MPRIS2 / Now Playing), `tray-icon`, `global-hotkey`, нативні сповіщення ОС.
-
----
-
-## Архітектура Workspace
+## Workspace architecture
 
 ```text
 pear-rs/
-├── Cargo.toml                  # Workspace manifest, спільні залежності та лінти
-├── rust-toolchain.toml         # Фіксація stable toolchain (clippy, rustfmt)
-├── AGENTS.md                   # Інженерні правила для AI-агентів та розробників
-├── PLAN.md                     # Поетапна дорожня карта та поточний прогрес
+├── Cargo.toml                  # Workspace manifest, shared dependencies, and lints
+├── rust-toolchain.toml         # Pinned stable toolchain (clippy, rustfmt)
+├── AGENTS.md                   # Engineering rules for AI agents and developers
+├── PLAN.md                     # Staged roadmap and current progress
 └── crates/
-    ├── pear-core/              # [Готово] Доменні моделі, черга, стан плеєра, EventBus, конфіг
-    ├── pear-audio/             # [Готово] Lock-free DSP, HTTP Range streaming, Symphonia/Opus, CPAL
-    ├── pear-ytm/               # [Готово] InnerTube клієнт (rustypipe), OAuth/Cookie auth, мутації
-    ├── pear-storage/           # [Готово] SQLite (WAL), кеш обкладинок, keyring/oo7, config.toml/JSON
-    ├── pear-plugins/           # [Етап 5] Trait PearPlugin, hot-toggle менеджер, 15 вбудованих плагінів
-    └── pear-app/               # [Каркас готовий] GPUI Kit 0.12 інтерфейс, навігація, теми, інтеграції ОС
+    ├── pear-core/              # [Done] Domain models, queue, player state, EventBus, config
+    ├── pear-audio/             # [Done] Lock-free DSP, HTTP Range streaming, Symphonia/Opus, CPAL
+    ├── pear-ytm/               # [Done] InnerTube client (rustypipe), OAuth/Cookie auth, mutations
+    ├── pear-storage/           # [Done] SQLite (WAL), cover cache, keyring/oo7, config.toml/JSON
+    ├── pear-plugins/           # [Stage 5] PearPlugin trait, hot-toggle manager, 15 built-in plugins
+    └── pear-app/               # [Shell done] GPUI Kit 0.12 interface, navigation, themes, OS integrations
 ```
 
----
+## Build and run
 
-## Збірка та запуск
+### Prerequisites
 
-### Передумови
-- Rust `1.92+` (`rustup` автоматично підхопить `rust-toolchain.toml`).
-- Стандартні системні бібліотеки графіки для GPUI (Windows: DirectX / Vulkan SDK за потреби; Linux: Wayland/X11 + Vulkan; macOS: Metal).
+- Rust `1.92+` (`rustup` picks up `rust-toolchain.toml` automatically).
+- Standard system graphics libraries for GPUI (Windows: DirectX / Vulkan SDK if needed; Linux: Wayland/X11 and Vulkan; macOS: Metal).
 
-### Команди
+### Commands
 
 ```bash
-# Запустити застосунок
+# Run the application
 cargo run -p pear-app
 
-# Прогнати всі тести workspace
+# Run all workspace tests
 cargo test --workspace
 
-# Перевірити лінти (unsafe_code, unwrap_used, expect_used заборонені)
+# Check lints (unsafe_code, unwrap_used, expect_used are denied)
 cargo clippy --workspace --all-targets
 
-# Запуск із детальним логуванням
+# Run with verbose logging
 RUST_LOG=pear_app=debug,pear_core=debug,pear_audio=debug cargo run -p pear-app
 ```
 
----
+## Current status
 
-## Поточний статус
+- Stage 1 (`pear-core` and `pear-app` shell): completed.
+- Stage 2 (`pear-audio`): completed (DSP pipeline, HTTP Range streaming, `symphonia 0.6` with `symphonia-opus`, `cpal 0.18`, `AudioEngine`, 20 tests).
+- Stage 3 (`pear-storage` and `pear-ytm`): completed (SQLite WAL, cover cache, `keyring`/`oo7`, `config.toml`/`settings.json`, `rustypipe 0.11`, OAuth/Cookie auth, InnerTube mutations, 18 tests).
+- Next step (Stage 4, Step 4.1): wire a real `AppController` (`pear-audio`, `pear-ytm`, `pear-storage`) into `pear-app`, with real YouTube Music playback, `SeekBar`, and dynamic cover-art accent colors.
 
-- **Етап 1 (`pear-core` + каркас `pear-app`)**: повністю завершено.
-- **Етап 2 (`pear-audio`)**: повністю завершено (DSP-пайплайн, HTTP Range streaming, `symphonia 0.6` + `symphonia-opus`, `cpal 0.18`, `AudioEngine`, 20 тестів).
-- **Етап 3 (`pear-storage` + `pear-ytm`)**: повністю завершено (SQLite WAL, кеш обкладинок, `keyring`/`oo7`, `config.toml`/`settings.json`, `rustypipe 0.11`, OAuth/Cookie auth, InnerTube мутації, 18 тестів).
-- **Наступний крок — Етап 4, Крок 4.1**: підключення реального `AppController` (`pear-audio` + `pear-ytm` + `pear-storage`) у `pear-app`, реальне відтворення YouTube Music, `SeekBar` та динамічний акцент з обкладинки.
+See [`PLAN.md`](PLAN.md) for the full checklist.
 
-Детальний чекліст див. у [`PLAN.md`](PLAN.md).
+## License
 
----
-
-## Ліцензія
-
-Поширюється під ліцензією **GPL-3.0-or-later** (узгоджено з `rustypipe`).
+Licensed under GPL-3.0-or-later (aligned with `rustypipe`).

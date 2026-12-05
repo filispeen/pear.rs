@@ -9,7 +9,7 @@ use pear_core::{AppCommand, LikeStatus};
 
 use crate::app::{AppShell, LibraryTab};
 
-/// Екран Library із вкладками Playlists / Liked Songs / Albums / Artists / History.
+/// Library screen with Playlists, Liked Songs, Albums, Artists, and History tabs.
 pub fn render_library(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoElement {
     let active_tab = shell.library_tab;
     let liked_entries: Vec<(usize, String, String, String)> = shell

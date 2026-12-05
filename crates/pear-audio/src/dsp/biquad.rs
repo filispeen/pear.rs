@@ -2,12 +2,12 @@ use std::f64::consts::PI;
 
 use serde::{Deserialize, Serialize};
 
-/// Стандартні 10 частотних смуг графічного еквалайзера (Гц).
+/// Standard 10 graphic equalizer frequency bands (Hz).
 pub const EQ_BAND_FREQUENCIES_HZ: [f64; 10] = [
     31.0, 62.0, 125.0, 250.0, 500.0, 1_000.0, 2_000.0, 4_000.0, 8_000.0, 16_000.0,
 ];
 
-/// Вбудовані пресети 10-смугового еквалайзера.
+/// Built-in 10-band equalizer presets.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EqualizerPreset {
@@ -20,7 +20,7 @@ pub enum EqualizerPreset {
 }
 
 impl EqualizerPreset {
-    /// Підсилення по кожній із 10 смуг у дБ (діапазон `-12.0..=+12.0`).
+    /// Gain per band in dB across all 10 bands (range `-12.0..=+12.0`).
     #[must_use]
     pub const fn gains_db(self) -> [f32; 10] {
         match self {
@@ -33,7 +33,7 @@ impl EqualizerPreset {
     }
 }
 
-/// Двополюсний IIR biquad-фільтр (Direct Form II Transposed, коефіцієнти в `f64`).
+/// Two-pole IIR biquad filter (Direct Form II Transposed, `f64` coefficients).
 #[derive(Debug, Clone, Copy)]
 struct BiquadFilter {
     b0: f64,
@@ -58,7 +58,7 @@ impl BiquadFilter {
         }
     }
 
-    /// Розрахунок коефіцієнтів peaking EQ за формулами RBJ Audio EQ Cookbook.
+    /// Computes peaking EQ coefficients using the RBJ Audio EQ Cookbook formulas.
     fn configure_peaking(&mut self, sample_rate: f64, freq_hz: f64, q: f64, gain_db: f64) {
         if gain_db.abs() < 0.01 || sample_rate <= 0.0 || freq_hz >= sample_rate * 0.49 {
             self.b0 = 1.0;
@@ -105,7 +105,7 @@ impl BiquadFilter {
     }
 }
 
-/// 10-смуговий графічний еквалайзер без динамічних алокацій у гарячому циклі.
+/// 10-band graphic equalizer with zero dynamic allocations in the hot loop.
 #[derive(Debug, Clone)]
 pub struct EqualizerBank {
     enabled: bool,
@@ -175,7 +175,7 @@ impl EqualizerBank {
         &self.gains_db
     }
 
-    /// Обробляє interleaved PCM буфер (стерео або моно) на місці без алокацій.
+    /// Processes an interleaved PCM buffer (stereo or mono) in place without allocations.
     pub fn process_interleaved(&mut self, samples: &mut [f32], channels: usize) {
         if !self.enabled || channels == 0 {
             return;
@@ -231,7 +231,7 @@ mod tests {
         let sr = 48_000_u32;
         let mut eq = EqualizerBank::new(sr);
         eq.set_enabled(true);
-        eq.set_band_gain_db(1, 9.0); // 62 Гц +9 дБ
+        eq.set_band_gain_db(1, 9.0); // 62 Hz +9 dB
 
         let frames = 4_096;
         let mut buf = Vec::with_capacity(frames * 2);

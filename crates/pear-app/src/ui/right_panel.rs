@@ -9,7 +9,7 @@ use pear_core::AppCommand;
 
 use crate::app::{AppShell, RightPanelTab};
 
-/// Права висувна панель із вкладками Queue / Lyrics / Related.
+/// Right drawer panel with Queue, Lyrics, and Related tabs.
 pub fn render_right_panel(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoElement {
     let active_tab = shell.right_panel_tab;
 
@@ -127,7 +127,7 @@ fn render_queue_tab(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoEl
                                     cx.theme().muted_foreground
                                 })
                                 .child(if is_current {
-                                    "▶".to_owned()
+                                    ">".to_owned()
                                 } else {
                                     format!("{}", index + 1)
                                 }),
@@ -216,6 +216,6 @@ fn render_related_tab(cx: &mut Context<AppShell>) -> impl IntoElement {
             div()
                 .text_xs()
                 .text_color(cx.theme().muted_foreground)
-                .child("Similar songs and albums from InnerTube will load in Stage 3–4."),
+                .child("Similar songs and albums from InnerTube will load in Stages 3 and 4."),
         )
 }

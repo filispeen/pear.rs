@@ -21,7 +21,7 @@ fn accent_presets() -> [(&'static str, Hsla); 5] {
     ]
 }
 
-/// Екран Settings: тема, акцентна палітра, Compact Sidebar, швидкість відтворення та параметри конфігу.
+/// Settings screen: theme, accent palette, Compact Sidebar, playback speed, and config options.
 pub fn render_settings(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoElement {
     let is_dark = cx.theme().mode.is_dark();
     let compact_sidebar = shell.compact_sidebar;
@@ -43,7 +43,7 @@ pub fn render_settings(shell: &AppShell, cx: &mut Context<AppShell>) -> impl Int
                 .font_weight(FontWeight::BOLD)
                 .child("Settings"),
         )
-        // Секція Appearance
+        // Appearance section
         .child(
             v_flex()
                 .p_4()
@@ -197,7 +197,7 @@ pub fn render_settings(shell: &AppShell, cx: &mut Context<AppShell>) -> impl Int
                         ),
                 ),
         )
-        // Секція Audio Engine
+        // Audio Engine section
         .child(
             v_flex()
                 .p_4()

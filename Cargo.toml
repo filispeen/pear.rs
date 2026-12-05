@@ -16,44 +16,44 @@ license = "GPL-3.0-or-later"
 authors = ["pear-rs contributors"]
 
 [workspace.dependencies]
-# Внутрішні крейти workspace
+# Internal workspace crates
 pear-core = { path = "crates/pear-core" }
 pear-audio = { path = "crates/pear-audio" }
 pear-storage = { path = "crates/pear-storage" }
 
-# UI (єдина UI-залежність — gpui-kit 0.12.x, бекенд gpui-pre за замовчуванням)
+# UI (sole UI dependency: gpui-kit 0.12.x, default gpui-pre backend)
 gpui-kit = "0.12"
 
-# Дата та час (узгоджено з gpui-kit)
+# Date and time (aligned with gpui-kit)
 jiff = { version = "1.0", features = ["serde"] }
 
-# Асинхронність та канали
+# Async runtime and channels
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
 flume = "0.11"
 
-# Серіалізація та конфігурація
+# Serialization and configuration
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "1.2"
 
-# Помилки та логування
+# Errors and logging
 thiserror = "2"
 anyhow = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 
-# Мережа
+# Networking
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
 bytes = "1"
 
-# Аудіо та DSP
+# Audio and DSP
 cpal = "0.18"
 ringbuf = "0.4"
 rustfft = "6"
 symphonia = { version = "0.6", features = ["aac", "flac", "isomp4", "mkv", "mp3", "ogg", "pcm", "vorbis", "wav"] }
 symphonia-opus = "0.1"
 
-# Сховище та кеш
+# Storage and caching
 rusqlite = { version = "0.43", features = ["bundled"] }
 directories = "6"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
@@ -63,7 +63,7 @@ oo7 = "0.6"
 # YouTube Music API
 rustypipe = { version = "0.11", features = ["userdata"] }
 
-# Допоміжні примітиви
+# Utility primitives
 uuid = { version = "1", features = ["v4", "serde"] }
 
 [workspace.lints.rust]
@@ -74,7 +74,7 @@ unwrap_used = "deny"
 expect_used = "deny"
 
 [profile.dev]
-# Оптимізуємо важкі залежності в dev-режимі для плавних 120 FPS під час розробки
+# Optimize heavy dependencies in dev mode for smooth 120 FPS during development
 opt-level = 0
 
 [profile.dev.package."*"]

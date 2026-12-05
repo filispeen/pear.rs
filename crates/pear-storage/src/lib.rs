@@ -1,4 +1,4 @@
-//! Локальне сховище `pear-rs`: SQLite у WAL-режимі, кеш метаданих, обкладинки, конфігурація та системний keyring.
+//! Local storage for `pear-rs`: SQLite in WAL mode, metadata cache, cover art, configuration, and system keyring.
 
 pub mod config_store;
 pub mod covers;

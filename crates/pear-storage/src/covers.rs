@@ -9,19 +9,19 @@ use uuid::Uuid;
 
 use crate::error::{StorageError, StorageResult};
 
-/// Результат збереження обкладинки в дисковому кеші.
+/// Result of storing a cover image in the disk cache.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CachedCover {
     pub path: PathBuf,
     pub bytes: Vec<u8>,
     pub width: u32,
     pub height: u32,
-    /// Домінантний акцентний RGB-колір для динамічної теми інтерфейсу.
+    /// Dominant accent RGB color for dynamic UI theming.
     pub accent_rgb: [u8; 3],
 }
 
-/// Дисковий LRU-кеш обкладинок із валідацією, опціональним масштабуванням
-/// та витягненням акцентного кольору.
+/// Disk LRU cache for cover art with validation, optional resizing,
+/// and accent color extraction.
 #[derive(Debug, Clone)]
 pub struct CoverCache {
     dir: PathBuf,
@@ -30,7 +30,7 @@ pub struct CoverCache {
 }
 
 impl CoverCache {
-    /// Створює дисковий кеш обкладинок у каталозі `dir` з обмеженням розміру `max_bytes`.
+    /// Creates a disk cover cache in `dir` with a `max_bytes` size limit.
     pub fn new(dir: PathBuf, max_bytes: u64, max_dimension: u32) -> StorageResult<Self> {
         fs::create_dir_all(&dir)?;
         Ok(Self {
@@ -40,48 +40,48 @@ impl CoverCache {
         })
     }
 
-    /// Каталог кешу на диску.
+    /// Cache directory on disk.
     #[must_use]
     pub fn dir(&self) -> &Path {
         &self.dir
     }
 
-    /// Детермінований ключ кешу для URL (64-бітний FNV-1a у hex).
+    /// Deterministic cache key for a URL (64-bit FNV-1a in hex).
     #[must_use]
     pub fn cache_key(url: &str) -> String {
         format!("{:016x}", fnv1a_64(url.as_bytes()))
     }
 
-    /// Шлях до потенційного кешованого файлу обкладинки для `url`.
+    /// Path to the cached cover file for `url`.
     #[must_use]
     pub fn entry_path(&self, url: &str) -> PathBuf {
         self.dir.join(format!("{}.png", Self::cache_key(url)))
     }
 
-    /// Повертає шлях до обкладинки, якщо вона вже є в дисковому кеші.
+    /// Returns the cover path if it already exists in the disk cache.
     #[must_use]
     pub fn get_path(&self, url: &str) -> Option<PathBuf> {
         let path = self.entry_path(url);
         if path.is_file() { Some(path) } else { None }
     }
 
-    /// Зчитує обкладинку з кешу, якщо вона присутня на диску.
+    /// Reads a cover image from the cache if present on disk.
     pub fn get(&self, url: &str) -> StorageResult<Option<Vec<u8>>> {
         let path = self.entry_path(url);
         if !path.is_file() {
             return Ok(None);
         }
         let data = fs::read(&path)?;
-        trace!(path = %path.display(), bytes = data.len(), "обкладинку прочитано з кешу");
+        trace!(path = %path.display(), bytes = data.len(), "read cover from cache");
         Ok(Some(data))
     }
 
-    /// Валідує, нормалізує (до `max_dimension`), зберігає обкладинку атомарно на диск,
-    /// обчислює акцентний колір і застосовує LRU-обмеження розміру кешу.
+    /// Validates, normalizes (up to `max_dimension`), atomically saves the cover to disk,
+    /// computes the accent color, and enforces the LRU cache size limit.
     pub fn put(&self, url: &str, raw_bytes: &[u8]) -> StorageResult<CachedCover> {
         if raw_bytes.is_empty() {
             return Err(StorageError::InvalidData(
-                "порожній буфер зображення обкладинки".to_owned(),
+                "empty cover image buffer".to_owned(),
             ));
         }
 
@@ -116,7 +116,7 @@ impl CoverCache {
             height,
             bytes = bytes.len(),
             ?accent_rgb,
-            "обкладинку збережено в дисковий кеш"
+            "saved cover to disk cache"
         );
 
         Ok(CachedCover {
@@ -128,13 +128,13 @@ impl CoverCache {
         })
     }
 
-    /// Витягує домінантний акцентний RGB-колір із сирих байтів зображення (PNG/JPEG/WebP).
+    /// Extracts the dominant accent RGB color from raw image bytes (PNG/JPEG/WebP).
     pub fn extract_accent_rgb(raw_bytes: &[u8]) -> StorageResult<[u8; 3]> {
         let img = image::load_from_memory(raw_bytes)?;
         Ok(compute_accent_rgb(&img))
     }
 
-    /// Повертає сумарний обсяг кешованих обкладинок у байтах.
+    /// Returns the total size of cached covers in bytes.
     pub fn total_bytes(&self) -> StorageResult<u64> {
         let mut total = 0u64;
         for entry in self.list_cache_files()? {
@@ -143,7 +143,7 @@ impl CoverCache {
         Ok(total)
     }
 
-    /// Очищає всі файли в дисковому кеші обкладинок і повертає кількість видалених файлів.
+    /// Clears all files in the disk cover cache and returns the number of removed files.
     pub fn clear(&self) -> StorageResult<usize> {
         let files = self.list_cache_files()?;
         let mut removed = 0usize;
@@ -162,7 +162,7 @@ impl CoverCache {
             return Ok(());
         }
 
-        // Сортуємо від найстаріших до найновіших (LRU за часом модифікації).
+        // Sort from oldest to newest (LRU by modification time).
         files.sort_by_key(|f| f.modified);
         for entry in files {
             if total <= self.max_bytes {
@@ -219,7 +219,7 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
     hash
 }
 
-/// Обирає виразний акцентний RGB-колір обкладинки (віддає перевагу насиченим середнім тонам).
+/// Picks a vivid accent RGB color from cover art (preferring saturated mid-tones).
 fn compute_accent_rgb(img: &DynamicImage) -> [u8; 3] {
     let small = img.thumbnail(32, 32).to_rgb8();
     let mut weighted_r = 0.0_f64;

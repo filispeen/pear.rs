@@ -14,25 +14,25 @@ use tracing::{debug, trace, warn};
 
 use crate::error::{AudioError, AudioResult};
 
-/// Мінімальний дозволений розмір чанка кешу (4 КіБ).
+/// Minimum allowed cache chunk size (4 KiB).
 const MIN_CHUNK_SIZE: usize = 4 * 1024;
 
-/// Конфігурація HTTP Range-потоку та адаптивного кешу чанків.
+/// Configuration for HTTP Range streaming and the adaptive chunk cache.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamConfig {
-    /// Базовий розмір одного чанка в байтах (за замовчуванням 256 КіБ).
+    /// Base size of a single chunk in bytes (default 256 KiB).
     pub chunk_size: usize,
-    /// Початкова кількість чанків за один HTTP Range-запит (після старту або seek).
+    /// Initial number of chunks per HTTP Range request (after start or seek).
     pub min_fetch_chunks: usize,
-    /// Максимальна кількість чанків за один послідовний Range-запит.
+    /// Maximum number of chunks per sequential Range request.
     pub max_fetch_chunks: usize,
-    /// Верхня межа оперативної пам'яті для кешу чанків (LRU-витіснення).
+    /// Upper RAM limit for the chunk cache (LRU eviction).
     pub max_cached_bytes: usize,
-    /// Максимальна кількість спроб оновлення URL при HTTP 403/410.
+    /// Maximum number of URL refresh attempts on HTTP 403/410.
     pub max_url_refreshes: u8,
-    /// Таймаут одного HTTP Range-запиту.
+    /// Timeout for a single HTTP Range request.
     pub request_timeout: Duration,
-    /// Заголовок User-Agent для запитів.
+    /// User-Agent header for HTTP requests.
     pub user_agent: String,
 }
 
@@ -69,7 +69,7 @@ impl StreamConfig {
     }
 }
 
-/// Отриманий URL аудіопотоку разом із відомими метаданими контейнера.
+/// Resolved audio stream URL along with known container metadata.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedStreamUrl {
     pub url: String,
@@ -78,7 +78,7 @@ pub struct ResolvedStreamUrl {
 }
 
 impl ResolvedStreamUrl {
-    /// Створює опис потоку лише з URL.
+    /// Creates a stream descriptor from a URL only.
     #[must_use]
     pub fn new(url: impl Into<String>) -> Self {
         Self {
@@ -89,13 +89,13 @@ impl ResolvedStreamUrl {
     }
 }
 
-/// Асинхронний результат резолвера свіжого URL аудіопотоку.
+/// Asynchronous result from resolving a fresh audio stream URL.
 pub type ResolveUrlFuture<'a> =
     Pin<Box<dyn Future<Output = AudioResult<ResolvedStreamUrl>> + Send + 'a>>;
 
-/// Трейт для прозорого оновлення протухлих URL потоків YouTube (HTTP 403/410).
+/// Trait for transparently refreshing expired YouTube stream URLs (HTTP 403/410).
 pub trait StreamUrlResolver: Send + Sync {
-    /// Повертає свіжий URL аудіопотоку для вказаного `track_id`.
+    /// Returns a fresh audio stream URL for the given `track_id`.
     fn resolve_stream_url<'a>(&'a self, track_id: &'a TrackId) -> ResolveUrlFuture<'a>;
 }
 
@@ -203,41 +203,41 @@ impl StreamSharedState {
     }
 }
 
-/// Потокобезпечний спостерігач стану буферизації `HttpRangeStream`.
+/// Thread-safe observer of `HttpRangeStream` buffering state.
 ///
-/// Може клонуватися й утримуватися в `AudioEngine` навіть після передачі
-/// самого потоку в `SymphoniaDecoder`.
+/// Can be cloned and held in `AudioEngine` even after moving
+/// the stream itself into `SymphoniaDecoder`.
 #[derive(Debug, Clone)]
 pub struct StreamBufferHandle {
     shared: Arc<StreamSharedState>,
 }
 
 impl StreamBufferHandle {
-    /// Загальний розмір аудіопотоку в байтах, якщо сервер його повідомив.
+    /// Total audio stream size in bytes if reported by the server.
     #[must_use]
     pub fn total_len(&self) -> Option<u64> {
         self.shared.total_len()
     }
 
-    /// Поточний обсяг закешованих даних у байтах.
+    /// Current amount of cached data in bytes.
     #[must_use]
     pub fn cached_bytes(&self) -> usize {
         self.shared.lock().cached_bytes
     }
 
-    /// Визначений MIME-тип потоку (з початкових метаданих або `Content-Type`).
+    /// Detected stream MIME type (from initial metadata or `Content-Type`).
     #[must_use]
     pub fn mime_type(&self) -> Option<String> {
         self.shared.lock().mime_type.clone()
     }
 
-    /// Об'єднані закешовані діапазони у байтах `[start, end)`.
+    /// Merged cached byte ranges `[start, end)`.
     #[must_use]
     pub fn buffered_byte_ranges(&self) -> Vec<(u64, u64)> {
         self.shared.buffered_byte_ranges()
     }
 
-    /// Проєкція закешованих діапазонів байтів у `BufferedRange` (мілісекунди).
+    /// Projects cached byte ranges into `BufferedRange` (milliseconds).
     #[must_use]
     pub fn buffered_ranges(&self, duration_ms: u64) -> Vec<BufferedRange> {
         let Some(total_len) = self.total_len() else {
@@ -247,18 +247,18 @@ impl StreamBufferHandle {
         byte_ranges_to_ms(&ranges, total_len, duration_ms)
     }
 
-    /// Останній HTTP-статус протухлого URL (403/410), якщо оновлення не вдалося.
+    /// Last HTTP status of an expired URL (403/410) if refresh failed.
     #[must_use]
     pub fn last_expired_status(&self) -> Option<u16> {
         self.shared.lock().last_expired_status
     }
 }
 
-/// HTTP Range-потік із адаптивним кешем чанків та автооновленням протухлих URL.
+/// HTTP Range stream with an adaptive chunk cache and automatic expired-URL refresh.
 ///
-/// Реалізує [`MediaSource`] для Symphonia. Операції `Read` виконують мережеві
-/// запити через переданий [`Handle`] і повинні викликатися з виділеного
-/// декодувального OS-потоку (не з UI-потоку GPUI та не з worker-потоку Tokio).
+/// Implements [`MediaSource`] for Symphonia. `Read` operations perform network
+/// requests through the supplied [`Handle`] and must run on a dedicated
+/// decoding OS thread (not on the GPUI UI thread or a Tokio worker thread).
 pub struct HttpRangeStream {
     track_id: TrackId,
     client: Client,
@@ -272,8 +272,8 @@ pub struct HttpRangeStream {
 }
 
 impl HttpRangeStream {
-    /// Відкриває HTTP Range-потік і попередньо підвантажує перший чанк
-    /// для миттєвого визначення довжини та заголовка контейнера.
+    /// Opens an HTTP Range stream and prefetches the first chunk
+    /// to determine length and container headers immediately.
     pub fn open(
         track_id: TrackId,
         initial: ResolvedStreamUrl,
@@ -306,7 +306,7 @@ impl HttpRangeStream {
         Ok(stream)
     }
 
-    /// Повертає потокобезпечний спостерігач стану буферизації.
+    /// Returns a thread-safe buffering state observer.
     #[must_use]
     pub fn buffer_handle(&self) -> StreamBufferHandle {
         StreamBufferHandle {
@@ -314,13 +314,13 @@ impl HttpRangeStream {
         }
     }
 
-    /// Повертає активний URL потоку (може змінитися після автооновлення).
+    /// Returns the active stream URL (may change after automatic refresh).
     #[must_use]
     pub fn current_url(&self) -> String {
         self.shared.lock().url.clone()
     }
 
-    /// Проєкція закешованих діапазонів у `BufferedRange` (мілісекунди).
+    /// Projects cached ranges into `BufferedRange` (milliseconds).
     #[must_use]
     pub fn buffered_ranges(&self, duration_ms: u64) -> Vec<BufferedRange> {
         self.buffer_handle().buffered_ranges(duration_ms)
@@ -364,7 +364,7 @@ impl HttpRangeStream {
                             track_id = %self.track_id,
                             status,
                             attempt = refreshes_used,
-                            "URL аудіопотоку застарів, виконую автооновлення"
+                            "audio stream URL expired, refreshing automatically"
                         );
                         let fresh = resolver.resolve_stream_url(&self.track_id).await?;
                         let mut state = self.shared.lock();
@@ -394,7 +394,7 @@ impl HttpRangeStream {
         end_byte: u64,
     ) -> AudioResult<usize> {
         let range_header = format!("bytes={start_byte}-{end_byte}");
-        trace!(track_id = %self.track_id, range = %range_header, "HTTP Range запит");
+        trace!(track_id = %self.track_id, range = %range_header, "HTTP Range request");
 
         let mut response = self
             .client
@@ -428,7 +428,7 @@ impl HttpRangeStream {
 
         if !matches!(status, StatusCode::PARTIAL_CONTENT | StatusCode::OK) {
             return Err(AudioError::Network(format!(
-                "неочікуваний HTTP-статус {status} для аудіопотоку"
+                "unexpected HTTP status {status} for audio stream"
             )));
         }
 
@@ -491,7 +491,7 @@ impl HttpRangeStream {
             track_id = %self.track_id,
             chunks_cached = count,
             total_cached_bytes = state.cached_bytes,
-            "оновлено адаптивний кеш аудіопотоку"
+            "updated adaptive audio stream cache"
         );
         Ok(count)
     }
@@ -602,17 +602,17 @@ impl Seek for HttpRangeStream {
         let next = match pos {
             SeekFrom::Start(offset) => offset,
             SeekFrom::Current(delta) => self.position.checked_add_signed(delta).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidInput, "некоректне зміщення seek")
+                io::Error::new(io::ErrorKind::InvalidInput, "invalid seek offset")
             })?,
             SeekFrom::End(delta) => {
                 let total = self.shared.total_len().ok_or_else(|| {
                     io::Error::new(
                         io::ErrorKind::Unsupported,
-                        "розмір потоку невідомий для SeekFrom::End",
+                        "stream length unknown for SeekFrom::End",
                     )
                 })?;
                 total.checked_add_signed(delta).ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidInput, "некоректне зміщення від кінця")
+                    io::Error::new(io::ErrorKind::InvalidInput, "invalid seek offset from end")
                 })?
             }
         };
@@ -637,7 +637,7 @@ struct ContentRange {
     total: Option<u64>,
 }
 
-/// Парсить HTTP-заголовок `Content-Range` (наприклад `bytes 0-1023/4096` або `bytes */4096`).
+/// Parses an HTTP `Content-Range` header (for example `bytes 0-1023/4096` or `bytes */4096`).
 fn parse_content_range(value: &str) -> Option<ContentRange> {
     let rest = value.trim().strip_prefix("bytes ")?.trim();
     let (range_part, total_part) = rest.split_once('/')?;
@@ -663,7 +663,7 @@ fn parse_content_range(value: &str) -> Option<ContentRange> {
     })
 }
 
-/// Розрізає завантажений буфер на вирівняні чанки розміром `chunk_size` (zero-copy через `Bytes`).
+/// Splits a downloaded buffer into aligned chunks of `chunk_size` (zero-copy via `Bytes`).
 fn slice_into_chunks(start_byte: u64, data: Bytes, chunk_size: usize) -> Vec<(u64, Bytes)> {
     if data.is_empty() || chunk_size == 0 {
         return Vec::new();

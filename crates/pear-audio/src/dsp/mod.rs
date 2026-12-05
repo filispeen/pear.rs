@@ -10,7 +10,7 @@ pub use dynamics::{
 };
 pub use fft_tap::{FFT_SIZE, FftTapProducer, SpectrumAnalyzer, create_fft_tap};
 
-/// Команди живого оновлення DSP-параметрів без блокування аудіопотоку.
+/// Commands for live DSP parameter updates without blocking the audio stream.
 #[derive(Debug, Clone)]
 pub enum DspCommand {
     SetVolume(f32),
@@ -28,8 +28,8 @@ pub enum DspCommand {
     ResetState,
 }
 
-/// Повний модульний DSP-ланцюг між декодером і виводом CPAL:
-/// `Gain/Volume → Speed/Resampler → Parametric EQ → Audio Compressor → Silence Detector → Crossfade → FFT Tap`.
+/// Full modular DSP chain between the decoder and CPAL output:
+/// `Gain/Volume, Speed/Resampler, Parametric EQ, Audio Compressor, Silence Detector, Crossfade, FFT Tap`.
 pub struct DspPipeline {
     cmd_rx: Receiver<DspCommand>,
     channels: usize,
@@ -50,7 +50,7 @@ pub struct DspPipeline {
 }
 
 impl DspPipeline {
-    /// Створює DSP-пайплайн і повертає `(DspPipeline, Sender<DspCommand>, SpectrumAnalyzer)`.
+    /// Creates the DSP pipeline and returns `(DspPipeline, Sender<DspCommand>, SpectrumAnalyzer)`.
     #[must_use]
     pub fn new(output_sample_rate: u32, channels: usize, spectrum_bars: usize) -> (Self, Sender<DspCommand>, SpectrumAnalyzer) {
         let (cmd_tx, cmd_rx) = flume::unbounded();
@@ -79,7 +79,7 @@ impl DspPipeline {
         (pipeline, cmd_tx, analyzer)
     }
 
-    /// Застосовує всі накопичені DSP-команди перед обробкою чергового PCM-блоку.
+    /// Applies all queued DSP commands before processing the next PCM block.
     pub fn drain_commands(&mut self) {
         while let Ok(cmd) = self.cmd_rx.try_recv() {
             match cmd {
@@ -137,9 +137,9 @@ impl DspPipeline {
         self.crossfade
     }
 
-    /// Пропускає декодований блок через увесь DSP-ланцюг у `out_buf` (перевикористовуваний буфер).
+    /// Runs a decoded block through the entire DSP chain into `out_buf` (reusable buffer).
     ///
-    /// Повертає `true`, якщо детектор тиші зафіксував тривалу тишу на цьому блоці.
+    /// Returns `true` if the silence detector detected sustained silence in this block.
     pub fn process_block(
         &mut self,
         input: &[f32],
@@ -154,22 +154,22 @@ impl DspPipeline {
             return false;
         }
 
-        // 1. Speed + Sample-rate resampling + канальна адаптація у `out_buf`.
+        // 1. Speed, sample-rate resampling, and channel adaptation into `out_buf`.
         self.resample_into(input, input_channels, input_sample_rate, out_buf);
 
-        // 2. Parametric EQ (10-смугові biquad-фільтри).
+        // 2. Parametric EQ (10-band biquad filters).
         self.eq.process_interleaved(out_buf, self.channels);
 
         // 3. Dynamic Audio Compressor.
         self.compressor.process_interleaved(out_buf, self.channels);
 
-        // 4. Silence Detector (до фінального регулювання гучності, щоб тиха гучність не вважалася тишею).
+        // 4. Silence Detector (before final volume scaling so low volume is not treated as silence).
         let is_silent = self.silence.analyze(out_buf, self.channels);
 
-        // 5. Gain / Volume зі згладжуванням рампи (без клацань) та опціональною експоненційною кривою.
+        // 5. Gain / Volume with click-free ramp smoothing and optional exponential curve.
         self.apply_volume_ramp(out_buf);
 
-        // 6. Lock-free FFT Tap для візуалізатора.
+        // 6. Lock-free FFT Tap for the visualizer.
         self.fft_tap.tap_interleaved(out_buf, self.channels);
 
         is_silent
@@ -180,7 +180,7 @@ impl DspPipeline {
             return 0.0;
         }
         if self.exponential_volume {
-            // Експоненційна крива ~60 дБ динамічного діапазону (як у PEAR Precise Volume).
+            // Exponential curve with ~60 dB dynamic range (like PEAR Precise Volume).
             let v = self.target_volume;
             ((10.0_f32.powf(v * 2.0) - 1.0) / 99.0).clamp(0.0, 1.0)
         } else {
@@ -190,7 +190,7 @@ impl DspPipeline {
 
     fn apply_volume_ramp(&mut self, samples: &mut [f32]) {
         let target = self.target_linear_gain();
-        let step = 1.0 / ((self.output_sample_rate as f32) * 0.015).max(1.0); // ~15 мс плавна рампа
+        let step = 1.0 / ((self.output_sample_rate as f32) * 0.015).max(1.0); // ~15 ms smooth ramp
 
         for frame in samples.chunks_mut(self.channels) {
             let diff = target - self.current_gain;
@@ -220,7 +220,7 @@ impl DspPipeline {
         let ratio =
             (f64::from(in_sr) * f64::from(self.playback_speed)) / f64::from(self.output_sample_rate);
 
-        // Швидкий шлях 1:1 без інтерполяції (найчастіший випадок 48 kHz @ 1.0x).
+        // 1:1 fast path without interpolation (common case: 48 kHz at 1.0x).
         if (ratio - 1.0).abs() < 1e-6 && in_ch == self.channels {
             out_buf.extend_from_slice(input);
             let last_start = (in_frames - 1) * in_ch;
@@ -294,11 +294,11 @@ mod tests {
         let mut out = Vec::with_capacity(2048);
         dsp.process_block(&input, 2, 48_000, &mut out);
 
-        // При швидкості 2.0x кількість вихідних семплів приблизно вдвічі менша.
+        // At 2.0x speed, the output sample count is roughly halved.
         let out_frames = out.len() / 2;
         assert!((475..=485).contains(&out_frames), "unexpected out_frames: {out_frames}");
 
-        // Після Mute вихідний сигнал плавно сходить у 0.
+        // After Mute, the output signal smoothly ramps down to 0.
         assert!(tx.send(DspCommand::SetMuted(true)).is_ok());
         for _ in 0..4 {
             dsp.process_block(&input, 2, 48_000, &mut out);

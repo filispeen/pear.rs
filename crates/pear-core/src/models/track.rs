@@ -13,19 +13,19 @@ macro_rules! define_string_id {
         pub struct $name(String);
 
         impl $name {
-            /// Створює ідентифікатор із довільного рядка.
+            /// Creates an identifier from any string.
             #[must_use]
             pub fn new(value: impl Into<String>) -> Self {
                 Self(value.into())
             }
 
-            /// Повертає внутрішній рядковий зріз.
+            /// Returns the inner string slice.
             #[must_use]
             pub fn as_str(&self) -> &str {
                 &self.0
             }
 
-            /// Перевіряє, чи ідентифікатор порожній.
+            /// Returns whether the identifier is empty.
             #[must_use]
             pub fn is_empty(&self) -> bool {
                 self.0.trim().is_empty()
@@ -59,24 +59,24 @@ macro_rules! define_string_id {
 }
 
 define_string_id!(
-    /// Ідентифікатор треку (YouTube video ID).
+    /// Track identifier (YouTube video ID).
     TrackId
 );
 define_string_id!(
-    /// Ідентифікатор виконавця (browse/channel ID).
+    /// Artist identifier (browse/channel ID).
     ArtistId
 );
 define_string_id!(
-    /// Ідентифікатор альбому (browse ID).
+    /// Album identifier (browse ID).
     AlbumId
 );
 define_string_id!(
-    /// Ідентифікатор плейлиста (YouTube playlist ID або локальний UUID).
+    /// Playlist identifier (YouTube playlist ID or local UUID).
     PlaylistId
 );
 
 impl TrackId {
-    /// Валідоване створення `TrackId` із відкиданням порожніх значень.
+    /// Validated `TrackId` constructor rejecting empty values.
     pub fn try_new(value: impl Into<String>) -> CoreResult<Self> {
         let raw = value.into();
         let trimmed = raw.trim();
@@ -87,7 +87,7 @@ impl TrackId {
     }
 }
 
-/// Зображення обкладинки або аватара з відомими розмірами.
+/// Cover art or avatar image with known dimensions.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Thumbnail {
     pub url: String,
@@ -111,7 +111,7 @@ impl Thumbnail {
     }
 }
 
-/// Скорочене посилання на виконавця у метаданих треку або альбому.
+/// Compact artist reference in track or album metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArtistRef {
     pub id: Option<ArtistId>,
@@ -128,7 +128,7 @@ impl ArtistRef {
     }
 }
 
-/// Скорочене посилання на альбом у метаданих треку.
+/// Compact album reference in track metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AlbumRef {
     pub id: Option<AlbumId>,
@@ -145,7 +145,7 @@ impl AlbumRef {
     }
 }
 
-/// Статус оцінки треку користувачем.
+/// User rating status for a track.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LikeStatus {
@@ -155,7 +155,7 @@ pub enum LikeStatus {
     Dislike,
 }
 
-/// Основна доменна модель аудіотреку YouTube Music.
+/// Core domain model for a YouTube Music audio track.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Track {
     pub id: TrackId,
@@ -163,7 +163,7 @@ pub struct Track {
     #[serde(default)]
     pub artists: Vec<ArtistRef>,
     pub album: Option<AlbumRef>,
-    /// Тривалість у мілісекундах (зручно для JSON, SQLite і точного seek).
+    /// Duration in milliseconds (convenient for JSON, SQLite, and accurate seeking).
     pub duration_ms: Option<u64>,
     #[serde(default)]
     pub thumbnails: Vec<Thumbnail>,
@@ -173,7 +173,7 @@ pub struct Track {
     pub is_available: bool,
     #[serde(default)]
     pub like_status: LikeStatus,
-    /// Службовий ідентифікатор елемента плейлиста YouTube (потрібен для видалення з плейлиста).
+    /// Internal YouTube playlist item ID (required for removing from a playlist).
     pub playlist_set_video_id: Option<String>,
 }
 
@@ -182,7 +182,7 @@ const fn default_is_available() -> bool {
 }
 
 impl Track {
-    /// Створює мінімальний трек із базовими полями.
+    /// Creates a minimal track with basic fields.
     #[must_use]
     pub fn new(id: TrackId, title: impl Into<String>) -> Self {
         Self {
@@ -199,13 +199,13 @@ impl Track {
         }
     }
 
-    /// Тривалість треку як `std::time::Duration`.
+    /// Track duration as `std::time::Duration`.
     #[must_use]
     pub fn duration(&self) -> Option<Duration> {
         self.duration_ms.map(Duration::from_millis)
     }
 
-    /// Відформатований рядок виконавців (наприклад `"Artist A, Artist B"`).
+    /// Formatted artist string (for example `"Artist A, Artist B"`).
     #[must_use]
     pub fn artists_display(&self) -> String {
         if self.artists.is_empty() {
@@ -218,15 +218,15 @@ impl Track {
             .join(", ")
     }
 
-    /// Відформатована тривалість (`M:SS`, `H:MM:SS` або `--:--`).
+    /// Formatted duration (`M:SS`, `H:MM:SS`, or `--:--`).
     #[must_use]
     pub fn duration_display(&self) -> String {
         self.duration()
             .map_or_else(|| "--:--".to_owned(), format_duration)
     }
 
-    /// Обирає оптимальну обкладинку для заданої цільової ширини:
-    /// найменшу серед тих, чия ширина `>= target_width`, або найбільшу доступну.
+    /// Selects the optimal cover image for the given target width:
+    /// the smallest one with width `>= target_width`, or the largest available.
     #[must_use]
     pub fn best_thumbnail(&self, target_width: u32) -> Option<&Thumbnail> {
         let smallest_matching = self
@@ -238,7 +238,7 @@ impl Track {
         smallest_matching.or_else(|| self.largest_thumbnail())
     }
 
-    /// Повертає обкладинку з найбільшою роздільною здатністю.
+    /// Returns the highest-resolution cover image.
     #[must_use]
     pub fn largest_thumbnail(&self) -> Option<&Thumbnail> {
         self.thumbnails
@@ -247,14 +247,14 @@ impl Track {
             .or_else(|| self.thumbnails.first())
     }
 
-    /// Пряме посилання на трек у YouTube Music.
+    /// Direct URL to the track on YouTube Music.
     #[must_use]
     pub fn watch_url(&self) -> String {
         format!("https://music.youtube.com/watch?v={}", self.id)
     }
 }
 
-/// Форматує `Duration` у вигляд `M:SS` або `H:MM:SS`.
+/// Formats a `Duration` as `M:SS` or `H:MM:SS`.
 #[must_use]
 pub fn format_duration(duration: Duration) -> String {
     let total_secs = duration.as_secs();

@@ -8,7 +8,7 @@ use pear_core::{AppCommand, SearchFilter};
 
 use crate::app::AppShell;
 
-/// Екран Search із фільтрами категорій (інпут і live-підказки InnerTube підключаються на Етапі 3–4).
+/// Search screen with category filters (input and live InnerTube suggestions connect in Stages 3 and 4).
 pub fn render_search(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoElement {
     let active_filter = shell.search_filter;
     let entries = shell.queue_entries.clone();
@@ -41,7 +41,7 @@ pub fn render_search(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoE
                 .text_sm()
                 .text_color(cx.theme().muted_foreground)
                 .child(Icon::new(IconName::Search).size_4())
-                .child("Search input & InnerTube live suggestions connect in Stage 3–4..."),
+                .child("Search input & InnerTube live suggestions connect in Stages 3 and 4..."),
         )
         .child(
             h_flex()

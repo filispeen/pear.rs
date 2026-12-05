@@ -84,7 +84,7 @@ fn render_nav_button(
     btn
 }
 
-/// Навігаційна бокова панель із підтримкою режиму Compact Sidebar.
+/// Navigation sidebar supporting Compact Sidebar mode.
 pub fn render_sidebar(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoElement {
     let compact = shell.compact_sidebar;
     let current = shell.history.current();

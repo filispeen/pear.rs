@@ -1,91 +1,79 @@
-# PLAN.md — Дорожня карта та стан реалізації `pear-rs`
+# PLAN.md: Roadmap and implementation status for `pear-rs`
 
-## Зафіксовані архітектурні рішення
+## Architectural decisions
 
-- **InnerTube-клієнт**: Варіант А — `rustypipe` (`0.11`) + тонкий модуль авторизованих мутацій (`pear-ytm::actions`), ізольовані за трейтом `YtmProvider`. Ліцензія: `GPL-3.0-or-later`.
-- **UI**: `gpui-kit = "0.12"` (дефолтний бекенд `gpui-pre`, міграція на `gpui-fast` опціональна пізніше).
-- **Декодування аудіо**: `symphonia = "0.6"` + `symphonia-opus = "0.1"` (pure Rust, без C/CMake).
-- **Залежності**: додаються в кореневий `Cargo.toml` поетапно, лише коли реально використовуються.
+- InnerTube client: Option A, `rustypipe` (`0.11`) plus a thin authenticated mutations module (`pear-ytm::actions`), isolated behind the `YtmProvider` trait. License: `GPL-3.0-or-later`.
+- UI: `gpui-kit = "0.12"` (default `gpui-pre` backend; optional migration to `gpui-fast` later).
+- Audio decoding: `symphonia = "0.6"` with `symphonia-opus = "0.1"` (pure Rust, no C or CMake).
+- Dependencies: added to the root `Cargo.toml` incrementally, only when actually used.
 
----
+## Stage 1: Workspace, `pear-core`, and `pear-app` UI shell (Completed)
 
-## Етап 1 — Workspace, `pear-core` і каркас UI `pear-app` ✅ ЗАВЕРШЕНО
+- [x] Step 1.1: `rust-toolchain.toml`, root `Cargo.toml`, `crates/pear-core/Cargo.toml`, `error.rs`, `models/track.rs`.
+- [x] Step 1.2: `pear-core/src/models/{collection.rs, queue.rs}` (`PlaybackQueue`, `RepeatMode`, non-destructive `Shuffle`, `insert_next`, `move_entry`, `peek_next`).
+- [x] Step 1.3: `pear-core/src/{state.rs, events.rs, config.rs}` (`PlayerSnapshot`, `SponsorSegment`, `EventBus` on `flume`, `AppConfig` with TOML and `settings.json`).
+- [x] Step 1.4: `crates/pear-app/Cargo.toml`, `main.rs`, `router.rs` (`NavigationHistory` Back/Forward), `theme.rs` (`Theme::change` and `Theme::update`).
+- [x] Step 1.5: `app.rs` (`AppShell` with `cx.spawn` subscription to `EventBus`), `ui/{titlebar, sidebar, player_bar, right_panel}.rs`, Stage 1 test coordinator.
+- [x] Step 1.6: `ui/pages/{mod, home, explore, library, search, settings, plugins}.rs` (6 screens, Album/Playlist/Artist previews, live theme accents, 1-click catalog of 15 plugins).
 
-- [x] **Крок 1.1**: `rust-toolchain.toml`, кореневий `Cargo.toml`, `crates/pear-core/Cargo.toml`, `error.rs`, `models/track.rs`.
-- [x] **Крок 1.2**: `pear-core/src/models/{collection.rs, queue.rs}` (`PlaybackQueue`, `RepeatMode`, неруйнівний `Shuffle`, `insert_next`, `move_entry`, `peek_next`).
-- [x] **Крок 1.3**: `pear-core/src/{state.rs, events.rs, config.rs}` (`PlayerSnapshot`, `SponsorSegment`, `EventBus` на `flume`, `AppConfig` з TOML та `settings.json`).
-- [x] **Крок 1.4**: `crates/pear-app/Cargo.toml`, `main.rs`, `router.rs` (`NavigationHistory` Back/Forward), `theme.rs` (`Theme::change` + `Theme::update`).
-- [x] **Крок 1.5**: `app.rs` (`AppShell` із підпискою `cx.spawn` на `EventBus`), `ui/{titlebar, sidebar, player_bar, right_panel}.rs`, тестовий координатор Етапу 1.
-- [x] **Крок 1.6**: `ui/pages/{mod, home, explore, library, search, settings, plugins}.rs` (6 екранів, прев'ю Album/Playlist/Artist, живі акценти теми, 1-клік каталог 15 плагінів).
+Verified: `cargo test --workspace` (15 tests: 14 in `pear-core`, 1 in `pear-app`) and `cargo clippy --workspace --all-targets` passed with 0 errors and 0 warnings.
 
-**Перевірено:** `cargo test --workspace` (15 тестів: 14 у `pear-core`, 1 у `pear-app`) + `cargo clippy --workspace --all-targets` — 0 помилок, 0 попереджень.
+## Stage 2: Audio engine `pear-audio` (Completed)
 
----
-
-## Етап 2 — Аудіо-рушій `pear-audio` ✅ ЗАВЕРШЕНО
-
-- [x] **Крок 2.1 (`step-2.1-audio-dsp.patch`)**:
+- [x] Step 2.1 (`step-2.1-audio-dsp.patch`):
   - `crates/pear-audio/Cargo.toml`, `src/lib.rs`, `src/error.rs`.
-  - Повний lock-free DSP-ланцюг у `src/dsp/`:
-    - `biquad.rs` — 10-смуговий параметричний EQ (RBJ biquad у `f64`, пресети Flat/BassBoost/Vocal/Rock/Electronic).
-    - `dynamics.rs` — `AudioCompressor`, `SilenceDetector`, `CrossfadeConfig` (equal-power).
-    - `fft_tap.rs` — lock-free `FftTapProducer` (`ringbuf`) + `SpectrumAnalyzer` (`rustfft`, вікно Ханна, логарифмічні смуги).
-    - `mod.rs` — `DspPipeline` + `DspCommand` + плавна рампа гучності (експоненційна/лінійна) + потоковий ресемплер швидкості/sample-rate.
-- [x] **Крок 2.2 (`step-2.2-audio-stream.patch`)**:
-  - Додати `reqwest = "0.12"` (`rustls-tls`, `stream`), `symphonia = "0.6"`, `symphonia-opus = "0.1"`, `bytes = "1"`, `tokio`, `tracing`, `pear-core` у `pear-audio`.
-  - `crates/pear-audio/src/stream.rs`: HTTP Range streaming (`MediaSource` для Symphonia), адаптивний кеш чанків, звітність `BufferedRange`, автооновлення протухлих URL потоків YouTube (HTTP 403/410) через трейт `StreamUrlResolver`.
-  - `crates/pear-audio/src/decoder.rs`: `SymphoniaDecoder` із реєстрацією `symphonia_opus::OpusDecoder` + AAC/MP3/FLAC/Vorbis, точний `seek(position_ms)`, конвертація у `f32` interleaved PCM.
-- [x] **Крок 2.3 (`step-2.3-audio-engine.patch`)**:
-  - Додати `cpal = "0.18"`.
-  - `crates/pear-audio/src/output.rs`: real-time CPAL вивід із lock-free `ringbuf::HeapRb<f32>` (0 алокацій і 0 mutex у callback), перелік пристроїв та перемикання на льоту.
-  - `crates/pear-audio/src/engine.rs`: `AudioEngine` (оркестрація decode thread ↔ `DspPipeline` ↔ `ringbuf` ↔ CPAL ↔ `EventBus`, play/pause/stop/seek/volume/speed/crossfade hook, віддача `SpectrumAnalyzer`).
+  - Complete lock-free DSP chain in `src/dsp/`:
+    - `biquad.rs`: 10-band parametric EQ (RBJ biquad in `f64`, Flat/BassBoost/Vocal/Rock/Electronic presets).
+    - `dynamics.rs`: `AudioCompressor`, `SilenceDetector`, `CrossfadeConfig` (equal-power).
+    - `fft_tap.rs`: lock-free `FftTapProducer` (`ringbuf`) and `SpectrumAnalyzer` (`rustfft`, Hann window, logarithmic bands).
+    - `mod.rs`: `DspPipeline`, `DspCommand`, smooth volume ramp (exponential/linear), and streaming speed/sample-rate resampler.
+- [x] Step 2.2 (`step-2.2-audio-stream.patch`):
+  - Added `reqwest = "0.12"` (`rustls-tls`, `stream`), `symphonia = "0.6"`, `symphonia-opus = "0.1"`, `bytes = "1"`, `tokio`, `tracing`, and `pear-core` to `pear-audio`.
+  - `crates/pear-audio/src/stream.rs`: HTTP Range streaming (`MediaSource` for Symphonia), adaptive chunk cache, `BufferedRange` reporting, and automatic refresh of expired YouTube stream URLs (HTTP 403/410) through the `StreamUrlResolver` trait.
+  - `crates/pear-audio/src/decoder.rs`: `SymphoniaDecoder` with `symphonia_opus::OpusDecoder` registration plus AAC/MP3/FLAC/Vorbis, accurate `seek(position_ms)`, and conversion to `f32` interleaved PCM.
+- [x] Step 2.3 (`step-2.3-audio-engine.patch`):
+  - Added `cpal = "0.18"`.
+  - `crates/pear-audio/src/output.rs`: real-time CPAL output with lock-free `ringbuf::HeapRb<f32>` (0 allocations and 0 mutexes in the callback), device listing, and hot switching.
+  - `crates/pear-audio/src/engine.rs`: `AudioEngine` orchestrating the decode thread, `DspPipeline`, `ringbuf`, CPAL, and `EventBus` (play/pause/stop/seek/volume/speed/crossfade hook, plus `SpectrumAnalyzer` access).
 
----
+## Stage 3: `pear-ytm` and `pear-storage` (Completed)
 
-## Етап 3 — `pear-ytm` + `pear-storage` ✅ ЗАВЕРШЕНО
+- [x] Step 3.1 (`step-3.1-storage-db.patch`): `rusqlite = "0.43"` (`bundled`, WAL mode) with DB migrations, metadata cache (tracks/albums/playlists), local playlists, history, queue persistence, and disk cover cache (`directories`, `image`).
+- [x] Step 3.2 (`step-3.2-storage-secrets-config.patch`): system keyring (`keyring` / `oo7`) for tokens and cookies without plaintext secret storage, plus `config.toml` load/save and `settings.json` import/export.
+- [x] Step 3.3 (`step-3.3-ytm-provider.patch`): `YtmProvider` trait and `rustypipe = "0.11"` integration (Home, Explore, Charts, Moods, Search with suggestions, Album, Playlist, Artist, Radio, Related, Lyrics fallback, and Opus/AAC audio stream resolver with bitrate selection).
+- [x] Step 3.4 (`step-3.4-ytm-auth-actions.patch`): authentication (Google OAuth Device Flow and Cookie auth through `pear-storage` keyring) and thin `actions.rs` module (mutations: like/dislike, playlist management, library/history sync).
 
-- [x] **Крок 3.1 (`step-3.1-storage-db.patch`)**: `rusqlite = "0.43"` (`bundled`, WAL-режим) — міграції БД, кеш метаданих (треки/альбоми/плейлисти), локальні плейлисти, історія, збереження/відновлення черги, дисковий кеш обкладинок (`directories`, `image`).
-- [x] **Крок 3.2 (`step-3.2-storage-secrets-config.patch`)**: системний keyring (`keyring` / `oo7`) для токенів/cookies без зберігання секретів у відкритому вигляді + завантаження/збереження `config.toml` та імпорт/експорт `settings.json`.
-- [x] **Крок 3.3 (`step-3.3-ytm-provider.patch`)**: трейт `YtmProvider`, інтеграція `rustypipe = "0.11"` (Home, Explore, Charts, Moods, Search + suggestions, Album, Playlist, Artist, Radio, Related, Lyrics fallback, резолвер аудіопотоків Opus/AAC із вибором бітрейту).
-- [x] **Крок 3.4 (`step-3.4-ytm-auth-actions.patch`)**: авторизація (Google OAuth Device Flow + Cookie auth через `pear-storage` keyring) та тонкий модуль `actions.rs` (мутації: like/dislike, керування плейлистами, синхронізація бібліотеки/історії).
+Verified: `cargo test --workspace` (53 tests: 14 `pear-core`, 20 `pear-audio`, 9 `pear-storage`, 9 `pear-ytm`, 1 `pear-app`) and `cargo clippy --workspace --all-targets` passed with 0 errors and 0 warnings.
 
-**Перевірено:** `cargo test --workspace` (53 тести: 14 `pear-core`, 20 `pear-audio`, 9 `pear-storage`, 9 `pear-ytm`, 1 `pear-app`) + `cargo clippy --workspace --all-targets` — 0 помилок, 0 попереджень.
+## Stage 4: UI integration with real audio, API, and OS (In progress)
 
----
+- [ ] Step 4.1 (Next step): replace `spawn_stage1_coordinator` in `pear-app` with a real `AppController` (`pear-audio`, `pear-ytm`, `pear-storage`), real YouTube Music playback, pixel-accurate `SeekBar` with buffering and SponsorBlock markers, and dynamic accent color from cover art.
+- [ ] Step 4.2: virtualized lists (`uniform_list` / `gpui-base` virtual list) for 1000+ tracks, async cover art cache in GPUI, and full Home / Explore / Library / Search (input with live suggestions) / Album / Playlist / Artist screens.
+- [ ] Step 4.3: Command Palette (`Ctrl+K` / `Cmd+K`), full keyboard navigation, queue drag-and-drop, Mini-Player / Picture-in-Picture window, and AccessKit roles.
+- [ ] Step 4.4: OS integrations with `souvlaki` (Windows SMTC, Linux MPRIS2, macOS Now Playing), system tray (`tray-icon`), and global hotkeys (`global-hotkey`).
 
-## Етап 4 — Інтеграція UI з реальним аудіо, API та ОС 🔄 У РОБОТІ
+## Stage 5: Modular plugin system `pear-plugins` (Planned)
 
-- [ ] **Крок 4.1 (НАСТУПНИЙ КРОК)**: Заміна `spawn_stage1_coordinator` у `pear-app` на реальний `AppController` (`pear-audio` + `pear-ytm` + `pear-storage`), реальне відтворення YouTube Music, піксельно-точний `SeekBar` із відображенням буферизації та SponsorBlock-маркерів, динамічний акцент з обкладинки.
-- [ ] **Крок 4.2**: Віртуалізовані списки (`uniform_list` / `gpui-base` virtual list) на 1000+ треків, асинхронний кеш обкладинок у GPUI, повноцінні екрани Home / Explore / Library / Search (інпут із live-підказками) / Album / Playlist / Artist.
-- [ ] **Крок 4.3**: Command Palette (`Ctrl+K` / `Cmd+K`), повна клавіатурна навігація, drag-and-drop у черзі, Mini-Player / Picture-in-Picture вікно, AccessKit-ролі.
-- [ ] **Крок 4.4**: Системні інтеграції ОС — `souvlaki` (Windows SMTC, Linux MPRIS2, macOS Now Playing), системний трей (`tray-icon`), глобальні гарячі клавіші (`global-hotkey`).
+- [ ] Step 5.1: `pear-plugins` crate with `PearPlugin` trait, typed settings schema with auto-generated UI in Plugins Manager, `PluginManager` with hot-toggle without restart, lifecycle hooks, DSP slots, and UI slots.
+- [ ] Steps 5.2 to 5.9 (1 to 2 plugins per step):
+  1. SponsorBlock (segment API, timeline markers, auto-skip)
+  2. Synced Lyrics (LRCLib API, YT Music fallback, auto-scroll, click-to-seek)
+  3. Discord Rich Presence (`discord-rich-presence`)
+  4. Scrobbler (Last.fm, ListenBrainz, offline retry queue in SQLite)
+  5. Equalizer (10-band UI and presets over `DspPipeline`)
+  6. Audio Compressor (threshold/ratio/attack/release UI over `DspPipeline`)
+  7. Crossfade (1 to 12 s smooth blending between tracks)
+  8. Skip Silences (dBFS threshold over `SilenceDetector`)
+  9. Exponential & Precise Volume (curve, fine wheel step, HUD)
+  10. Playback Speed (0.5x to 2.0x control in the player bar)
+  11. Skip Disliked Songs
+  12. Disable Autoplay
+  13. Notifications (`notify-rust` with cover art and buttons where supported by the OS)
+  14. Audio Visualizer (`SpectrumAnalyzer` rendering via GPUI Canvas)
+  15. Downloader (local stream saving plus tags and cover art via `lofty`)
 
----
+## Stage 6: Testing, edge cases, and optimization (Planned)
 
-## Етап 5 — Модульна система плагінів `pear-plugins` ⏳ ЗАПЛАНОВАНО
-
-- [ ] **Крок 5.1**: Крейт `pear-plugins` — трейт `PearPlugin`, типізована схема налаштувань з автогенерацією UI в Plugins Manager, `PluginManager` із hot-toggle без перезапуску, хуки життєвого циклу, DSP-слоти та UI-слоти.
-- [ ] **Кроки 5.2–5.9** (по 1–2 плагіни за крок):
-  1. **SponsorBlock** (API сегментів + маркери на таймлайні + автопропуск)
-  2. **Synced Lyrics** (LRCLib API + YT Music fallback + автопрокрутка + клік-seek)
-  3. **Discord Rich Presence** (`discord-rich-presence`)
-  4. **Scrobbler** (Last.fm + ListenBrainz + офлайн черга повтору в SQLite)
-  5. **Equalizer** (UI 10 смуг + пресети поверх `DspPipeline`)
-  6. **Audio Compressor** (UI порогу/ratio/attack/release поверх `DspPipeline`)
-  7. **Crossfade** (1–12 с плавне зведення між треками)
-  8. **Skip Silences** (dBFS поріг поверх `SilenceDetector`)
-  9. **Exponential & Precise Volume** (крива + точний крок колесом + HUD)
-  10. **Playback Speed** (0.5x–2.0x контрол у player bar)
-  11. **Skip Disliked Songs**
-  12. **Disable Autoplay**
-  13. **Notifications** (`notify-rust` із обкладинкою та кнопками де підтримує ОС)
-  14. **Audio Visualizer** (рендеринг `SpectrumAnalyzer` через GPUI Canvas)
-  15. **Downloader** (локальне збереження потоку + теги/обкладинка через `lofty`)
-
----
-
-## Етап 6 — Тестування, edge-cases та оптимізація ⏳ ЗАПЛАНОВАНО
-
-- [ ] Headless UI-тести через `gpui_kit::TestSupportExt`.
-- [ ] Обробка edge-cases: обрив/відновлення мережі, протухлі URL посеред треку, гаряча заміна аудіопристрою, коректний shutdown.
-- [ ] Профілювання пам'яті (< 120 МБ RAM) і кадрів (120 FPS), опціональний бенчмарк `gpui-fast`.
+- [ ] Headless UI tests via `gpui_kit::TestSupportExt`.
+- [ ] Edge-case handling: network drop/recovery, expired URLs mid-track, audio device hot-swap, and clean shutdown.
+- [ ] Memory profiling (< 120 MB RAM) and frame pacing (120 FPS), plus optional `gpui-fast` benchmark.

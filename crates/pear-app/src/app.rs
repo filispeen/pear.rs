@@ -9,7 +9,7 @@ use tracing::error;
 use crate::router::{NavigationHistory, Route};
 use crate::ui;
 
-/// Активна вкладка правої висувної панелі.
+/// Active tab of the right drawer panel.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum RightPanelTab {
     #[default]
@@ -29,7 +29,7 @@ impl RightPanelTab {
     }
 }
 
-/// Активна вкладка екрана Library.
+/// Active tab of the Library screen.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum LibraryTab {
     #[default]
@@ -64,7 +64,7 @@ impl LibraryTab {
     }
 }
 
-/// Головна оболонка вікна `pear-rs` (обгорнута у `Root` через `gpui_kit::open_window`).
+/// Main window shell for `pear-rs` (wrapped in `Root` via `gpui_kit::open_window`).
 pub struct AppShell {
     pub bus: EventBus,
     pub history: NavigationHistory,
@@ -85,7 +85,7 @@ impl AppShell {
         let compact_sidebar = config.theme.compact_sidebar;
         let event_rx = bus.subscribe_events();
 
-        // Неблокуючий підписник на події з фонового Tokio-рантайму у foreground-потоці GPUI.
+        // Non-blocking event subscriber from the background Tokio runtime on the GPUI foreground thread.
         cx.spawn(async move |this, cx| {
             while let Ok(event) = event_rx.recv_async().await {
                 let alive = this

@@ -1,19 +1,19 @@
 use serde::{Deserialize, Serialize};
 
-/// Налаштування динамічного аудіокомпресора.
+/// Dynamic audio compressor settings.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CompressorConfig {
     pub enabled: bool,
-    /// Поріг спрацьовування у dBFS (типово `-18.0`).
+    /// Trigger threshold in dBFS (default `-18.0`).
     pub threshold_db: f32,
-    /// Ступінь стиснення (`1.0..=20.0`, типово `4.0`).
+    /// Compression ratio (`1.0..=20.0`, default `4.0`).
     pub ratio: f32,
-    /// Час атаки в мілісекундах.
+    /// Attack time in milliseconds.
     pub attack_ms: f32,
-    /// Час відновлення в мілісекундах.
+    /// Release time in milliseconds.
     pub release_ms: f32,
-    /// Компенсаційне підсилення у дБ.
+    /// Makeup gain in dB.
     pub makeup_gain_db: f32,
 }
 
@@ -30,7 +30,7 @@ impl Default for CompressorConfig {
     }
 }
 
-/// Динамічний аудіокомпресор зі згладженим envelope follower без алокацій.
+/// Dynamic audio compressor with a smoothed envelope follower and zero allocations.
 #[derive(Debug, Clone)]
 pub struct AudioCompressor {
     config: CompressorConfig,
@@ -114,14 +114,14 @@ impl AudioCompressor {
     }
 }
 
-/// Налаштування детектора тиші (для плагіна Skip Silences).
+/// Silence detector settings (for the Skip Silences plugin).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SilenceConfig {
     pub enabled: bool,
-    /// Поріг тиші у dBFS (типово `-45.0`).
+    /// Silence threshold in dBFS (default `-45.0`).
     pub threshold_db: f32,
-    /// Мінімальна тривалість тиші (мс) перед спрацюванням.
+    /// Minimum silence duration (ms) before triggering.
     pub min_duration_ms: u32,
 }
 
@@ -135,7 +135,7 @@ impl Default for SilenceConfig {
     }
 }
 
-/// Детектор тривалої тиші за RMS рівнем блоку.
+/// Sustained silence detector based on block RMS level.
 #[derive(Debug, Clone)]
 pub struct SilenceDetector {
     config: SilenceConfig,
@@ -178,7 +178,7 @@ impl SilenceDetector {
         self.last_rms_db = -96.0;
     }
 
-    /// Аналізує блок PCM-семплів і повертає `true`, якщо активна тривала тиша.
+    /// Analyzes a PCM block and returns `true` if sustained silence is active.
     pub fn analyze(&mut self, samples: &[f32], channels: usize) -> bool {
         if !self.config.enabled || samples.is_empty() || channels == 0 {
             self.is_silent = false;
@@ -212,12 +212,12 @@ impl SilenceDetector {
     }
 }
 
-/// Налаштування плавного зведення треків (Crossfade).
+/// Smooth track crossfade settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CrossfadeConfig {
     pub enabled: bool,
-    /// Тривалість зведення у мілісекундах (`1000..=12000`).
+    /// Crossfade duration in milliseconds (`1000..=12000`).
     pub duration_ms: u32,
 }
 
@@ -231,7 +231,7 @@ impl Default for CrossfadeConfig {
 }
 
 impl CrossfadeConfig {
-    /// Обчислює equal-power коефіцієнти `(fade_out, fade_in)` для прогресу `t ∈ [0.0, 1.0]`.
+    /// Computes equal-power `(fade_out, fade_in)` gains for progress `t` in `[0.0, 1.0]`.
     #[must_use]
     pub fn equal_power_gains(t: f32) -> (f32, f32) {
         let clamped = t.clamp(0.0, 1.0);
@@ -289,9 +289,9 @@ mod tests {
             min_duration_ms: 100,
         };
         let mut det = SilenceDetector::new(48_000, cfg);
-        let silent_block = vec![0.0_f32; 2_400 * 2]; // 50 мс стерео
+        let silent_block = vec![0.0_f32; 2_400 * 2]; // 50 ms stereo
         assert!(!det.analyze(&silent_block, 2));
-        assert!(det.analyze(&silent_block, 2)); // 100 мс сумарно
+        assert!(det.analyze(&silent_block, 2)); // 100 ms total
 
         let loud_block = vec![0.5_f32; 256];
         assert!(!det.analyze(&loud_block, 2));

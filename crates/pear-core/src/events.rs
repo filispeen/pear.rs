@@ -8,7 +8,7 @@ use crate::error::{CoreError, CoreResult};
 use crate::models::{LikeStatus, QueueEntry, RepeatMode, Track, TrackId};
 use crate::state::{PlayerSnapshot, SponsorSegment};
 
-/// Рівень важливості toast-сповіщення в інтерфейсі.
+/// Severity level for UI toast notifications.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToastLevel {
     Info,
@@ -17,7 +17,7 @@ pub enum ToastLevel {
     Error,
 }
 
-/// Команди, які надсилають UI, системні хоткеї, SMTC/MPRIS або плагіни до фонового координатора.
+/// Commands sent from the UI, system hotkeys, SMTC/MPRIS, or plugins to the background coordinator.
 #[derive(Debug, Clone)]
 pub enum AppCommand {
     Play,
@@ -46,7 +46,7 @@ pub enum AppCommand {
     UpdateConfig(Box<AppConfig>),
 }
 
-/// Події, які розсилаються всім підписникам (GPUI UI, плагіни, SMTC/MPRIS, трей).
+/// Events broadcast to all subscribers (GPUI UI, plugins, SMTC/MPRIS, tray).
 #[derive(Debug, Clone)]
 pub enum AppEvent {
     PlayerStateChanged(PlayerSnapshot),
@@ -71,7 +71,7 @@ pub enum AppEvent {
     },
 }
 
-/// Неблокуюча шина команд і подій на базі `flume`, безпечна для мосту Tokio ↔ GPUI.
+/// Non-blocking `flume`-based command and event bus, safe for bridging Tokio and GPUI.
 #[derive(Clone)]
 pub struct EventBus {
     inner: Arc<EventBusInner>,
@@ -83,8 +83,8 @@ struct EventBusInner {
 }
 
 impl EventBus {
-    /// Створює нову шину подій і повертає пару `(EventBus, Receiver<AppCommand>)`
-    /// для фонового координатора команд.
+    /// Creates a new event bus and returns `(EventBus, Receiver<AppCommand>)`
+    /// for the background command coordinator.
     #[must_use]
     pub fn new() -> (Self, Receiver<AppCommand>) {
         let (command_tx, command_rx) = flume::unbounded();
@@ -97,7 +97,7 @@ impl EventBus {
         (bus, command_rx)
     }
 
-    /// Надсилає команду без блокування поточного потоку.
+    /// Sends a command without blocking the current thread.
     pub fn send_command(&self, command: AppCommand) -> CoreResult<()> {
         trace!(?command, "sending app command");
         self.inner
@@ -106,10 +106,10 @@ impl EventBus {
             .map_err(|_| CoreError::EventBusClosed)
     }
 
-    /// Реєструє нового підписника на потік подій `AppEvent`.
+    /// Registers a new subscriber to the `AppEvent` stream.
     ///
-    /// Повернутий `flume::Receiver` підтримує як синхронний `try_recv()` (для UI),
-    /// так і асинхронний `recv_async()` (для `cx.spawn` та Tokio-задач).
+    /// The returned `flume::Receiver` supports both synchronous `try_recv()` (for UI)
+    /// and asynchronous `recv_async()` (for `cx.spawn` and Tokio tasks).
     #[must_use]
     pub fn subscribe_events(&self) -> Receiver<AppEvent> {
         let (tx, rx) = flume::unbounded();
@@ -123,7 +123,7 @@ impl EventBus {
         rx
     }
 
-    /// Публікує подію всім активним підписникам, автоматично прибираючи закриті канали.
+    /// Publishes an event to all active subscribers, automatically pruning closed channels.
     pub fn publish_event(&self, event: AppEvent) {
         trace!(?event, "publishing app event");
         let mut subscribers = self
@@ -140,7 +140,7 @@ impl EventBus {
         }
     }
 
-    /// Кількість активних підписників на події.
+    /// Number of active event subscribers.
     #[must_use]
     pub fn subscriber_count(&self) -> usize {
         self.inner

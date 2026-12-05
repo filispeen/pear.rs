@@ -23,8 +23,8 @@ fn init_tracing() {
     tracing_subscriber::fmt().with_env_filter(filter).init();
 }
 
-/// Демонстраційна стартова черга для інтерактивної перевірки UI на Етапі 1
-/// (буде замінена реальними даними InnerTube на Етапі 3–4).
+/// Demo starter queue for interactive UI verification in Stage 1
+/// (to be replaced with real InnerTube data in Stages 3 and 4).
 fn demo_tracks() -> Vec<Track> {
     let mut t1 = Track::new(TrackId::new("demo_01"), "Instant Crush");
     t1.artists = vec![
@@ -83,8 +83,8 @@ fn publish_all(bus: &EventBus, queue: &PlaybackQueue, snapshot: &PlayerSnapshot)
     bus.publish_event(AppEvent::PlayerStateChanged(snapshot.clone()));
 }
 
-/// Тимчасовий фоновий координатор Етапу 1 на базі `PlaybackQueue`, що перевіряє повний
-/// неблокуючий цикл `UI -> EventBus -> Tokio -> EventBus -> GPUI` до інтеграції `pear-audio`.
+/// Temporary Stage 1 background coordinator backed by `PlaybackQueue` that verifies the full
+/// non-blocking `UI -> EventBus -> Tokio -> EventBus -> GPUI` loop before `pear-audio` integration.
 fn spawn_stage1_coordinator(
     runtime: &tokio::runtime::Runtime,
     bus: EventBus,
@@ -106,7 +106,7 @@ fn spawn_stage1_coordinator(
         };
         sync_snapshot(&queue, &mut snapshot);
 
-        // Невелика затримка перед першою публікацією, щоб UI встиг зареєструвати підписку.
+        // Brief delay before the initial broadcast so the UI can register its subscription.
         tokio::time::sleep(Duration::from_millis(80)).await;
         publish_all(&bus, &queue, &snapshot);
 
@@ -261,7 +261,7 @@ fn main() -> anyhow::Result<()> {
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx| {
-            // Обов'язкова ініціалізація GPUI Kit до створення будь-яких вікон.
+            // Required GPUI Kit initialization before opening any windows.
             gpui_kit::init(cx);
             theme::configure_initial_theme(config.theme.mode, cx);
 

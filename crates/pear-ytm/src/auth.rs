@@ -9,10 +9,10 @@ use tracing::{debug, info};
 
 use crate::error::{YtmError, YtmResult};
 
-/// Походження YouTube Music для обчислення заголовка `SAPISIDHASH`.
+/// YouTube Music origin used for computing the `SAPISIDHASH` header.
 pub const YTM_ORIGIN: &str = "https://music.youtube.com";
 
-/// Стан авторизації користувача в YouTube Music.
+/// User authentication state for YouTube Music.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AuthStatus {
@@ -40,7 +40,7 @@ impl AuthStatus {
     }
 }
 
-/// Перевірені cookie-облікові дані для авторизованих запитів `WEB_REMIX`.
+/// Validated cookie credentials for authenticated `WEB_REMIX` requests.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CookieCredentials {
     cookie_header: String,
@@ -48,12 +48,12 @@ pub struct CookieCredentials {
 }
 
 impl CookieCredentials {
-    /// Валідує рядок `Cookie` і витягує `SAPISID` або `__Secure-3PAPISID`.
+    /// Validates a `Cookie` header string and extracts `SAPISID` or `__Secure-3PAPISID`.
     pub fn parse(cookie_header: &str) -> YtmResult<Self> {
         let cleaned = cookie_header.trim().replace(['\r', '\n'], "");
         let Some(sapisid) = extract_sapisid(&cleaned) else {
             return Err(YtmError::InvalidQuery(
-                "cookie не містить SAPISID або __Secure-3PAPISID".to_owned(),
+                "cookie does not contain SAPISID or __Secure-3PAPISID".to_owned(),
             ));
         };
         Ok(Self {
@@ -72,7 +72,7 @@ impl CookieCredentials {
         &self.sapisid
     }
 
-    /// Генерує заголовок `Authorization: SAPISIDHASH <ts>_<sha1>` для поточного часу.
+    /// Generates the `Authorization: SAPISIDHASH <ts>_<sha1>` header for the current timestamp.
     #[must_use]
     pub fn authorization_header(&self, origin: &str) -> String {
         let secs = u64::try_from(Timestamp::now().as_second()).unwrap_or(0);
@@ -80,7 +80,7 @@ impl CookieCredentials {
     }
 }
 
-/// Параметри Google OAuth 2.0 Device Flow (RFC 8628).
+/// Google OAuth 2.0 Device Flow (RFC 8628) configuration.
 #[derive(Debug, Clone)]
 pub struct OAuthDeviceFlowConfig {
     pub client_id: String,
@@ -91,7 +91,7 @@ pub struct OAuthDeviceFlowConfig {
 }
 
 impl OAuthDeviceFlowConfig {
-    /// Створює конфігурацію для стандартних Google OAuth 2.0 Device Flow ендпоїнтів.
+    /// Creates configuration for the standard Google OAuth 2.0 Device Flow endpoints.
     #[must_use]
     pub fn google(client_id: impl Into<String>, client_secret: impl Into<String>) -> Self {
         Self {
@@ -104,7 +104,7 @@ impl OAuthDeviceFlowConfig {
     }
 }
 
-/// Код підтвердження для відображення користувачу під час OAuth Device Flow.
+/// Verification code displayed to the user during OAuth Device Flow.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceCodePrompt {
     pub device_code: String,
@@ -114,7 +114,7 @@ pub struct DeviceCodePrompt {
     pub interval_secs: u64,
 }
 
-/// Збережений OAuth-токен (живе виключно в системному keyring через `SecretVault`).
+/// Stored OAuth token (kept exclusively in the system keyring via `SecretVault`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OAuthToken {
     pub access_token: String,
@@ -130,7 +130,7 @@ impl OAuthToken {
     }
 }
 
-/// Результат одного кроку опитування OAuth Device Flow.
+/// Result of a single OAuth Device Flow poll attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DevicePollOutcome {
     Pending,
@@ -138,7 +138,7 @@ pub enum DevicePollOutcome {
     Authorized(OAuthToken),
 }
 
-/// Менеджер авторизації YouTube Music поверх системного keyring (`pear_storage::SecretVault`).
+/// YouTube Music authentication manager backed by the system keyring (`pear_storage::SecretVault`).
 #[derive(Clone)]
 pub struct YtmAuthManager {
     vault: SecretVault,
@@ -162,7 +162,7 @@ impl YtmAuthManager {
         self
     }
 
-    /// Поточний статус збереженої сесії у системному keyring.
+    /// Current status of the session stored in the system keyring.
     pub fn status(&self) -> YtmResult<AuthStatus> {
         let has_cookie = self.load_cookies()?.is_some();
         let has_oauth = self.load_oauth_token()?.is_some();
@@ -174,23 +174,23 @@ impl YtmAuthManager {
         })
     }
 
-    /// Зберігає HTTP-заголовок `Cookie` у системному keyring після валідації `SAPISID`.
+    /// Saves an HTTP `Cookie` header to the system keyring after validating `SAPISID`.
     pub fn save_cookie_header(&self, raw_cookie: &str) -> YtmResult<CookieCredentials> {
         let creds = CookieCredentials::parse(raw_cookie)?;
         self.vault
             .set_ytm_cookies(creds.cookie_header())
             .map_err(|err| YtmError::Client(err.to_string()))?;
-        info!("збережено cookies YouTube Music у системний keyring");
+        info!("saved YouTube Music cookies to system keyring");
         Ok(creds)
     }
 
-    /// Парсить Netscape `cookies.txt`, валідує `SAPISID` і зберігає в системному keyring.
+    /// Parses Netscape `cookies.txt`, validates `SAPISID`, and saves to the system keyring.
     pub fn save_cookie_txt(&self, netscape_txt: &str) -> YtmResult<CookieCredentials> {
         let header = parse_netscape_cookies_txt(netscape_txt);
         self.save_cookie_header(&header)
     }
 
-    /// Зчитує збережені cookie-облікові дані з системного keyring.
+    /// Reads saved cookie credentials from the system keyring.
     pub fn load_cookies(&self) -> YtmResult<Option<CookieCredentials>> {
         let raw = self
             .vault
@@ -202,33 +202,33 @@ impl YtmAuthManager {
         }
     }
 
-    /// Видаляє cookies із системного keyring.
+    /// Removes cookies from the system keyring.
     pub fn clear_cookies(&self) -> YtmResult<()> {
         self.vault
             .clear_ytm_cookies()
             .map_err(|err| YtmError::Client(err.to_string()))
     }
 
-    /// Зчитує OAuth-токен із системного keyring.
+    /// Reads the OAuth token from the system keyring.
     pub fn load_oauth_token(&self) -> YtmResult<Option<OAuthToken>> {
         self.vault
             .get_json::<OAuthToken>(SECRET_YTM_OAUTH_TOKEN)
             .map_err(|err| YtmError::Client(err.to_string()))
     }
 
-    /// Зберігає OAuth-токен у системному keyring.
+    /// Saves the OAuth token to the system keyring.
     pub fn save_oauth_token(&self, token: &OAuthToken) -> YtmResult<()> {
         self.vault
             .set_json(SECRET_YTM_OAUTH_TOKEN, token)
             .map_err(|err| YtmError::Client(err.to_string()))
     }
 
-    /// Ініціює Google OAuth 2.0 Device Flow і повертає `user_code` та `verification_url`.
+    /// Starts Google OAuth 2.0 Device Flow and returns `user_code` and `verification_url`.
     pub async fn request_oauth_device_code(&self) -> YtmResult<DeviceCodePrompt> {
         let cfg = self
             .oauth
             .as_ref()
-            .ok_or_else(|| YtmError::InvalidQuery("OAuth Device Flow не налаштовано".to_owned()))?;
+            .ok_or_else(|| YtmError::InvalidQuery("OAuth Device Flow is not configured".to_owned()))?;
         let resp = self
             .http
             .post(&cfg.device_code_url)
@@ -241,7 +241,7 @@ impl YtmAuthManager {
             .map_err(|err| YtmError::Client(err.to_string()))?;
         if !resp.status().is_success() {
             return Err(YtmError::Client(format!(
-                "OAuth device/code повернув HTTP {}",
+                "OAuth device/code returned HTTP {}",
                 resp.status()
             )));
         }
@@ -258,7 +258,7 @@ impl YtmAuthManager {
         })
     }
 
-    /// Опитує OAuth token endpoint; після підтвердження автоматично зберігає токен у keyring.
+    /// Polls the OAuth token endpoint and automatically saves the token to the keyring once approved.
     pub async fn poll_oauth_device_token(
         &self,
         prompt: &DeviceCodePrompt,
@@ -266,7 +266,7 @@ impl YtmAuthManager {
         let cfg = self
             .oauth
             .as_ref()
-            .ok_or_else(|| YtmError::InvalidQuery("OAuth Device Flow не налаштовано".to_owned()))?;
+            .ok_or_else(|| YtmError::InvalidQuery("OAuth Device Flow is not configured".to_owned()))?;
         let resp = self
             .http
             .post(&cfg.token_url)
@@ -288,13 +288,13 @@ impl YtmAuthManager {
             return match error_code.as_str() {
                 "authorization_pending" => Ok(DevicePollOutcome::Pending),
                 "slow_down" => Ok(DevicePollOutcome::SlowDown),
-                other => Err(YtmError::Client(format!("помилка OAuth Device Flow: {other}"))),
+                other => Err(YtmError::Client(format!("OAuth Device Flow error: {other}"))),
             };
         }
 
         let access_token = raw
             .access_token
-            .ok_or_else(|| YtmError::Client("OAuth відповідь не містить access_token".to_owned()))?;
+            .ok_or_else(|| YtmError::Client("OAuth response does not contain access_token".to_owned()))?;
         let expires_in = i64::try_from(raw.expires_in.unwrap_or(3_600)).unwrap_or(3_600);
         let token = OAuthToken {
             access_token,
@@ -303,16 +303,16 @@ impl YtmAuthManager {
             expires_at_unix_secs: Timestamp::now().as_second().saturating_add(expires_in),
         };
         self.save_oauth_token(&token)?;
-        info!("OAuth-токен успішно збережено в системний keyring");
+        info!("saved OAuth token to system keyring");
         Ok(DevicePollOutcome::Authorized(token))
     }
 
-    /// Оновлює прострочений OAuth access token через `refresh_token` у keyring.
+    /// Refreshes an expired OAuth access token using `refresh_token` in the keyring.
     pub async fn refresh_oauth_token(&self) -> YtmResult<OAuthToken> {
         let cfg = self
             .oauth
             .as_ref()
-            .ok_or_else(|| YtmError::InvalidQuery("OAuth Device Flow не налаштовано".to_owned()))?;
+            .ok_or_else(|| YtmError::InvalidQuery("OAuth Device Flow is not configured".to_owned()))?;
         let existing = self.load_oauth_token()?.ok_or(YtmError::AuthRequired)?;
         let refresh = existing.refresh_token.clone().ok_or(YtmError::AuthRequired)?;
 
@@ -330,7 +330,7 @@ impl YtmAuthManager {
             .map_err(|err| YtmError::Client(err.to_string()))?;
         if !resp.status().is_success() {
             return Err(YtmError::Client(format!(
-                "оновлення OAuth-токена повернуло HTTP {}",
+                "OAuth token refresh returned HTTP {}",
                 resp.status()
             )));
         }
@@ -340,7 +340,7 @@ impl YtmAuthManager {
             .map_err(|err| YtmError::Client(err.to_string()))?;
         let access_token = raw
             .access_token
-            .ok_or_else(|| YtmError::Client("відповідь refresh не містить access_token".to_owned()))?;
+            .ok_or_else(|| YtmError::Client("refresh response does not contain access_token".to_owned()))?;
         let expires_in = i64::try_from(raw.expires_in.unwrap_or(3_600)).unwrap_or(3_600);
         let updated = OAuthToken {
             access_token,
@@ -349,17 +349,17 @@ impl YtmAuthManager {
             expires_at_unix_secs: Timestamp::now().as_second().saturating_add(expires_in),
         };
         self.save_oauth_token(&updated)?;
-        debug!("оновлено OAuth access token у системному keyring");
+        debug!("refreshed OAuth access token in system keyring");
         Ok(updated)
     }
 
-    /// Синхронізує збережені в keyring cookies із екземпляром `RustyPipe`.
+    /// Syncs cookies stored in the keyring with the `RustyPipe` instance.
     pub async fn sync_rustypipe_session(&self, rp: &RustyPipe) -> YtmResult<()> {
         if let Some(creds) = self.load_cookies()? {
             rp.user_auth_set_cookie(creds.cookie_header())
                 .await
                 .map_err(|err| YtmError::Client(err.to_string()))?;
-            debug!("синхронізовано cookie-сесію з клієнтом RustyPipe");
+            debug!("synced cookie session with RustyPipe client");
         } else {
             rp.user_auth_remove_cookie()
                 .await
@@ -368,7 +368,7 @@ impl YtmAuthManager {
         Ok(())
     }
 
-    /// Повний вихід: очищає OAuth-токен та cookies із системного keyring.
+    /// Full sign-out: removes the OAuth token and cookies from the system keyring.
     pub fn sign_out(&self) -> YtmResult<()> {
         self.vault
             .clear_ytm_oauth_token()
@@ -376,7 +376,7 @@ impl YtmAuthManager {
         self.vault
             .clear_ytm_cookies()
             .map_err(|err| YtmError::Client(err.to_string()))?;
-        info!("виконано вихід з акаунту YouTube Music");
+        info!("signed out of YouTube Music account");
         Ok(())
     }
 }
@@ -399,7 +399,7 @@ struct RawTokenResponse {
     error: Option<String>,
 }
 
-/// Конвертує Netscape `cookies.txt` (фільтруючи `.youtube.com` / `.google.com`) у заголовок `Cookie`.
+/// Converts Netscape `cookies.txt` (filtering `.youtube.com` / `.google.com`) into a `Cookie` header.
 #[must_use]
 pub fn parse_netscape_cookies_txt(input: &str) -> String {
     let mut pairs = Vec::new();
@@ -426,7 +426,7 @@ pub fn parse_netscape_cookies_txt(input: &str) -> String {
     pairs.join("; ")
 }
 
-/// Витягує значення `SAPISID` або `__Secure-3PAPISID` із HTTP-заголовка `Cookie`.
+/// Extracts `SAPISID` or `__Secure-3PAPISID` from an HTTP `Cookie` header.
 #[must_use]
 pub fn extract_sapisid(cookie_header: &str) -> Option<String> {
     let mut fallback_3p: Option<String> = None;
@@ -449,7 +449,7 @@ pub fn extract_sapisid(cookie_header: &str) -> Option<String> {
     fallback_3p
 }
 
-/// Обчислює InnerTube-заголовок `SAPISIDHASH <unix_secs>_<sha1_hex>`.
+/// Computes the InnerTube `SAPISIDHASH <unix_secs>_<sha1_hex>` header.
 #[must_use]
 pub fn compute_sapisidhash(sapisid: &str, origin: &str, unix_secs: u64) -> String {
     let payload = format!("{unix_secs} {sapisid} {origin}");
@@ -457,7 +457,7 @@ pub fn compute_sapisidhash(sapisid: &str, origin: &str, unix_secs: u64) -> Strin
     format!("SAPISIDHASH {unix_secs}_{digest}")
 }
 
-/// Чистий pure-Rust SHA-1 (RFC 3174) для обчислення `SAPISIDHASH` без зайвих залежностей.
+/// Pure-Rust SHA-1 (RFC 3174) for computing `SAPISIDHASH` without extra dependencies.
 fn sha1_hex(data: &[u8]) -> String {
     let mut h0: u32 = 0x6745_2301;
     let mut h1: u32 = 0xEFCD_AB89;

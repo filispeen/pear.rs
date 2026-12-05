@@ -5,10 +5,10 @@ use serde::{Deserialize, Serialize};
 use crate::error::CoreResult;
 use crate::state::PlayerSnapshot;
 
-/// Поточна версія схеми конфігурації.
+/// Current configuration schema version.
 pub const CONFIG_SCHEMA_VERSION: u32 = 1;
 
-/// Режим оформлення інтерфейсу.
+/// Interface theme mode.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ThemeMode {
@@ -18,16 +18,16 @@ pub enum ThemeMode {
     System,
 }
 
-/// Налаштування зовнішнього вигляду застосунку.
+/// Application appearance settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ThemeConfig {
     pub mode: ThemeMode,
-    /// Динамічний акцентний колір з обкладинки поточного треку.
+    /// Dynamic accent color extracted from the current track cover art.
     pub dynamic_accent: bool,
-    /// Назва користувацької теми (якщо обрано зовнішній JSON/TOML файл).
+    /// Custom theme name (if an external JSON/TOML file is selected).
     pub custom_theme_name: Option<String>,
-    /// Компактний режим бокової панелі (тільки іконки).
+    /// Compact sidebar mode (icons only).
     pub compact_sidebar: bool,
 }
 
@@ -42,7 +42,7 @@ impl Default for ThemeConfig {
     }
 }
 
-/// Налаштування аудіо-рушія.
+/// Audio engine settings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AudioConfig {
@@ -50,7 +50,7 @@ pub struct AudioConfig {
     pub muted: bool,
     pub playback_speed: f32,
     pub preferred_device: Option<String>,
-    /// Розмір мережевого буфера потокового аудіо в кілобайтах.
+    /// Streaming audio network buffer size in kilobytes.
     pub buffer_size_kb: usize,
 }
 
@@ -66,7 +66,7 @@ impl Default for AudioConfig {
     }
 }
 
-/// Збережені стани та типізовані параметри модульних плагінів.
+/// Saved states and typed parameters for modular plugins.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PluginsConfig {
@@ -74,7 +74,7 @@ pub struct PluginsConfig {
     pub settings: BTreeMap<String, serde_json::Value>,
 }
 
-/// Повна конфігурація застосунку `pear-rs` із підтримкою TOML та експорту `settings.json`.
+/// Full `pear-rs` application configuration supporting TOML and `settings.json` export.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -96,14 +96,14 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
-    /// Перевіряє інваріанти конфігурації після завантаження або імпорту.
+    /// Validates configuration invariants after loading or importing.
     pub fn validate(&self) -> CoreResult<()> {
         PlayerSnapshot::validate_volume(self.audio.volume)?;
         PlayerSnapshot::validate_speed(self.audio.playback_speed)?;
         Ok(())
     }
 
-    /// Повертає, чи увімкнений плагін `plugin_id`, із fallback на `default_enabled`.
+    /// Returns whether `plugin_id` is enabled, falling back to `default_enabled`.
     #[must_use]
     pub fn is_plugin_enabled(&self, plugin_id: &str, default_enabled: bool) -> bool {
         self.plugins
@@ -113,29 +113,29 @@ impl AppConfig {
             .unwrap_or(default_enabled)
     }
 
-    /// Зберігає стан увімкнення конкретного плагіна.
+    /// Saves the enabled state of a specific plugin.
     pub fn set_plugin_enabled(&mut self, plugin_id: impl Into<String>, enabled: bool) {
         self.plugins.enabled.insert(plugin_id.into(), enabled);
     }
 
-    /// Серіалізує конфігурацію в TOML для локального збереження.
+    /// Serializes the configuration to TOML for local storage.
     pub fn to_toml_string(&self) -> CoreResult<String> {
         Ok(toml::to_string_pretty(self)?)
     }
 
-    /// Завантажує та валідує конфігурацію з TOML.
+    /// Loads and validates the configuration from TOML.
     pub fn from_toml_str(input: &str) -> CoreResult<Self> {
         let config: Self = toml::from_str(input)?;
         config.validate()?;
         Ok(config)
     }
 
-    /// Експортує конфігурацію в читабельний JSON (`settings.json`).
+    /// Exports the configuration to readable JSON (`settings.json`).
     pub fn to_json_pretty(&self) -> CoreResult<String> {
         Ok(serde_json::to_string_pretty(self)?)
     }
 
-    /// Імпортує та валідує конфігурацію з JSON (`settings.json`).
+    /// Imports and validates the configuration from JSON (`settings.json`).
     pub fn from_json_str(input: &str) -> CoreResult<Self> {
         let config: Self = serde_json::from_str(input)?;
         config.validate()?;
