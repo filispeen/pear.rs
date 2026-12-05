@@ -6,3 +6,4 @@ target/
 *.zip
 *.txt
 *.log
+*.py
