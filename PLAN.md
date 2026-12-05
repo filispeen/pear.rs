@@ -22,7 +22,7 @@
 
 ---
 
-## Етап 2 — Аудіо-рушій `pear-audio` 🔄 У РОБОТІ
+## Етап 2 — Аудіо-рушій `pear-audio` ✅ ЗАВЕРШЕНО
 
 - [x] **Крок 2.1 (`step-2.1-audio-dsp.patch`)**:
   - `crates/pear-audio/Cargo.toml`, `src/lib.rs`, `src/error.rs`.
@@ -31,20 +31,20 @@
     - `dynamics.rs` — `AudioCompressor`, `SilenceDetector`, `CrossfadeConfig` (equal-power).
     - `fft_tap.rs` — lock-free `FftTapProducer` (`ringbuf`) + `SpectrumAnalyzer` (`rustfft`, вікно Ханна, логарифмічні смуги).
     - `mod.rs` — `DspPipeline` + `DspCommand` + плавна рампа гучності (експоненційна/лінійна) + потоковий ресемплер швидкості/sample-rate.
-- [ ] **Крок 2.2 (НАСТУПНИЙ КРОК)**:
+- [x] **Крок 2.2 (`step-2.2-audio-stream.patch`)**:
   - Додати `reqwest = "0.12"` (`rustls-tls`, `stream`), `symphonia = "0.6"`, `symphonia-opus = "0.1"`, `bytes = "1"`, `tokio`, `tracing`, `pear-core` у `pear-audio`.
   - `crates/pear-audio/src/stream.rs`: HTTP Range streaming (`MediaSource` для Symphonia), адаптивний кеш чанків, звітність `BufferedRange`, автооновлення протухлих URL потоків YouTube (HTTP 403/410) через трейт `StreamUrlResolver`.
   - `crates/pear-audio/src/decoder.rs`: `SymphoniaDecoder` із реєстрацією `symphonia_opus::OpusDecoder` + AAC/MP3/FLAC/Vorbis, точний `seek(position_ms)`, конвертація у `f32` interleaved PCM.
-- [ ] **Крок 2.3**:
+- [x] **Крок 2.3 (`step-2.3-audio-engine.patch`)**:
   - Додати `cpal = "0.18"`.
   - `crates/pear-audio/src/output.rs`: real-time CPAL вивід із lock-free `ringbuf::HeapRb<f32>` (0 алокацій і 0 mutex у callback), перелік пристроїв та перемикання на льоту.
   - `crates/pear-audio/src/engine.rs`: `AudioEngine` (оркестрація decode thread ↔ `DspPipeline` ↔ `ringbuf` ↔ CPAL ↔ `EventBus`, play/pause/stop/seek/volume/speed/crossfade hook, віддача `SpectrumAnalyzer`).
 
 ---
 
-## Етап 3 — `pear-ytm` + `pear-storage` ⏳ ЗАПЛАНОВАНО
+## Етап 3 — `pear-ytm` + `pear-storage` 🔄 У РОБОТІ
 
-- [ ] **Крок 3.1 (`pear-storage`)**: `rusqlite = "0.43"` (`bundled`, WAL-режим) — міграції БД, кеш метаданих (треки/альбоми/плейлисти), локальні плейлисти, історія, збереження/відновлення черги, дисковий кеш обкладинок (`directories`, `image`).
+- [x] **Крок 3.1 (`step-3.1-storage-db.patch`)**: `rusqlite = "0.43"` (`bundled`, WAL-режим) — міграції БД, кеш метаданих (треки/альбоми/плейлисти), локальні плейлисти, історія, збереження/відновлення черги, дисковий кеш обкладинок (`directories`, `image`).
 - [ ] **Крок 3.2 (`pear-storage`)**: системний keyring (`keyring` / `oo7`) для токенів/cookies без зберігання секретів у відкритому вигляді + завантаження/збереження `config.toml` та імпорт/експорт `settings.json`.
 - [ ] **Крок 3.3 (`pear-ytm`)**: трейт `YtmProvider`, інтеграція `rustypipe = "0.11"` (Home, Explore, Charts, Moods, Search + suggestions, Album, Playlist, Artist, Radio, Related, Lyrics fallback, резолвер аудіопотоків Opus/AAC із вибором бітрейту).
 - [ ] **Крок 3.4 (`pear-ytm`)**: авторизація (Google OAuth Device Flow + Cookie auth через `pear-storage` keyring) та тонкий модуль `actions.rs` (мутації: like/dislike, керування плейлистами, синхронізація бібліотеки/історії).

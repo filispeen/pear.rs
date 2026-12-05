@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/pear-core",
     "crates/pear-audio",
+    "crates/pear-storage",
     "crates/pear-app",
 ]
 
@@ -48,6 +49,11 @@ ringbuf = "0.4"
 rustfft = "6"
 symphonia = { version = "0.6", features = ["aac", "flac", "isomp4", "mkv", "mp3", "ogg", "pcm", "vorbis", "wav"] }
 symphonia-opus = "0.1"
+
+# Сховище та кеш
+rusqlite = { version = "0.43", features = ["bundled"] }
+directories = "6"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 
 # Допоміжні примітиви
 uuid = { version = "1", features = ["v4", "serde"] }

@@ -1,0 +1,763 @@
+use std::path::Path;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use jiff::Timestamp;
+use pear_core::{
+    Album, AlbumId, PlaybackQueue, Playlist, PlaylistId, PlaylistSummary, Track, TrackId,
+};
+use rusqlite::{Connection, OptionalExtension as _, params};
+use serde::{Deserialize, Serialize};
+use tracing::{debug, info};
+use uuid::Uuid;
+
+use crate::error::{StorageError, StorageResult};
+
+/// Актуальна версія SQLite-схеми (`PRAGMA user_version`).
+pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+
+/// Запис історії прослуховування треку.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryEntry {
+    pub id: i64,
+    pub track: Track,
+    pub played_at: Timestamp,
+    pub played_ms: u64,
+}
+
+/// Збережений стан черги відтворення для відновлення після перезапуску.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedQueueState {
+    pub queue: PlaybackQueue,
+    pub position_ms: u64,
+    pub updated_at: Timestamp,
+}
+
+/// Потокобезпечний інтерфейс локальної бази даних SQLite (WAL-режим).
+///
+/// Усі методи є синхронними і мають викликатися з фонового `tokio::task::spawn_blocking`
+/// (ніколи з UI-потоку GPUI).
+#[derive(Clone)]
+pub struct StorageDb {
+    conn: Arc<Mutex<Connection>>,
+}
+
+impl StorageDb {
+    /// Відкриває або створює файл SQLite БД у WAL-режимі та застосовує міграції.
+    pub fn open(path: impl AsRef<Path>) -> StorageResult<Self> {
+        let path = path.as_ref();
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let conn = Connection::open(path)?;
+        configure_connection(&conn, true)?;
+        apply_migrations(&conn)?;
+        info!(path = %path.display(), schema_version = CURRENT_SCHEMA_VERSION, "відкрито SQLite сховище");
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    /// Відкриває ізольовану in-memory базу даних для тестів.
+    pub fn open_in_memory() -> StorageResult<Self> {
+        let conn = Connection::open_in_memory()?;
+        configure_connection(&conn, false)?;
+        apply_migrations(&conn)?;
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Повертає поточну версію схеми (`PRAGMA user_version`).
+    pub fn schema_version(&self) -> StorageResult<u32> {
+        let conn = self.lock();
+        let version: u32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        Ok(version)
+    }
+
+    /// Повертає активний режим журналу SQLite (наприклад `"wal"` для файлової БД).
+    pub fn journal_mode(&self) -> StorageResult<String> {
+        let conn = self.lock();
+        let mode: String = conn.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
+        Ok(mode)
+    }
+
+    // ── Кеш метаданих ────────────────────────────────────────────────────────
+
+    pub fn upsert_track(&self, track: &Track) -> StorageResult<()> {
+        let json = serde_json::to_string(track)?;
+        let now_ms = Timestamp::now().as_millisecond();
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO tracks_cache (id, json, updated_at_ms)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(id) DO UPDATE SET json = excluded.json, updated_at_ms = excluded.updated_at_ms",
+            params![track.id.as_str(), json, now_ms],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_track(&self, id: &TrackId) -> StorageResult<Option<Track>> {
+        let conn = self.lock();
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT json FROM tracks_cache WHERE id = ?1",
+                params![id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        raw.map(|s| serde_json::from_str(&s).map_err(StorageError::from))
+            .transpose()
+    }
+
+    pub fn upsert_album(&self, album: &Album) -> StorageResult<()> {
+        let json = serde_json::to_string(album)?;
+        let now_ms = Timestamp::now().as_millisecond();
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO albums_cache (id, json, updated_at_ms)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(id) DO UPDATE SET json = excluded.json, updated_at_ms = excluded.updated_at_ms",
+            params![album.id.as_str(), json, now_ms],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_album(&self, id: &AlbumId) -> StorageResult<Option<Album>> {
+        let conn = self.lock();
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT json FROM albums_cache WHERE id = ?1",
+                params![id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        raw.map(|s| serde_json::from_str(&s).map_err(StorageError::from))
+            .transpose()
+    }
+
+    pub fn upsert_playlist_cache(&self, playlist: &Playlist) -> StorageResult<()> {
+        let json = serde_json::to_string(playlist)?;
+        let now_ms = Timestamp::now().as_millisecond();
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO playlists_cache (id, json, updated_at_ms)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(id) DO UPDATE SET json = excluded.json, updated_at_ms = excluded.updated_at_ms",
+            params![playlist.id.as_str(), json, now_ms],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_playlist_cache(&self, id: &PlaylistId) -> StorageResult<Option<Playlist>> {
+        let conn = self.lock();
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT json FROM playlists_cache WHERE id = ?1",
+                params![id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        raw.map(|s| serde_json::from_str(&s).map_err(StorageError::from))
+            .transpose()
+    }
+
+    /// Видаляє застарілі записи з кешів метаданих, старіші за `max_age_secs`.
+    pub fn prune_metadata_cache(&self, max_age_secs: i64) -> StorageResult<usize> {
+        let cutoff_ms = Timestamp::now()
+            .as_millisecond()
+            .saturating_sub(max_age_secs.max(0).saturating_mul(1_000));
+        let conn = self.lock();
+        let mut deleted = 0usize;
+        deleted += conn.execute(
+            "DELETE FROM tracks_cache WHERE updated_at_ms < ?1",
+            params![cutoff_ms],
+        )?;
+        deleted += conn.execute(
+            "DELETE FROM albums_cache WHERE updated_at_ms < ?1",
+            params![cutoff_ms],
+        )?;
+        deleted += conn.execute(
+            "DELETE FROM playlists_cache WHERE updated_at_ms < ?1",
+            params![cutoff_ms],
+        )?;
+        Ok(deleted)
+    }
+
+    // ── Локальні плейлисти ───────────────────────────────────────────────────
+
+    /// Створює новий локальний плейлист у SQLite.
+    pub fn create_local_playlist(
+        &self,
+        title: &str,
+        description: Option<&str>,
+    ) -> StorageResult<Playlist> {
+        let trimmed = title.trim();
+        if trimmed.is_empty() {
+            return Err(StorageError::InvalidData(
+                "назва локального плейлиста не може бути порожньою".to_owned(),
+            ));
+        }
+        let id = PlaylistId::new(format!("local:{}", Uuid::new_v4()));
+        let now = Timestamp::now();
+        let now_ms = now.as_millisecond();
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO local_playlists (id, title, description, created_at_ms, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![id.as_str(), trimmed, description, now_ms, now_ms],
+        )?;
+        Ok(Playlist {
+            id,
+            title: trimmed.to_owned(),
+            author: None,
+            description: description.map(str::to_owned),
+            thumbnails: Vec::new(),
+            track_count: Some(0),
+            tracks: Vec::new(),
+            is_local: true,
+            updated_at: Some(now),
+        })
+    }
+
+    /// Повертає список усіх локальних плейлистів (відсортований за останнім оновленням).
+    pub fn list_local_playlists(&self) -> StorageResult<Vec<PlaylistSummary>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT p.id, p.title, COUNT(t.track_id) AS cnt
+             FROM local_playlists p
+             LEFT JOIN local_playlist_tracks t ON t.playlist_id = p.id
+             GROUP BY p.id, p.title, p.updated_at_ms
+             ORDER BY p.updated_at_ms DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let id: String = row.get(0)?;
+            let title: String = row.get(1)?;
+            let cnt: i64 = row.get(2)?;
+            Ok(PlaylistSummary {
+                id: PlaylistId::new(id),
+                title,
+                author: None,
+                track_count: Some(usize::try_from(cnt).unwrap_or(0)),
+                thumbnails: Vec::new(),
+                is_local: true,
+            })
+        })?;
+        let mut list = Vec::new();
+        for item in rows {
+            list.push(item?);
+        }
+        Ok(list)
+    }
+
+    /// Завантажує локальний плейлист разом із усіма треками у збереженому порядку.
+    pub fn get_local_playlist(&self, id: &PlaylistId) -> StorageResult<Option<Playlist>> {
+        let conn = self.lock();
+        let meta: Option<(String, Option<String>, i64)> = conn
+            .query_row(
+                "SELECT title, description, updated_at_ms FROM local_playlists WHERE id = ?1",
+                params![id.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        let Some((title, description, updated_at_ms)) = meta else {
+            return Ok(None);
+        };
+
+        let mut stmt = conn.prepare(
+            "SELECT track_json FROM local_playlist_tracks
+             WHERE playlist_id = ?1
+             ORDER BY position ASC",
+        )?;
+        let raw_tracks = stmt.query_map(params![id.as_str()], |row| row.get::<_, String>(0))?;
+        let mut tracks = Vec::new();
+        for row in raw_tracks {
+            let json = row?;
+            tracks.push(serde_json::from_str::<Track>(&json)?);
+        }
+
+        let thumbnails = tracks
+            .first()
+            .map(|t| t.thumbnails.clone())
+            .unwrap_or_default();
+        let updated_at = Timestamp::from_millisecond(updated_at_ms).ok();
+
+        Ok(Some(Playlist {
+            id: id.clone(),
+            title,
+            author: None,
+            description,
+            thumbnails,
+            track_count: Some(tracks.len()),
+            tracks,
+            is_local: true,
+            updated_at,
+        }))
+    }
+
+    /// Перейменовує або оновлює опис локального плейлиста.
+    pub fn rename_local_playlist(
+        &self,
+        id: &PlaylistId,
+        title: &str,
+        description: Option<&str>,
+    ) -> StorageResult<()> {
+        let trimmed = title.trim();
+        if trimmed.is_empty() {
+            return Err(StorageError::InvalidData(
+                "назва локального плейлиста не може бути порожньою".to_owned(),
+            ));
+        }
+        let now_ms = Timestamp::now().as_millisecond();
+        let conn = self.lock();
+        let changed = conn.execute(
+            "UPDATE local_playlists SET title = ?1, description = ?2, updated_at_ms = ?3 WHERE id = ?4",
+            params![trimmed, description, now_ms, id.as_str()],
+        )?;
+        if changed == 0 {
+            return Err(StorageError::NotFound(id.as_str().to_owned()));
+        }
+        Ok(())
+    }
+
+    /// Видаляє локальний плейлист (каскадно видаляє всі його треки).
+    pub fn delete_local_playlist(&self, id: &PlaylistId) -> StorageResult<bool> {
+        let conn = self.lock();
+        let changed = conn.execute(
+            "DELETE FROM local_playlists WHERE id = ?1",
+            params![id.as_str()],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Додає трек у кінець локального плейлиста.
+    pub fn add_track_to_local_playlist(
+        &self,
+        playlist_id: &PlaylistId,
+        track: &Track,
+    ) -> StorageResult<()> {
+        let track_json = serde_json::to_string(track)?;
+        let now_ms = Timestamp::now().as_millisecond();
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let exists: bool = tx
+            .query_row(
+                "SELECT 1 FROM local_playlists WHERE id = ?1",
+                params![playlist_id.as_str()],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if !exists {
+            return Err(StorageError::NotFound(playlist_id.as_str().to_owned()));
+        }
+
+        let next_pos: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(position) + 1, 0) FROM local_playlist_tracks WHERE playlist_id = ?1",
+            params![playlist_id.as_str()],
+            |row| row.get(0),
+        )?;
+        tx.execute(
+            "INSERT INTO local_playlist_tracks (playlist_id, position, track_id, track_json, added_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![playlist_id.as_str(), next_pos, track.id.as_str(), track_json, now_ms],
+        )?;
+        tx.execute(
+            "UPDATE local_playlists SET updated_at_ms = ?1 WHERE id = ?2",
+            params![now_ms, playlist_id.as_str()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Видаляє трек на позиції `position` із локального плейлиста та ущільнює індекси.
+    pub fn remove_track_from_local_playlist(
+        &self,
+        playlist_id: &PlaylistId,
+        position: usize,
+    ) -> StorageResult<()> {
+        let pos_i64 = i64::try_from(position)
+            .map_err(|_| StorageError::InvalidData(format!("позиція поза межами: {position}")))?;
+        let now_ms = Timestamp::now().as_millisecond();
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let removed = tx.execute(
+            "DELETE FROM local_playlist_tracks WHERE playlist_id = ?1 AND position = ?2",
+            params![playlist_id.as_str(), pos_i64],
+        )?;
+        if removed == 0 {
+            return Err(StorageError::NotFound(format!(
+                "{}:{position}",
+                playlist_id.as_str()
+            )));
+        }
+
+        // Ущільнюємо позиції в порядку зростання (без колізій PRIMARY KEY).
+        let mut remaining_positions = Vec::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT position FROM local_playlist_tracks
+                 WHERE playlist_id = ?1 AND position > ?2
+                 ORDER BY position ASC",
+            )?;
+            let rows = stmt.query_map(params![playlist_id.as_str(), pos_i64], |r| r.get::<_, i64>(0))?;
+            for row in rows {
+                remaining_positions.push(row?);
+            }
+        }
+        for old_pos in remaining_positions {
+            tx.execute(
+                "UPDATE local_playlist_tracks SET position = ?1 WHERE playlist_id = ?2 AND position = ?3",
+                params![old_pos - 1, playlist_id.as_str(), old_pos],
+            )?;
+        }
+        tx.execute(
+            "UPDATE local_playlists SET updated_at_ms = ?1 WHERE id = ?2",
+            params![now_ms, playlist_id.as_str()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    // ── Історія прослуховувань ───────────────────────────────────────────────
+
+    /// Додає запис прослуховування в локальну історію.
+    pub fn record_history(&self, track: &Track, played_ms: u64) -> StorageResult<i64> {
+        let track_json = serde_json::to_string(track)?;
+        let now_ms = Timestamp::now().as_millisecond();
+        let played_i64 = i64::try_from(played_ms).unwrap_or(i64::MAX);
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO play_history (track_id, track_json, played_at_ms, played_ms)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![track.id.as_str(), track_json, now_ms, played_i64],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    /// Повертає останні `limit` записів історії (від найновіших до найстаріших).
+    pub fn recent_history(&self, limit: usize) -> StorageResult<Vec<HistoryEntry>> {
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, track_json, played_at_ms, played_ms
+             FROM play_history
+             ORDER BY played_at_ms DESC, id DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit_i64], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, json, played_at_ms, played_ms) = row?;
+            let track: Track = serde_json::from_str(&json)?;
+            let played_at = Timestamp::from_millisecond(played_at_ms).map_err(|err| {
+                StorageError::InvalidData(format!("некоректний timestamp історії: {err}"))
+            })?;
+            out.push(HistoryEntry {
+                id,
+                track,
+                played_at,
+                played_ms: u64::try_from(played_ms).unwrap_or(0),
+            });
+        }
+        Ok(out)
+    }
+
+    /// Очищає всю локальну історію прослуховувань.
+    pub fn clear_history(&self) -> StorageResult<usize> {
+        let conn = self.lock();
+        Ok(conn.execute("DELETE FROM play_history", [])?)
+    }
+
+    // ── Збереження та відновлення черги ──────────────────────────────────────
+
+    /// Атомарно зберігає поточну чергу відтворення та позицію у треку.
+    pub fn save_queue(&self, queue: &PlaybackQueue, position_ms: u64) -> StorageResult<()> {
+        let queue_json = serde_json::to_string(queue)?;
+        let pos_i64 = i64::try_from(position_ms).unwrap_or(i64::MAX);
+        let now_ms = Timestamp::now().as_millisecond();
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO saved_queue (slot, queue_json, position_ms, updated_at_ms)
+             VALUES (1, ?1, ?2, ?3)
+             ON CONFLICT(slot) DO UPDATE SET
+                 queue_json = excluded.queue_json,
+                 position_ms = excluded.position_ms,
+                 updated_at_ms = excluded.updated_at_ms",
+            params![queue_json, pos_i64, now_ms],
+        )?;
+        Ok(())
+    }
+
+    /// Відновлює збережену чергу відтворення після перезапуску.
+    pub fn load_queue(&self) -> StorageResult<Option<SavedQueueState>> {
+        let conn = self.lock();
+        let row: Option<(String, i64, i64)> = conn
+            .query_row(
+                "SELECT queue_json, position_ms, updated_at_ms FROM saved_queue WHERE slot = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((json, pos_ms, updated_at_ms)) = row else {
+            return Ok(None);
+        };
+        let queue: PlaybackQueue = serde_json::from_str(&json)?;
+        let updated_at = Timestamp::from_millisecond(updated_at_ms).map_err(|err| {
+            StorageError::InvalidData(format!("некоректний timestamp черги: {err}"))
+        })?;
+        Ok(Some(SavedQueueState {
+            queue,
+            position_ms: u64::try_from(pos_ms).unwrap_or(0),
+            updated_at,
+        }))
+    }
+
+    /// Очищає збережений стан черги.
+    pub fn clear_saved_queue(&self) -> StorageResult<()> {
+        let conn = self.lock();
+        conn.execute("DELETE FROM saved_queue WHERE slot = 1", [])?;
+        Ok(())
+    }
+}
+
+fn configure_connection(conn: &Connection, enable_wal: bool) -> StorageResult<()> {
+    conn.busy_timeout(Duration::from_secs(5))?;
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    if enable_wal {
+        let mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
+        debug!(journal_mode = %mode, "налаштовано WAL-режим SQLite");
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+    }
+    Ok(())
+}
+
+fn apply_migrations(conn: &Connection) -> StorageResult<()> {
+    let current: u32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if current > CURRENT_SCHEMA_VERSION {
+        return Err(StorageError::InvalidData(format!(
+            "версія БД ({current}) новіша за підтримувану ({CURRENT_SCHEMA_VERSION})"
+        )));
+    }
+
+    if current < 1 {
+        debug!("застосування міграції SQLite v1");
+        conn.execute_batch(MIGRATION_V1)?;
+        conn.pragma_update(None, "user_version", 1u32)?;
+    }
+    Ok(())
+}
+
+const MIGRATION_V1: &str = "
+BEGIN;
+
+CREATE TABLE IF NOT EXISTS tracks_cache (
+    id TEXT PRIMARY KEY,
+    json TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS albums_cache (
+    id TEXT PRIMARY KEY,
+    json TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS playlists_cache (
+    id TEXT PRIMARY KEY,
+    json TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS local_playlists (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    description TEXT,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS local_playlist_tracks (
+    playlist_id TEXT NOT NULL REFERENCES local_playlists(id) ON DELETE CASCADE,
+    position INTEGER NOT NULL,
+    track_id TEXT NOT NULL,
+    track_json TEXT NOT NULL,
+    added_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (playlist_id, position)
+);
+
+CREATE TABLE IF NOT EXISTS play_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    track_id TEXT NOT NULL,
+    track_json TEXT NOT NULL,
+    played_at_ms INTEGER NOT NULL,
+    played_ms INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_play_history_played_at
+    ON play_history(played_at_ms DESC);
+
+CREATE INDEX IF NOT EXISTS idx_play_history_track_id
+    ON play_history(track_id);
+
+CREATE TABLE IF NOT EXISTS saved_queue (
+    slot INTEGER PRIMARY KEY CHECK (slot = 1),
+    queue_json TEXT NOT NULL,
+    position_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS scrobble_queue (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    track_json TEXT NOT NULL,
+    started_at_ms INTEGER NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT
+);
+
+COMMIT;
+";
+
+#[cfg(test)]
+mod tests {
+    use pear_core::{AlbumType, ArtistRef, RepeatMode};
+
+    use super::*;
+
+    fn sample_track(id: &str, title: &str) -> Track {
+        let mut track = Track::new(TrackId::new(id), title);
+        track.artists = vec![ArtistRef::new(None, "Test Artist")];
+        track.duration_ms = Some(180_000);
+        track
+    }
+
+    #[test]
+    fn file_database_enables_wal_and_runs_migrations() -> StorageResult<()> {
+        let root = std::env::temp_dir().join(format!("pear-db-wal-{}", Uuid::new_v4()));
+        let db_path = root.join("pear.db");
+        let db = StorageDb::open(&db_path)?;
+
+        assert_eq!(db.schema_version()?, CURRENT_SCHEMA_VERSION);
+        assert_eq!(db.journal_mode()?.to_ascii_lowercase(), "wal");
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn metadata_cache_roundtrips_tracks_albums_and_playlists() -> StorageResult<()> {
+        let db = StorageDb::open_in_memory()?;
+        let track = sample_track("vid001", "First Song");
+        db.upsert_track(&track)?;
+        assert_eq!(db.get_track(&track.id)?, Some(track.clone()));
+
+        let album = Album {
+            id: AlbumId::new("MPREb_test"),
+            title: "Test Album".to_owned(),
+            artists: vec![ArtistRef::new(None, "Test Artist")],
+            year: Some(2026),
+            album_type: AlbumType::Album,
+            description: Some("Desc".to_owned()),
+            thumbnails: Vec::new(),
+            tracks: vec![track.clone()],
+            audio_playlist_id: None,
+        };
+        db.upsert_album(&album)?;
+        assert_eq!(db.get_album(&album.id)?, Some(album));
+
+        let playlist = Playlist {
+            id: PlaylistId::new("PL_remote"),
+            title: "Remote Mix".to_owned(),
+            author: None,
+            description: None,
+            thumbnails: Vec::new(),
+            track_count: Some(1),
+            tracks: vec![track],
+            is_local: false,
+            updated_at: None,
+        };
+        db.upsert_playlist_cache(&playlist)?;
+        assert_eq!(db.get_playlist_cache(&playlist.id)?, Some(playlist));
+        Ok(())
+    }
+
+    #[test]
+    fn local_playlists_crud_and_track_reindexing_work() -> StorageResult<()> {
+        let db = StorageDb::open_in_memory()?;
+        let pl = db.create_local_playlist("Road Trip", Some("Night drive"))?;
+        assert!(pl.is_local);
+
+        let t0 = sample_track("t0", "Zero");
+        let t1 = sample_track("t1", "One");
+        let t2 = sample_track("t2", "Two");
+        db.add_track_to_local_playlist(&pl.id, &t0)?;
+        db.add_track_to_local_playlist(&pl.id, &t1)?;
+        db.add_track_to_local_playlist(&pl.id, &t2)?;
+
+        db.remove_track_from_local_playlist(&pl.id, 1)?;
+        db.rename_local_playlist(&pl.id, "Night Drive", None)?;
+
+        let loaded = db.get_local_playlist(&pl.id)?;
+        let Some(loaded) = loaded else {
+            return Err(StorageError::NotFound("playlist".to_owned()));
+        };
+        assert_eq!(loaded.title, "Night Drive");
+        assert_eq!(loaded.tracks.len(), 2);
+        assert_eq!(loaded.tracks[0].id.as_str(), "t0");
+        assert_eq!(loaded.tracks[1].id.as_str(), "t2");
+
+        let summaries = db.list_local_playlists()?;
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].track_count, Some(2));
+
+        assert!(db.delete_local_playlist(&pl.id)?);
+        assert!(db.get_local_playlist(&pl.id)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn history_and_queue_persistence_roundtrip() -> StorageResult<()> {
+        let db = StorageDb::open_in_memory()?;
+        let t1 = sample_track("h1", "History One");
+        let t2 = sample_track("h2", "History Two");
+        db.record_history(&t1, 45_000)?;
+        db.record_history(&t2, 90_000)?;
+
+        let recent = db.recent_history(10)?;
+        assert_eq!(recent.len(), 2);
+        assert_eq!(recent[0].track.id.as_str(), "h2");
+        assert_eq!(recent[0].played_ms, 90_000);
+        assert_eq!(db.clear_history()?, 2);
+        assert!(db.recent_history(10)?.is_empty());
+
+        let mut queue = PlaybackQueue::new();
+        queue.replace_with(vec![t1, t2], 1)?;
+        queue.set_repeat_mode(RepeatMode::All);
+        db.save_queue(&queue, 33_500)?;
+
+        let restored = db.load_queue()?;
+        let Some(restored) = restored else {
+            return Err(StorageError::NotFound("saved_queue".to_owned()));
+        };
+        assert_eq!(restored.queue, queue);
+        assert_eq!(restored.position_ms, 33_500);
+
+        db.clear_saved_queue()?;
+        assert!(db.load_queue()?.is_none());
+        Ok(())
+    }
+}
