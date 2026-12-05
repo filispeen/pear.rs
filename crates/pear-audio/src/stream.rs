@@ -159,7 +159,7 @@ impl CacheState {
             let victim = self
                 .chunks
                 .iter()
-                .filter(|(&idx, _)| idx != pinned_idx)
+                .filter(|&(&idx, _)| idx != pinned_idx)
                 .min_by_key(|(_, chunk)| chunk.last_access)
                 .map(|(&idx, _)| idx);
             let Some(victim_idx) = victim else {
@@ -563,7 +563,8 @@ impl Read for HttpRangeStream {
         let chunk_idx = self.position / chunk_size;
         let offset_in_chunk = (self.position % chunk_size) as usize;
 
-        let chunk_bytes = match self.shared.lock().get_chunk(chunk_idx) {
+        let cached = self.shared.lock().get_chunk(chunk_idx);
+        let chunk_bytes = match cached {
             Some(bytes) => bytes,
             None => {
                 if self.last_fetched_end_chunk == Some(chunk_idx) {
@@ -576,7 +577,8 @@ impl Read for HttpRangeStream {
                 }
                 self.fetch_chunks_blocking(chunk_idx, self.adaptive_fetch_chunks)
                     .map_err(io::Error::other)?;
-                match self.shared.lock().get_chunk(chunk_idx) {
+                let fetched = self.shared.lock().get_chunk(chunk_idx);
+                match fetched {
                     Some(bytes) => bytes,
                     None => return Ok(0),
                 }

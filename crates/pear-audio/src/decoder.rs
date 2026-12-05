@@ -1,6 +1,5 @@
 use std::io::{self, Cursor};
 use std::sync::OnceLock;
-use std::time::Duration;
 
 use symphonia::core::codecs::audio::{AudioDecoder, AudioDecoderOptions};
 use symphonia::core::codecs::registry::CodecRegistry;
@@ -264,7 +263,9 @@ impl SymphoniaDecoder {
             .info
             .duration_ms
             .map_or(position_ms, |dur| position_ms.min(dur));
-        let target = Time::from(Duration::from_millis(clamped_ms));
+        let target = Time::try_from_nanos_u128(u128::from(clamped_ms) * 1_000_000).ok_or_else(
+            || AudioError::Decode(format!("позиція seek {clamped_ms} мс виходить за межі Time")),
+        )?;
         self.format
             .seek(
                 SeekMode::Accurate,
