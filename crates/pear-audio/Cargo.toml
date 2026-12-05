@@ -9,6 +9,7 @@ description = "Streaming audio decoder, lock-free DSP pipeline, and real-time CP
 
 [dependencies]
 bytes.workspace = true
+cpal.workspace = true
 flume.workspace = true
 pear-core.workspace = true
 reqwest.workspace = true
