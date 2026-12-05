@@ -8,11 +8,18 @@ authors.workspace = true
 description = "Streaming audio decoder, lock-free DSP pipeline, and real-time CPAL output for pear-rs"
 
 [dependencies]
+bytes.workspace = true
 flume.workspace = true
+pear-core.workspace = true
+reqwest.workspace = true
 ringbuf.workspace = true
 rustfft.workspace = true
 serde.workspace = true
+symphonia.workspace = true
+symphonia-opus.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
 
 [lints]
 workspace = true

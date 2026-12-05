@@ -38,9 +38,15 @@ anyhow = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 
+# Мережа
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
+bytes = "1"
+
 # Аудіо та DSP
 ringbuf = "0.4"
 rustfft = "6"
+symphonia = { version = "0.6", features = ["aac", "flac", "isomp4", "mkv", "mp3", "ogg", "pcm", "vorbis", "wav"] }
+symphonia-opus = "0.1"
 
 # Допоміжні примітиви
 uuid = { version = "1", features = ["v4", "serde"] }
