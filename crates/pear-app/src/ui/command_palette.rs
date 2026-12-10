@@ -3,7 +3,7 @@ use gpui_kit::component::{ActiveTheme as _, Icon, IconName, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, div, hsla, px,
+    Role, StatefulInteractiveElement as _, Styled as _, div, hsla, px,
 };
 use pear_core::{AppCommand, QueueEntry};
 
@@ -18,6 +18,8 @@ pub enum PaletteAction {
     GoForward,
     Command(AppCommand),
     ToggleCompactSidebar,
+    ToggleMiniPlayer,
+    OpenPipWindow,
     ToggleTheme,
     SearchCatalog(String),
 }
@@ -139,6 +141,18 @@ pub fn build_palette_entries(query: &str, queue: &[QueueEntry]) -> Vec<PaletteEn
             action: PaletteAction::ToggleCompactSidebar,
         },
         PaletteEntry {
+            title: "Toggle Mini-Player Mode".to_owned(),
+            subtitle: "View".to_owned(),
+            shortcut: Some("Ctrl+Shift+P"),
+            action: PaletteAction::ToggleMiniPlayer,
+        },
+        PaletteEntry {
+            title: "Open Picture-in-Picture Window".to_owned(),
+            subtitle: "View".to_owned(),
+            shortcut: None,
+            action: PaletteAction::OpenPipWindow,
+        },
+        PaletteEntry {
             title: "Switch Light / Dark Theme".to_owned(),
             subtitle: "Appearance".to_owned(),
             shortcut: None,
@@ -212,6 +226,8 @@ pub fn render_command_palette(shell: &AppShell, cx: &mut Context<AppShell>) -> i
         .child(
             v_flex()
                 .id("command-palette-dialog")
+                .role(Role::Dialog)
+                .aria_label("Command Palette")
                 .relative()
                 .w(px(620.0))
                 .max_h(px(520.0))
@@ -275,6 +291,7 @@ pub fn render_command_palette(shell: &AppShell, cx: &mut Context<AppShell>) -> i
                             let action = entry.action;
                             h_flex()
                                 .id(("palette-entry", idx))
+                                .role(Role::ListItem)
                                 .w_full()
                                 .items_center()
                                 .justify_between()

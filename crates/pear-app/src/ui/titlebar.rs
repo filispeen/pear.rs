@@ -4,7 +4,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, div, px,
+    Role, StatefulInteractiveElement as _, Styled as _, div, px,
 };
 
 use crate::app::AppShell;
@@ -98,6 +98,8 @@ pub fn render_titlebar(shell: &AppShell, cx: &mut Context<AppShell>) -> impl Int
             .child(
                 div()
                     .id("tb-command-palette-trigger")
+                    .role(Role::Button)
+                    .aria_label("Open Command Palette")
                     .flex()
                     .items_center()
                     .justify_between()

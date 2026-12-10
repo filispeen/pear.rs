@@ -1,16 +1,44 @@
 use std::path::Path;
 
-use gpui_kit::component::{ActiveTheme as _, Icon, IconName, h_flex, v_flex};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement, ObjectFit,
-    ParentElement as _, StatefulInteractiveElement as _, Styled as _, StyledImage as _, div, img,
-    px,
+    AnyElement, AppContext as _, Context, FontWeight, InteractiveElement as _, IntoElement,
+    ObjectFit, ParentElement as _, Render, Role, StatefulInteractiveElement as _, Styled as _,
+    StyledImage as _, Window, div, img, px,
 };
 use pear_core::{AppCommand, BrowseItem, BrowseSection, Thumbnail, Track};
 
 use crate::app::AppShell;
 use crate::router::Route;
+
+/// Drag payload for reordering tracks in the playback queue.
+#[derive(Clone)]
+struct DraggedQueueRow {
+    index: usize,
+    title: String,
+}
+
+struct QueueDragPreview {
+    title: String,
+}
+
+impl Render for QueueDragPreview {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_3()
+            .py_1()
+            .rounded_md()
+            .bg(cx.theme().secondary)
+            .border_1()
+            .border_color(cx.theme().primary)
+            .text_xs()
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(cx.theme().foreground)
+            .child(format!("Move: {}", self.title))
+    }
+}
 
 /// Fixed row height in pixels for virtualized `uniform_list` track rows.
 pub const QUEUE_ROW_HEIGHT_PX: f32 = 52.0;
@@ -73,8 +101,13 @@ pub fn render_queue_row(
     let artists = track.artists_display();
     let duration = track.duration_display();
 
+    let a11y_label = format!("{title} by {artists}");
+    let drag_title = title.clone();
+
     h_flex()
         .id(("queue-row", index))
+        .role(Role::ListItem)
+        .aria_label(a11y_label)
         .w_full()
         .h(px(QUEUE_ROW_HEIGHT_PX))
         .items_center()
@@ -85,6 +118,29 @@ pub fn render_queue_row(
         .cursor_pointer()
         .when(is_current, |row| row.bg(cx.theme().secondary))
         .hover(|s| s.bg(cx.theme().muted))
+        .on_drag(
+            DraggedQueueRow {
+                index,
+                title: drag_title,
+            },
+            |dragged, _offset, _window, cx| {
+                let preview_title = dragged.title.clone();
+                cx.new(|_| QueueDragPreview {
+                    title: preview_title,
+                })
+            },
+        )
+        .drag_over::<DraggedQueueRow>(|style, _, _, cx| {
+            style.border_t_2().border_color(cx.theme().primary)
+        })
+        .on_drop(cx.listener(move |this, dragged: &DraggedQueueRow, _, _| {
+            if dragged.index != index {
+                this.dispatch(AppCommand::MoveQueueEntry {
+                    from: dragged.index,
+                    to: index,
+                });
+            }
+        }))
         .on_click(cx.listener(move |this, _, _, _| {
             this.dispatch(AppCommand::JumpToQueueIndex(index));
         }))
@@ -141,11 +197,26 @@ pub fn render_queue_row(
                 ),
         )
         .child(
-            div()
+            h_flex()
                 .flex_shrink_0()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(duration),
+                .items_center()
+                .gap_1()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(duration),
+                )
+                .child(
+                    Button::new(("queue-remove", index))
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Close)
+                        .tooltip("Remove from Queue")
+                        .on_click(cx.listener(move |this, _, _, _| {
+                            this.dispatch(AppCommand::RemoveQueueIndex(index));
+                        })),
+                ),
         )
         .into_any_element()
 }

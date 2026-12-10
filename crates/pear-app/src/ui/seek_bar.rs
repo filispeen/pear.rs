@@ -2,7 +2,7 @@ use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, Bounds, Context, Hsla, InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Styled as _, Window, canvas, div,
+    MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Role, StatefulInteractiveElement as _, Styled as _, Window, canvas, div,
     hsla, px, relative,
 };
 use pear_core::{AppCommand, SponsorCategory};
@@ -95,6 +95,8 @@ pub fn render_seek_bar(shell: &AppShell, cx: &mut Context<AppShell>) -> impl Int
 
     div()
         .id("pb-seek-bar")
+        .role(Role::Slider)
+        .aria_label("Playback progress")
         .relative()
         .flex_1()
         .h(px(18.0))

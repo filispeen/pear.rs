@@ -42,6 +42,7 @@ actions!(
         GoSettings,
         GoPlugins,
         ToggleCompactSidebar,
+        ToggleMiniPlayer,
         PaletteMoveUp,
         PaletteMoveDown,
     ]
@@ -113,6 +114,7 @@ pub struct AppShell {
     pub queue_current_index: Option<usize>,
     pub config: AppConfig,
     pub compact_sidebar: bool,
+    pub mini_player_mode: bool,
     pub right_panel_open: bool,
     pub right_panel_tab: RightPanelTab,
     pub library_tab: LibraryTab,
@@ -220,6 +222,7 @@ impl AppShell {
             queue_current_index: None,
             config,
             compact_sidebar,
+            mini_player_mode: false,
             right_panel_open: true,
             right_panel_tab: RightPanelTab::Queue,
             library_tab: LibraryTab::Playlists,
@@ -723,6 +726,12 @@ impl AppShell {
             ui::command_palette::PaletteAction::ToggleCompactSidebar => {
                 self.toggle_compact_sidebar(cx);
             }
+            ui::command_palette::PaletteAction::ToggleMiniPlayer => {
+                self.toggle_mini_player_mode(cx);
+            }
+            ui::command_palette::PaletteAction::OpenPipWindow => {
+                self.open_pip_window(cx);
+            }
             ui::command_palette::PaletteAction::ToggleTheme => {
                 theme::toggle_theme_mode(cx);
             }
@@ -740,6 +749,20 @@ impl AppShell {
         self.compact_sidebar = !self.compact_sidebar;
         self.config.theme.compact_sidebar = self.compact_sidebar;
         cx.notify();
+    }
+
+    pub fn toggle_mini_player_mode(&mut self, cx: &mut Context<Self>) {
+        self.mini_player_mode = !self.mini_player_mode;
+        cx.notify();
+    }
+
+    pub fn open_pip_window(&self, cx: &mut Context<Self>) {
+        ui::mini_player::open_pip_window(
+            self.bus.clone(),
+            self.data_client.clone(),
+            self.snapshot.clone(),
+            cx,
+        );
     }
 
     pub fn toggle_dynamic_accent(&mut self, cx: &mut Context<Self>) {
@@ -919,28 +942,36 @@ impl Render for AppShell {
             .on_action(cx.listener(|this, _: &ToggleCompactSidebar, _, cx| {
                 this.toggle_compact_sidebar(cx);
             }))
+            .on_action(cx.listener(|this, _: &ToggleMiniPlayer, _, cx| {
+                this.toggle_mini_player_mode(cx);
+            }))
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .child(ui::titlebar::render_titlebar(self, cx))
-            .child(
-                h_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_hidden()
-                    .child(ui::sidebar::render_sidebar(self, cx))
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .min_h_0()
-                            .overflow_hidden()
-                            .child(ui::pages::render_active_page(self, cx)),
-                    )
-                    .when(self.right_panel_open, |row| {
-                        row.child(ui::right_panel::render_right_panel(self, cx))
-                    }),
-            )
-            .child(ui::player_bar::render_player_bar(self, cx))
+            .when(self.mini_player_mode, |root| {
+                root.child(ui::mini_player::render_compact_mini_player(self, cx))
+            })
+            .when(!self.mini_player_mode, |root| {
+                root.child(
+                    h_flex()
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_hidden()
+                        .child(ui::sidebar::render_sidebar(self, cx))
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .min_h_0()
+                                .overflow_hidden()
+                                .child(ui::pages::render_active_page(self, cx)),
+                        )
+                        .when(self.right_panel_open, |row| {
+                            row.child(ui::right_panel::render_right_panel(self, cx))
+                        }),
+                )
+                .child(ui::player_bar::render_player_bar(self, cx))
+            })
             .when(self.palette_open, |root| {
                 root.child(ui::command_palette::render_command_palette(self, cx))
             })

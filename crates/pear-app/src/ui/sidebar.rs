@@ -1,6 +1,6 @@
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme as _, IconName, Selectable as _, Sizable as _, v_flex};
-use gpui_kit::{Context, IntoElement, ParentElement as _, Styled as _, div, px};
+use gpui_kit::{Context, InteractiveElement as _, IntoElement, ParentElement as _, Role, StatefulInteractiveElement as _, Styled as _, div, px};
 
 use crate::app::AppShell;
 use crate::router::Route;
@@ -91,6 +91,9 @@ pub fn render_sidebar(shell: &AppShell, cx: &mut Context<AppShell>) -> impl Into
     let width = if compact { px(64.0) } else { px(220.0) };
 
     v_flex()
+        .id("main-sidebar")
+        .role(Role::Navigation)
+        .aria_label("Primary navigation")
         .w(width)
         .h_full()
         .flex_shrink_0()

@@ -11,7 +11,7 @@ use anyhow::Context as _;
 use app::{
     AppShell, CloseCommandPalette, GoExplore, GoHome, GoLibrary, GoPlugins, GoSearch, GoSettings,
     NavigateBack, NavigateForward, NextTrack, OpenCommandPalette, PaletteMoveDown, PaletteMoveUp,
-    PreviousTrack, ToggleCompactSidebar, ToggleMute, TogglePlayPause,
+    PreviousTrack, ToggleCompactSidebar, ToggleMiniPlayer, ToggleMute, TogglePlayPause,
 };
 use data::UiDataClient;
 use gpui_kit::component::TitleBar;
@@ -51,6 +51,8 @@ fn register_keybindings(cx: &mut App) {
         KeyBinding::new("ctrl-6", GoPlugins, Some("PearShell")),
         KeyBinding::new("ctrl-b", ToggleCompactSidebar, Some("PearShell")),
         KeyBinding::new("cmd-b", ToggleCompactSidebar, Some("PearShell")),
+        KeyBinding::new("ctrl-shift-p", ToggleMiniPlayer, Some("PearShell")),
+        KeyBinding::new("cmd-shift-p", ToggleMiniPlayer, Some("PearShell")),
     ]);
 }
 

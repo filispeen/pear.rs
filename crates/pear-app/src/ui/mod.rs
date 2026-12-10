@@ -1,4 +1,5 @@
 pub mod command_palette;
+pub mod mini_player;
 pub mod pages;
 pub mod player_bar;
 pub mod right_panel;

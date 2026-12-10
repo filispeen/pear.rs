@@ -4,7 +4,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, IconName, Selectable as _, Sizable as _, h_flex, v_flex,
 };
-use gpui_kit::{Context, FontWeight, IntoElement, ParentElement as _, Styled as _, div, px};
+use gpui_kit::{Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Role, StatefulInteractiveElement as _, Styled as _, div, px};
 use pear_core::{AppCommand, LikeStatus, PlaybackStatus, RepeatMode, format_duration};
 
 use crate::app::{AppShell, RightPanelTab};
@@ -63,6 +63,9 @@ pub fn render_player_bar(shell: &AppShell, cx: &mut Context<AppShell>) -> impl I
     let duration_ms = snap.duration_ms;
 
     h_flex()
+        .id("player-bar")
+        .role(Role::Toolbar)
+        .aria_label("Playback controls")
         .h(px(84.0))
         .w_full()
         .flex_shrink_0()
@@ -367,6 +370,18 @@ pub fn render_player_bar(shell: &AppShell, cx: &mut Context<AppShell>) -> impl I
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.toggle_right_panel_tab(RightPanelTab::Related, cx);
                         }))
-                }),
+                })
+                .child(
+                    Button::new("pb-toggle-mini")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::PanelBottom)
+                        .selected(shell.mini_player_mode)
+                        .toggled(shell.mini_player_mode)
+                        .tooltip("Mini-Player (Ctrl+Shift+P)")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_mini_player_mode(cx);
+                        })),
+                ),
         )
 }
