@@ -1,12 +1,20 @@
+use std::cell::Cell;
+use std::path::Path;
+use std::rc::Rc;
+
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::{Context, IntoElement, ParentElement as _, Render, Styled as _, Window};
+use gpui_kit::{
+    Bounds, Context, IntoElement, ParentElement as _, Pixels, Render, Styled as _, Window,
+};
 use pear_core::{
     AppCommand, AppConfig, AppEvent, EventBus, PlayerSnapshot, QueueEntry, SearchFilter,
 };
 use tracing::error;
 
+use crate::data::{CoverArtCache, UiDataClient};
 use crate::router::{NavigationHistory, Route};
+use crate::theme;
 use crate::ui;
 
 /// Active tab of the right drawer panel.
@@ -67,6 +75,8 @@ impl LibraryTab {
 /// Main window shell for `pear-rs` (wrapped in `Root` via `gpui_kit::open_window`).
 pub struct AppShell {
     pub bus: EventBus,
+    pub data_client: UiDataClient,
+    pub covers: CoverArtCache,
     pub history: NavigationHistory,
     pub snapshot: PlayerSnapshot,
     pub queue_entries: Vec<QueueEntry>,
@@ -78,10 +88,18 @@ pub struct AppShell {
     pub library_tab: LibraryTab,
     pub search_filter: SearchFilter,
     pub selected_mood: Option<&'static str>,
+    pub current_cover_accent: Option<[u8; 3]>,
+    pub seek_bar_bounds: Rc<Cell<Bounds<Pixels>>>,
+    pub seek_scrub_ms: Option<u64>,
 }
 
 impl AppShell {
-    pub fn new(bus: EventBus, config: AppConfig, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        bus: EventBus,
+        config: AppConfig,
+        data_client: UiDataClient,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let compact_sidebar = config.theme.compact_sidebar;
         let event_rx = bus.subscribe_events();
 
@@ -90,7 +108,7 @@ impl AppShell {
             while let Ok(event) = event_rx.recv_async().await {
                 let alive = this
                     .update(cx, |shell, cx| {
-                        shell.handle_event(event);
+                        shell.handle_event(event, cx);
                         cx.notify();
                     })
                     .is_ok();
@@ -103,6 +121,8 @@ impl AppShell {
 
         Self {
             bus,
+            data_client,
+            covers: CoverArtCache::new(),
             history: NavigationHistory::new(Route::Home),
             snapshot: PlayerSnapshot::default(),
             queue_entries: Vec::new(),
@@ -114,6 +134,9 @@ impl AppShell {
             library_tab: LibraryTab::Playlists,
             search_filter: SearchFilter::All,
             selected_mood: None,
+            current_cover_accent: None,
+            seek_bar_bounds: Rc::new(Cell::new(Bounds::default())),
+            seek_scrub_ms: None,
         }
     }
 
@@ -121,6 +144,23 @@ impl AppShell {
         if let Err(err) = self.bus.send_command(command) {
             error!(%err, "failed to send command to EventBus");
         }
+    }
+
+    /// Returns a cached local cover path if ready, or starts a deduplicated background fetch.
+    pub fn ensure_cover(&mut self, url: &str, cx: &mut Context<Self>) -> Option<&Path> {
+        if self.covers.begin_load(url) {
+            let url_owned = url.to_owned();
+            let rx = self.data_client.fetch_cover_path(url_owned.clone());
+            cx.spawn(async move |this, cx| {
+                let path = rx.recv_async().await.ok().flatten();
+                let _ = this.update(cx, |shell, cx| {
+                    shell.covers.finish_load(url_owned, path);
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+        self.covers.get_ready(url).map(Path::new)
     }
 
     pub fn navigate(&mut self, route: Route, cx: &mut Context<Self>) {
@@ -147,6 +187,19 @@ impl AppShell {
         cx.notify();
     }
 
+    pub fn toggle_dynamic_accent(&mut self, cx: &mut Context<Self>) {
+        self.config.theme.dynamic_accent = !self.config.theme.dynamic_accent;
+        if self.config.theme.dynamic_accent {
+            if let Some(rgb) = self.current_cover_accent {
+                theme::apply_accent_color(theme::rgb_to_accent_hsla(rgb), cx);
+            }
+        } else {
+            theme::apply_accent_color(theme::pear_brand_accent(), cx);
+        }
+        self.dispatch(AppCommand::UpdateConfig(Box::new(self.config.clone())));
+        cx.notify();
+    }
+
     pub fn toggle_right_panel_tab(&mut self, tab: RightPanelTab, cx: &mut Context<Self>) {
         if self.right_panel_open && self.right_panel_tab == tab {
             self.right_panel_open = false;
@@ -164,9 +217,17 @@ impl AppShell {
         }
     }
 
-    fn handle_event(&mut self, event: AppEvent) {
+    fn handle_event(&mut self, event: AppEvent, cx: &mut Context<Self>) {
         match event {
             AppEvent::PlayerStateChanged(snapshot) => {
+                if let Some(url) = snapshot
+                    .current_track
+                    .as_ref()
+                    .and_then(|t| t.best_thumbnail(256))
+                    .map(|thumb| thumb.url.clone())
+                {
+                    let _ = self.ensure_cover(&url, cx);
+                }
                 self.snapshot = snapshot;
             }
             AppEvent::PlaybackPositionTick {
@@ -177,7 +238,33 @@ impl AppShell {
                 self.snapshot.duration_ms = duration_ms;
             }
             AppEvent::TrackChanged(track) => {
+                self.seek_scrub_ms = None;
+                if let Some(url) = track
+                    .as_ref()
+                    .and_then(|t| t.best_thumbnail(256))
+                    .map(|thumb| thumb.url.clone())
+                {
+                    let _ = self.ensure_cover(&url, cx);
+                } else if track.is_none() {
+                    self.current_cover_accent = None;
+                    if self.config.theme.dynamic_accent {
+                        theme::apply_accent_color(theme::pear_brand_accent(), cx);
+                    }
+                }
                 self.snapshot.current_track = track;
+            }
+            AppEvent::TrackAccentChanged { track_id, rgb } => {
+                let matches_current = self
+                    .snapshot
+                    .current_track
+                    .as_ref()
+                    .is_some_and(|t| t.id == track_id);
+                if matches_current {
+                    self.current_cover_accent = Some(rgb);
+                    if self.config.theme.dynamic_accent {
+                        theme::apply_accent_color(theme::rgb_to_accent_hsla(rgb), cx);
+                    }
+                }
             }
             AppEvent::QueueChanged {
                 entries,
@@ -200,8 +287,18 @@ impl AppShell {
                 self.config.set_plugin_enabled(plugin_id, enabled);
             }
             AppEvent::ConfigChanged(config) => {
+                let prev_dynamic = self.config.theme.dynamic_accent;
                 self.compact_sidebar = config.theme.compact_sidebar;
                 self.config = *config;
+                if self.config.theme.dynamic_accent != prev_dynamic {
+                    if self.config.theme.dynamic_accent {
+                        if let Some(rgb) = self.current_cover_accent {
+                            theme::apply_accent_color(theme::rgb_to_accent_hsla(rgb), cx);
+                        }
+                    } else {
+                        theme::apply_accent_color(theme::pear_brand_accent(), cx);
+                    }
+                }
             }
             AppEvent::Toast { .. } => {}
         }

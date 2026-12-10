@@ -52,6 +52,10 @@ pub enum AppEvent {
     PlayerStateChanged(PlayerSnapshot),
     PlaybackPositionTick { position_ms: u64, duration_ms: u64 },
     TrackChanged(Option<Track>),
+    TrackAccentChanged {
+        track_id: TrackId,
+        rgb: [u8; 3],
+    },
     QueueChanged {
         entries: Vec<QueueEntry>,
         current_index: Option<usize>,

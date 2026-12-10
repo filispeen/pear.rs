@@ -191,8 +191,7 @@ pub fn render_settings(shell: &AppShell, cx: &mut Context<AppShell>) -> impl Int
                                 .selected(dynamic_accent)
                                 .toggled(dynamic_accent)
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.config.theme.dynamic_accent = !this.config.theme.dynamic_accent;
-                                    cx.notify();
+                                    this.toggle_dynamic_accent(cx);
                                 })),
                         ),
                 ),

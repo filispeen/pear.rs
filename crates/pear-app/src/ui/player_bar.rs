@@ -2,15 +2,13 @@ use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _, h_flex,
-    v_flex,
+    ActiveTheme as _, Disableable as _, IconName, Selectable as _, Sizable as _, h_flex, v_flex,
 };
-use gpui_kit::{
-    Context, FontWeight, IntoElement, ParentElement as _, Styled as _, div, px, relative,
-};
-use pear_core::{AppCommand, LikeStatus, RepeatMode, format_duration};
+use gpui_kit::{Context, FontWeight, IntoElement, ParentElement as _, Styled as _, div, px};
+use pear_core::{AppCommand, LikeStatus, PlaybackStatus, RepeatMode, format_duration};
 
 use crate::app::{AppShell, RightPanelTab};
+use crate::ui::{seek_bar, track_list};
 
 /// Bottom player bar with metadata, transport controls, timeline, volume, and right-panel toggles.
 pub fn render_player_bar(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoElement {
@@ -20,11 +18,24 @@ pub fn render_player_bar(shell: &AppShell, cx: &mut Context<AppShell>) -> impl I
         .current_track
         .as_ref()
         .map_or_else(|| "Nothing Playing".to_owned(), |t| t.title.clone());
-    let artists = snap.current_track.as_ref().map_or_else(
-        || "Select a track to start listening".to_owned(),
-        |t| t.artists_display(),
-    );
+    let artists = match snap.status {
+        PlaybackStatus::Buffering => "Buffering...".to_owned(),
+        PlaybackStatus::Error => snap
+            .error_message
+            .clone()
+            .unwrap_or_else(|| "Playback error".to_owned()),
+        _ => snap.current_track.as_ref().map_or_else(
+            || "Select a track to start listening".to_owned(),
+            |t| t.artists_display(),
+        ),
+    };
     let track_id = snap.current_track.as_ref().map(|t| t.id.clone());
+    let cover_path = snap
+        .current_track
+        .as_ref()
+        .and_then(|t| t.best_thumbnail(256))
+        .and_then(|thumb| shell.covers.get_ready(&thumb.url))
+        .map(std::path::PathBuf::as_path);
     let like_status = snap
         .current_track
         .as_ref()
@@ -35,8 +46,8 @@ pub fn render_player_bar(shell: &AppShell, cx: &mut Context<AppShell>) -> impl I
     } else {
         IconName::Play
     };
-    let progress = snap.progress();
-    let elapsed_str = format_duration(Duration::from_millis(snap.position_ms));
+    let display_pos_ms = shell.seek_scrub_ms.unwrap_or(snap.position_ms);
+    let elapsed_str = format_duration(Duration::from_millis(display_pos_ms));
     let total_str = format_duration(Duration::from_millis(snap.duration_ms));
     let repeat_active = !matches!(snap.repeat_mode, RepeatMode::Off);
     let repeat_tooltip = match snap.repeat_mode {
@@ -69,19 +80,7 @@ pub fn render_player_bar(shell: &AppShell, cx: &mut Context<AppShell>) -> impl I
                 .min_w_0()
                 .items_center()
                 .gap_3()
-                .child(
-                    div()
-                        .size(px(48.0))
-                        .flex_shrink_0()
-                        .rounded_md()
-                        .bg(cx.theme().secondary)
-                        .border_1()
-                        .border_color(cx.theme().border)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(Icon::new(IconName::Play).size_4()),
-                )
+                .child(track_list::render_cover_art(cover_path, 48.0, cx))
                 .child(
                     v_flex()
                         .flex_1()
@@ -256,21 +255,7 @@ pub fn render_player_bar(shell: &AppShell, cx: &mut Context<AppShell>) -> impl I
                                     });
                                 })),
                         )
-                        .child(
-                            div()
-                                .flex_1()
-                                .h(px(6.0))
-                                .rounded_full()
-                                .bg(cx.theme().muted)
-                                .overflow_hidden()
-                                .child(
-                                    div()
-                                        .h_full()
-                                        .w(relative(progress))
-                                        .rounded_full()
-                                        .bg(cx.theme().primary),
-                                ),
-                        )
+                        .child(seek_bar::render_seek_bar(shell, cx))
                         .child(
                             Button::new("pb-seek-fwd")
                                 .ghost()

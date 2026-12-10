@@ -1,13 +1,15 @@
+use std::ops::Range;
+
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::{
-    Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, div, px,
+use gpui_kit::component::{
+    ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, h_flex, v_flex,
 };
-use pear_core::AppCommand;
+use gpui_kit::{
+    Context, FontWeight, IntoElement, ParentElement as _, Styled as _, div, px, uniform_list,
+};
 
 use crate::app::{AppShell, RightPanelTab};
+use crate::ui::track_list;
 
 /// Right drawer panel with Queue, Lyrics, and Related tabs.
 pub fn render_right_panel(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoElement {
@@ -74,100 +76,53 @@ pub fn render_right_panel(shell: &AppShell, cx: &mut Context<AppShell>) -> impl 
 }
 
 fn render_queue_tab(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoElement {
-    let entries = shell.queue_entries.clone();
-    let current_idx = shell.queue_current_index;
-
-    v_flex()
-        .flex_1()
-        .min_h_0()
-        .p_2()
-        .gap_1()
-        .when(entries.is_empty(), |col| {
-            col.items_center().justify_center().child(
+    let count = shell.queue_entries.len();
+    if count == 0 {
+        return v_flex()
+            .flex_1()
+            .min_h_0()
+            .p_2()
+            .items_center()
+            .justify_center()
+            .child(
                 div()
                     .text_sm()
                     .text_color(cx.theme().muted_foreground)
                     .child("Queue is empty"),
             )
-        })
-        .children(entries.into_iter().enumerate().map(|(index, entry)| {
-            let is_current = current_idx == Some(index);
-            let title = entry.track.title.clone();
-            let artists = entry.track.artists_display();
-            let duration = entry.track.duration_display();
+            .into_any_element();
+    }
 
-            h_flex()
-                .id(("queue-row", index))
-                .w_full()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .px_2()
-                .py_2()
-                .rounded_md()
-                .cursor_pointer()
-                .when(is_current, |row| row.bg(cx.theme().secondary))
-                .hover(|s| s.bg(cx.theme().muted))
-                .on_click(cx.listener(move |this, _, _, _| {
-                    this.dispatch(AppCommand::JumpToQueueIndex(index));
-                }))
-                .child(
-                    h_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .w(px(18.0))
-                                .text_xs()
-                                .text_color(if is_current {
-                                    cx.theme().primary
-                                } else {
-                                    cx.theme().muted_foreground
-                                })
-                                .child(if is_current {
-                                    ">".to_owned()
-                                } else {
-                                    format!("{}", index + 1)
-                                }),
-                        )
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(if is_current {
-                                            FontWeight::SEMIBOLD
-                                        } else {
-                                            FontWeight::NORMAL
-                                        })
-                                        .text_color(if is_current {
-                                            cx.theme().primary
-                                        } else {
-                                            cx.theme().foreground
-                                        })
-                                        .truncate()
-                                        .child(title),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .truncate()
-                                        .child(artists),
-                                ),
-                        ),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(duration),
-                )
-        }))
+    uniform_list(
+        "rp-queue-list",
+        count,
+        cx.processor(|this, range: Range<usize>, _window, cx| {
+            let current_idx = this.queue_current_index;
+            let mut rows = Vec::with_capacity(range.len());
+            for index in range {
+                let Some(track) = this.queue_entries.get(index).map(|e| e.track.clone()) else {
+                    continue;
+                };
+                let is_current = current_idx == Some(index);
+                let cover_path = track
+                    .best_thumbnail(96)
+                    .map(|thumb| thumb.url.clone())
+                    .and_then(|url| this.ensure_cover(&url, cx).map(std::path::Path::to_path_buf));
+                rows.push(track_list::render_queue_row(
+                    index,
+                    &track,
+                    cover_path.as_deref(),
+                    is_current,
+                    cx,
+                ));
+            }
+            rows
+        }),
+    )
+    .flex_1()
+    .h_full()
+    .p_2()
+    .into_any_element()
 }
 
 fn render_lyrics_tab(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoElement {
