@@ -6015,10 +6015,12 @@ dependencies = [
  "gpui-kit",
  "pear-audio",
  "pear-core",
+ "pear-plugins",
  "pear-storage",
  "pear-ytm",
  "raw-window-handle",
  "reqwest",
+ "serde_json",
  "souvlaki",
  "tokio",
  "tracing",
@@ -6057,6 +6059,19 @@ dependencies = [
  "toml 1.2.3+spec-1.1.0",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "pear-plugins"
+version = "0.1.0"
+dependencies = [
+ "flume 0.11.1",
+ "pear-audio",
+ "pear-core",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tracing",
 ]
 
 [[package]]

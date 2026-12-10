@@ -1,135 +1,22 @@
 use gpui_kit::component::button::Button;
 use gpui_kit::component::{ActiveTheme as _, Selectable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
+    AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, div,
 };
 use pear_core::AppCommand;
+use pear_plugins::{PluginDescriptor, SettingField, SettingKind};
+use serde_json::json;
 
 use crate::app::AppShell;
 
-struct PluginCatalogItem {
-    id: &'static str,
-    name: &'static str,
-    category: &'static str,
-    description: &'static str,
-    default_enabled: bool,
-}
-
-const BUILTIN_PLUGINS: &[PluginCatalogItem] = &[
-    PluginCatalogItem {
-        id: "sponsorblock",
-        name: "SponsorBlock",
-        category: "Playback",
-        description: "Auto-skip non-music segments (intro, outro, interaction, off-topic).",
-        default_enabled: true,
-    },
-    PluginCatalogItem {
-        id: "synced-lyrics",
-        name: "Synced Lyrics",
-        category: "UI",
-        description: "Time-synced LRC lyrics from LRCLib with YouTube Music fallback.",
-        default_enabled: true,
-    },
-    PluginCatalogItem {
-        id: "discord-rpc",
-        name: "Discord Rich Presence",
-        category: "Integrations",
-        description: "Show 'Listening to...' status with track cover, timer, and link.",
-        default_enabled: false,
-    },
-    PluginCatalogItem {
-        id: "scrobbler",
-        name: "Scrobbler",
-        category: "Integrations",
-        description: "Scrobble listening history to Last.fm & ListenBrainz with offline retry queue.",
-        default_enabled: false,
-    },
-    PluginCatalogItem {
-        id: "equalizer",
-        name: "Equalizer",
-        category: "Audio DSP",
-        description: "10-band graphic parametric EQ built on lock-free biquad filters.",
-        default_enabled: false,
-    },
-    PluginCatalogItem {
-        id: "audio-compressor",
-        name: "Audio Compressor",
-        category: "Audio DSP",
-        description: "Dynamic range compressor for consistent loudness across tracks.",
-        default_enabled: false,
-    },
-    PluginCatalogItem {
-        id: "crossfade",
-        name: "Crossfade",
-        category: "Audio DSP",
-        description: "Smooth overlap transitions between tracks (1 to 12 seconds).",
-        default_enabled: false,
-    },
-    PluginCatalogItem {
-        id: "skip-silences",
-        name: "Skip Silences",
-        category: "Audio DSP",
-        description: "Detect and skip leading/trailing silence by dBFS threshold.",
-        default_enabled: false,
-    },
-    PluginCatalogItem {
-        id: "precise-volume",
-        name: "Exponential & Precise Volume",
-        category: "Audio DSP",
-        description: "Logarithmic volume curve with fine-grained scroll wheel steps & HUD.",
-        default_enabled: true,
-    },
-    PluginCatalogItem {
-        id: "playback-speed",
-        name: "Playback Speed",
-        category: "Audio DSP",
-        description: "Adjust playback tempo between 0.5x and 2.0x.",
-        default_enabled: false,
-    },
-    PluginCatalogItem {
-        id: "skip-disliked",
-        name: "Skip Disliked Songs",
-        category: "Playback",
-        description: "Automatically skip tracks marked as Disliked.",
-        default_enabled: true,
-    },
-    PluginCatalogItem {
-        id: "disable-autoplay",
-        name: "Disable Autoplay",
-        category: "Playback",
-        description: "Start newly selected tracks or startup state paused.",
-        default_enabled: false,
-    },
-    PluginCatalogItem {
-        id: "notifications",
-        name: "Notifications",
-        category: "Integrations",
-        description: "Native OS track-change notifications with cover art.",
-        default_enabled: true,
-    },
-    PluginCatalogItem {
-        id: "audio-visualizer",
-        name: "Audio Visualizer",
-        category: "UI",
-        description: "Real-time GPU-rendered FFT spectrum via GPUI Canvas.",
-        default_enabled: false,
-    },
-    PluginCatalogItem {
-        id: "downloader",
-        name: "Downloader",
-        category: "Utilities",
-        description: "Save audio streams locally with ID3/Vorbis/MP4 metadata & cover art.",
-        default_enabled: false,
-    },
-];
-
-/// Plugins Manager screen with instant toggling for all 15 built-in PEAR Desktop plugins.
+/// Plugins Manager screen with hot-toggle and auto-generated typed settings UI.
 pub fn render_plugins(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoElement {
-    let enabled_count = BUILTIN_PLUGINS
-        .iter()
-        .filter(|plugin| shell.config.is_plugin_enabled(plugin.id, plugin.default_enabled))
-        .count();
+    let descriptors = shell.plugin_manager.descriptors();
+    let total_count = descriptors.len();
+    let enabled_count = descriptors.iter().filter(|d| d.enabled).count();
+    let expanded_id = shell.expanded_plugin_id.as_deref();
 
     v_flex()
         .id("page-plugins-scroll")
@@ -154,7 +41,7 @@ pub fn render_plugins(shell: &AppShell, cx: &mut Context<AppShell>) -> impl Into
                             div()
                                 .text_xs()
                                 .text_color(cx.theme().muted_foreground)
-                                .child("Toggle PEAR plugins on the fly without restarting (runtime hooks wire in Stage 5)."),
+                                .child("Hot-toggle plugins without restarting and configure typed plugin settings."),
                         ),
                 )
                 .child(
@@ -164,77 +51,301 @@ pub fn render_plugins(shell: &AppShell, cx: &mut Context<AppShell>) -> impl Into
                         .rounded_full()
                         .bg(cx.theme().secondary)
                         .text_xs()
-                        .child(format!("{enabled_count} / {} enabled", BUILTIN_PLUGINS.len())),
+                        .child(format!("{enabled_count} / {total_count} enabled")),
                 ),
         )
         .child(
-            v_flex().gap_2().children(BUILTIN_PLUGINS.iter().enumerate().map(|(idx, plugin)| {
-                let is_enabled = shell
-                    .config
-                    .is_plugin_enabled(plugin.id, plugin.default_enabled);
-                let plugin_id = plugin.id;
-
-                h_flex()
-                    .id(("plugin-card", idx))
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .gap_4()
-                    .p_4()
-                    .rounded_lg()
-                    .bg(cx.theme().sidebar)
-                    .border_1()
-                    .border_color(if is_enabled {
-                        cx.theme().primary
-                    } else {
-                        cx.theme().border
-                    })
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_1()
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child(plugin.name),
-                                    )
-                                    .child(
-                                        div()
-                                            .px_2()
-                                            .rounded_sm()
-                                            .bg(cx.theme().secondary)
-                                            .text_xs()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(plugin.category),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(plugin.description),
-                            ),
-                    )
-                    .child(
-                        Button::new(("plugin-toggle", idx))
-                            .outline()
-                            .small()
-                            .label(if is_enabled { "Enabled" } else { "Disabled" })
-                            .selected(is_enabled)
-                            .toggled(is_enabled)
-                            .on_click(cx.listener(move |this, _, _, _| {
-                                this.dispatch(AppCommand::SetPluginEnabled {
-                                    plugin_id: plugin_id.to_owned(),
-                                    enabled: !is_enabled,
-                                });
-                            })),
-                    )
-            })),
+            v_flex()
+                .gap_2()
+                .children(descriptors.into_iter().enumerate().map(|(idx, desc)| {
+                    let is_expanded = expanded_id == Some(desc.meta.id);
+                    render_plugin_card(idx, desc, is_expanded, cx)
+                })),
         )
+}
+
+fn render_plugin_card(
+    idx: usize,
+    desc: PluginDescriptor,
+    is_expanded: bool,
+    cx: &mut Context<AppShell>,
+) -> AnyElement {
+    let plugin_id = desc.meta.id;
+    let is_enabled = desc.enabled;
+    let has_settings = !desc.schema.is_empty();
+
+    v_flex()
+        .id(("plugin-card", idx))
+        .w_full()
+        .p_4()
+        .gap_3()
+        .rounded_lg()
+        .bg(cx.theme().sidebar)
+        .border_1()
+        .border_color(if is_enabled {
+            cx.theme().primary
+        } else {
+            cx.theme().border
+        })
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_4()
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_1()
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(desc.meta.name),
+                                )
+                                .child(
+                                    div()
+                                        .px_2()
+                                        .rounded_sm()
+                                        .bg(cx.theme().secondary)
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(desc.meta.category.label()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(desc.meta.description),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .when(has_settings, |row| {
+                            row.child(
+                                Button::new(("plugin-cfg", idx))
+                                    .outline()
+                                    .small()
+                                    .label(if is_expanded { "Hide" } else { "Configure" })
+                                    .selected(is_expanded)
+                                    .toggled(is_expanded)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if this.expanded_plugin_id.as_deref() == Some(plugin_id) {
+                                            this.expanded_plugin_id = None;
+                                        } else {
+                                            this.expanded_plugin_id = Some(plugin_id.to_owned());
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                        })
+                        .child(
+                            Button::new(("plugin-toggle", idx))
+                                .outline()
+                                .small()
+                                .label(if is_enabled { "Enabled" } else { "Disabled" })
+                                .selected(is_enabled)
+                                .toggled(is_enabled)
+                                .on_click(cx.listener(move |this, _, _, _| {
+                                    this.dispatch(AppCommand::SetPluginEnabled {
+                                        plugin_id: plugin_id.to_owned(),
+                                        enabled: !is_enabled,
+                                    });
+                                })),
+                        ),
+                ),
+        )
+        .when(has_settings && is_expanded, |card| {
+            let rows: Vec<AnyElement> = desc
+                .schema
+                .iter()
+                .enumerate()
+                .map(|(field_idx, field)| {
+                    render_setting_row(idx, field_idx, plugin_id, field, &desc, cx)
+                })
+                .collect();
+            card.child(
+                v_flex()
+                    .w_full()
+                    .pt_3()
+                    .gap_2()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .children(rows),
+            )
+        })
+        .into_any_element()
+}
+
+fn render_setting_row(
+    plugin_idx: usize,
+    field_idx: usize,
+    plugin_id: &'static str,
+    field: &'static SettingField,
+    desc: &PluginDescriptor,
+    cx: &mut Context<AppShell>,
+) -> AnyElement {
+    let row_key = plugin_idx.saturating_mul(100).saturating_add(field_idx);
+    let key = field.key;
+
+    let control: AnyElement = match field.kind {
+        SettingKind::Bool { default } => {
+            let current = desc.settings.get_bool(key, default);
+            Button::new(("ps-bool", row_key))
+                .outline()
+                .xsmall()
+                .label(if current { "On" } else { "Off" })
+                .selected(current)
+                .toggled(current)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.update_plugin_setting(plugin_id, key, json!(!current), cx);
+                }))
+                .into_any_element()
+        }
+        SettingKind::Float {
+            default,
+            min,
+            max,
+            step,
+            unit,
+        } => {
+            let current = desc.settings.get_f64(key, default);
+            let dec = (current - step).clamp(min, max);
+            let inc = (current + step).clamp(min, max);
+            let formatted = if unit.is_empty() {
+                format!("{current:.2}")
+            } else {
+                format!("{current:.2} {unit}")
+            };
+            h_flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    Button::new(("ps-fdec", row_key))
+                        .outline()
+                        .xsmall()
+                        .label("-")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.update_plugin_setting(plugin_id, key, json!(dec), cx);
+                        })),
+                )
+                .child(div().text_xs().font_weight(FontWeight::MEDIUM).child(formatted))
+                .child(
+                    Button::new(("ps-finc", row_key))
+                        .outline()
+                        .xsmall()
+                        .label("+")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.update_plugin_setting(plugin_id, key, json!(inc), cx);
+                        })),
+                )
+                .into_any_element()
+        }
+        SettingKind::Int {
+            default,
+            min,
+            max,
+            step,
+            unit,
+        } => {
+            let current = desc.settings.get_i64(key, default);
+            let dec = (current - step).clamp(min, max);
+            let inc = (current + step).clamp(min, max);
+            let formatted = if unit.is_empty() {
+                format!("{current}")
+            } else {
+                format!("{current}{unit}")
+            };
+            h_flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    Button::new(("ps-idec", row_key))
+                        .outline()
+                        .xsmall()
+                        .label("-")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.update_plugin_setting(plugin_id, key, json!(dec), cx);
+                        })),
+                )
+                .child(div().text_xs().font_weight(FontWeight::MEDIUM).child(formatted))
+                .child(
+                    Button::new(("ps-iinc", row_key))
+                        .outline()
+                        .xsmall()
+                        .label("+")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.update_plugin_setting(plugin_id, key, json!(inc), cx);
+                        })),
+                )
+                .into_any_element()
+        }
+        SettingKind::Select { default, options } => {
+            let current = desc.settings.get_str(key, default);
+            h_flex()
+                .flex_wrap()
+                .gap_1()
+                .children(options.iter().copied().enumerate().map(|(opt_idx, opt)| {
+                    let selected = current == opt;
+                    let btn_id = row_key.saturating_mul(20).saturating_add(opt_idx);
+                    Button::new(("ps-sel", btn_id))
+                        .outline()
+                        .xsmall()
+                        .label(opt)
+                        .selected(selected)
+                        .toggled(selected)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.update_plugin_setting(plugin_id, key, json!(opt), cx);
+                        }))
+                }))
+                .into_any_element()
+        }
+        SettingKind::Text {
+            default,
+            placeholder,
+            secret,
+        } => {
+            let current = desc.settings.get_str(key, default);
+            let shown = if current.is_empty() {
+                placeholder.to_owned()
+            } else if secret {
+                "Configured".to_owned()
+            } else {
+                current.to_owned()
+            };
+            div()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(shown)
+                .into_any_element()
+        }
+    };
+
+    h_flex()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap_4()
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .child(div().text_xs().font_weight(FontWeight::MEDIUM).child(field.label))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(field.description),
+                ),
+        )
+        .child(control)
+        .into_any_element()
 }

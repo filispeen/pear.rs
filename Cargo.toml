@@ -5,6 +5,7 @@ members = [
     "crates/pear-audio",
     "crates/pear-storage",
     "crates/pear-ytm",
+    "crates/pear-plugins",
     "crates/pear-app",
 ]
 
@@ -21,6 +22,7 @@ pear-core = { path = "crates/pear-core" }
 pear-audio = { path = "crates/pear-audio" }
 pear-storage = { path = "crates/pear-storage" }
 pear-ytm = { path = "crates/pear-ytm" }
+pear-plugins = { path = "crates/pear-plugins" }
 
 # UI (sole UI dependency: gpui-kit 0.12.x, default gpui-pre backend)
 gpui-kit = "0.12"

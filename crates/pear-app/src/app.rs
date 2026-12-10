@@ -14,6 +14,7 @@ use pear_core::{
     EventBus, PlayerSnapshot, Playlist, PlaylistId, PlaylistSummary, QueueEntry, SearchFilter,
     SearchResults,
 };
+use pear_plugins::{PluginContext, PluginManager};
 use pear_storage::HistoryEntry;
 use pear_ytm::MoodCategory;
 use tracing::error;
@@ -141,6 +142,9 @@ pub struct AppShell {
     pub palette_selected_index: usize,
     pub seek_bar_bounds: Rc<Cell<Bounds<Pixels>>>,
     pub seek_scrub_ms: Option<u64>,
+    pub plugin_manager: PluginManager,
+    plugin_ctx: PluginContext,
+    pub expanded_plugin_id: Option<String>,
     os_integration: OsIntegration,
     search_gen: u64,
     suggest_gen: u64,
@@ -214,6 +218,11 @@ impl AppShell {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
 
+        let plugin_ctx = PluginContext::new(bus.clone(), None);
+        let mut plugin_manager = PluginManager::new();
+        pear_plugins::register_builtin_plugins(&mut plugin_manager);
+        plugin_manager.apply_config(&config, &plugin_ctx);
+
         let (os_integration, os_signal_rx) = OsIntegration::initialize(window, bus.clone());
         cx.spawn(async move |_this, cx| {
             if let Ok(OsShellSignal::Quit) = os_signal_rx.recv_async().await {
@@ -258,6 +267,9 @@ impl AppShell {
             palette_selected_index: 0,
             seek_bar_bounds: Rc::new(Cell::new(Bounds::default())),
             seek_scrub_ms: None,
+            plugin_manager,
+            plugin_ctx,
+            expanded_plugin_id: None,
             os_integration,
             search_gen: 0,
             suggest_gen: 0,
@@ -776,6 +788,24 @@ impl AppShell {
         );
     }
 
+    pub fn update_plugin_setting(
+        &mut self,
+        plugin_id: &str,
+        key: &str,
+        value: serde_json::Value,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .plugin_manager
+            .update_setting(plugin_id, key, value, &self.plugin_ctx)
+            .is_ok()
+        {
+            self.config.plugins = self.plugin_manager.export_config();
+            self.dispatch(AppCommand::UpdateConfig(Box::new(self.config.clone())));
+            cx.notify();
+        }
+    }
+
     pub fn toggle_dynamic_accent(&mut self, cx: &mut Context<Self>) {
         self.config.theme.dynamic_accent = !self.config.theme.dynamic_accent;
         if self.config.theme.dynamic_accent {
@@ -807,6 +837,7 @@ impl AppShell {
     }
 
     fn handle_event(&mut self, event: AppEvent, cx: &mut Context<Self>) {
+        self.plugin_manager.dispatch_event(&event, &self.plugin_ctx);
         match event {
             AppEvent::PlayerStateChanged(snapshot) => {
                 if let Some(url) = snapshot
@@ -876,6 +907,9 @@ impl AppShell {
                 }
             }
             AppEvent::PluginToggled { plugin_id, enabled } => {
+                let _ = self
+                    .plugin_manager
+                    .set_enabled(&plugin_id, enabled, &self.plugin_ctx);
                 self.config.set_plugin_enabled(plugin_id, enabled);
             }
             AppEvent::ConfigChanged(config) => {

@@ -52,9 +52,9 @@ Verified: `cargo test --workspace` (53 tests: 14 `pear-core`, 20 `pear-audio`, 9
 - [x] Step 4.3 (`step-4.3a-command-palette-and-shortcuts.patch`, `fix-4.3a-palette-test-types.patch`, `step-4.3b-queue-dnd-mini-player-a11y.patch`): Command Palette (`Ctrl+K` / `Cmd+K`), global keyboard shortcuts, queue drag-and-drop reordering, in-window Mini-Player plus standalone Picture-in-Picture window, and AccessKit roles.
 - [x] Step 4.4 (`step-4.4-os-integrations.patch`): OS integrations with `souvlaki` (Windows SMTC via safe `raw-window-handle` HWND, Linux MPRIS2, macOS Now Playing), procedural system tray (`tray-icon`) with native context menu, and global media hotkeys (`global-hotkey`).
 
-## Stage 5: Modular plugin system `pear-plugins` (Planned)
+## Stage 5: Modular plugin system `pear-plugins` (In progress)
 
-- [ ] Step 5.1: `pear-plugins` crate with `PearPlugin` trait, typed settings schema with auto-generated UI in Plugins Manager, `PluginManager` with hot-toggle without restart, lifecycle hooks, DSP slots, and UI slots.
+- [x] Step 5.1 (`step-5.1-pear-plugins-core.patch`): `pear-plugins` crate with `PearPlugin` trait, typed settings schema (`Bool`, `Float`, `Int`, `Select`, `Text`) with auto-generated UI in Plugins Manager, `PluginManager` with hot-toggle without restart, lifecycle hooks, DSP slots, UI slots, and all 15 built-in plugin descriptors.
 - [ ] Steps 5.2 to 5.9 (1 to 2 plugins per step):
   1. SponsorBlock (segment API, timeline markers, auto-skip)
   2. Synced Lyrics (LRCLib API, YT Music fallback, auto-scroll, click-to-seek)
