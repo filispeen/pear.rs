@@ -47,8 +47,8 @@ Verified: `cargo test --workspace` (53 tests: 14 `pear-core`, 20 `pear-audio`, 9
 
 ## Stage 4: UI integration with real audio, API, and OS (In progress)
 
-- [ ] Step 4.1 (Next step): replace `spawn_stage1_coordinator` in `pear-app` with a real `AppController` (`pear-audio`, `pear-ytm`, `pear-storage`), real YouTube Music playback, pixel-accurate `SeekBar` with buffering and SponsorBlock markers, and dynamic accent color from cover art.
-- [ ] Step 4.2: virtualized lists (`uniform_list` / `gpui-base` virtual list) for 1000+ tracks, async cover art cache in GPUI, and full Home / Explore / Library / Search (input with live suggestions) / Album / Playlist / Artist screens.
+- [x] Step 4.1 (`step-4.1a-app-controller.patch`, `fix-4.1a-persist-order.patch`, `step-4.1b-seekbar-dynamic-accent.patch`): replaced Stage 1 stub with real `AppController` (`pear-audio`, `pear-ytm`, `pear-storage`, FIFO persistence worker), real YouTube Music playback, pixel-accurate `SeekBar` with buffering and SponsorBlock markers, and dynamic accent color from cover art.
+- [x] Step 4.2 (`step-4.2a-ui-data-and-covers.patch`, `fix-4.2a-styled-image.patch`, `step-4.2b-live-pages-and-search.patch`): virtualized lists (`uniform_list`) for 1000+ tracks, deduplicated async cover art cache in GPUI, and live Home / Explore / Library / Search (GPUI `Input` with live suggestions) / Album / Playlist / Artist screens.
 - [ ] Step 4.3: Command Palette (`Ctrl+K` / `Cmd+K`), full keyboard navigation, queue drag-and-drop, Mini-Player / Picture-in-Picture window, and AccessKit roles.
 - [ ] Step 4.4: OS integrations with `souvlaki` (Windows SMTC, Linux MPRIS2, macOS Now Playing), system tray (`tray-icon`), and global hotkeys (`global-hotkey`).
 

@@ -1,21 +1,51 @@
 use std::cell::Cell;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Bounds, Context, IntoElement, ParentElement as _, Pixels, Render, Styled as _, Window,
+    App, AppContext as _, Bounds, Context, Entity, FocusHandle, Focusable, InteractiveElement as _,
+    IntoElement, ParentElement as _, Pixels, Render, Styled as _, Subscription, Window, actions,
 };
 use pear_core::{
-    AppCommand, AppConfig, AppEvent, EventBus, PlayerSnapshot, QueueEntry, SearchFilter,
+    Album, AlbumId, AppCommand, AppConfig, AppEvent, Artist, ArtistId, BrowseItem, BrowseSection,
+    EventBus, PlayerSnapshot, Playlist, PlaylistId, PlaylistSummary, QueueEntry, SearchFilter,
+    SearchResults,
 };
+use pear_storage::HistoryEntry;
+use pear_ytm::MoodCategory;
 use tracing::error;
 
-use crate::data::{CoverArtCache, UiDataClient};
+use crate::data::{CoverArtCache, LoadState, UiDataClient};
 use crate::router::{NavigationHistory, Route};
 use crate::theme;
 use crate::ui;
+use crate::ui::track_list::pick_thumbnail_url;
+
+actions!(
+    pear_app,
+    [
+        OpenCommandPalette,
+        CloseCommandPalette,
+        TogglePlayPause,
+        NextTrack,
+        PreviousTrack,
+        ToggleMute,
+        NavigateBack,
+        NavigateForward,
+        GoHome,
+        GoExplore,
+        GoLibrary,
+        GoSearch,
+        GoSettings,
+        GoPlugins,
+        ToggleCompactSidebar,
+        PaletteMoveUp,
+        PaletteMoveDown,
+    ]
+);
 
 /// Active tab of the right drawer panel.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -86,11 +116,31 @@ pub struct AppShell {
     pub right_panel_open: bool,
     pub right_panel_tab: RightPanelTab,
     pub library_tab: LibraryTab,
+    pub search_input: Entity<InputState>,
+    pub search_query: String,
     pub search_filter: SearchFilter,
-    pub selected_mood: Option<&'static str>,
+    pub search_suggestions: Vec<String>,
+    pub search_results: LoadState<SearchResults>,
+    pub home_sections: LoadState<Vec<BrowseSection>>,
+    pub explore_sections: LoadState<Vec<BrowseSection>>,
+    pub explore_moods: Vec<MoodCategory>,
+    pub active_mood_id: Option<String>,
+    pub local_playlists: Vec<PlaylistSummary>,
+    pub play_history: Vec<HistoryEntry>,
+    pub active_album: LoadState<Album>,
+    pub active_playlist: LoadState<Playlist>,
+    pub active_artist: LoadState<Artist>,
     pub current_cover_accent: Option<[u8; 3]>,
+    pub focus_handle: FocusHandle,
+    pub palette_open: bool,
+    pub palette_input: Entity<InputState>,
+    pub palette_query: String,
+    pub palette_selected_index: usize,
     pub seek_bar_bounds: Rc<Cell<Bounds<Pixels>>>,
     pub seek_scrub_ms: Option<u64>,
+    search_gen: u64,
+    suggest_gen: u64,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl AppShell {
@@ -98,6 +148,7 @@ impl AppShell {
         bus: EventBus,
         config: AppConfig,
         data_client: UiDataClient,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let compact_sidebar = config.theme.compact_sidebar;
@@ -119,7 +170,47 @@ impl AppShell {
         })
         .detach();
 
-        Self {
+        let search_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Search songs, albums, artists, or playlists...")
+        });
+        let search_sub = cx.subscribe_in(&search_input, window, |this, state, event, _, cx| {
+            match event {
+                InputEvent::Change => {
+                    let query = state.read(cx).value().to_string();
+                    this.on_search_query_changed(query, cx);
+                }
+                InputEvent::PressEnter { .. } => {
+                    let query = state.read(cx).value().to_string();
+                    this.submit_search(query, cx);
+                }
+                _ => {}
+            }
+        });
+
+        let palette_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Type a command, route, or song name...")
+        });
+        let palette_sub =
+            cx.subscribe_in(&palette_input, window, |this, state, event, window, cx| {
+                match event {
+                    InputEvent::Change => {
+                        this.palette_query = state.read(cx).value().to_string();
+                        this.palette_selected_index = 0;
+                        cx.notify();
+                    }
+                    InputEvent::PressEnter { .. } => {
+                        this.confirm_palette_selection(window, cx);
+                    }
+                    _ => {}
+                }
+            });
+
+        let focus_handle = cx.focus_handle();
+        window.focus(&focus_handle, cx);
+
+        let mut shell = Self {
             bus,
             data_client,
             covers: CoverArtCache::new(),
@@ -132,12 +223,34 @@ impl AppShell {
             right_panel_open: true,
             right_panel_tab: RightPanelTab::Queue,
             library_tab: LibraryTab::Playlists,
+            search_input,
+            search_query: String::new(),
             search_filter: SearchFilter::All,
-            selected_mood: None,
+            search_suggestions: Vec::new(),
+            search_results: LoadState::Idle,
+            home_sections: LoadState::Idle,
+            explore_sections: LoadState::Idle,
+            explore_moods: Vec::new(),
+            active_mood_id: None,
+            local_playlists: Vec::new(),
+            play_history: Vec::new(),
+            active_album: LoadState::Idle,
+            active_playlist: LoadState::Idle,
+            active_artist: LoadState::Idle,
             current_cover_accent: None,
+            focus_handle,
+            palette_open: false,
+            palette_input,
+            palette_query: String::new(),
+            palette_selected_index: 0,
             seek_bar_bounds: Rc::new(Cell::new(Bounds::default())),
             seek_scrub_ms: None,
-        }
+            search_gen: 0,
+            suggest_gen: 0,
+            _subscriptions: vec![search_sub, palette_sub],
+        };
+        shell.load_home(cx);
+        shell
     }
 
     pub fn dispatch(&self, command: AppCommand) {
@@ -160,24 +273,466 @@ impl AppShell {
             })
             .detach();
         }
-        self.covers.get_ready(url).map(Path::new)
+        self.covers.get_ready(url).map(PathBuf::as_path)
     }
 
     pub fn navigate(&mut self, route: Route, cx: &mut Context<Self>) {
         if self.history.navigate(route) {
+            self.on_route_activated(cx);
             cx.notify();
         }
     }
 
     pub fn go_back(&mut self, cx: &mut Context<Self>) {
         if self.history.go_back() {
+            self.on_route_activated(cx);
             cx.notify();
         }
     }
 
     pub fn go_forward(&mut self, cx: &mut Context<Self>) {
         if self.history.go_forward() {
+            self.on_route_activated(cx);
             cx.notify();
+        }
+    }
+
+    fn on_route_activated(&mut self, cx: &mut Context<Self>) {
+        match self.history.current().clone() {
+            Route::Home => {
+                if matches!(self.home_sections, LoadState::Idle | LoadState::Error(_)) {
+                    self.load_home(cx);
+                }
+            }
+            Route::Explore => {
+                if matches!(self.explore_sections, LoadState::Idle | LoadState::Error(_)) {
+                    self.load_explore(cx);
+                }
+            }
+            Route::Library => {
+                self.load_library(cx);
+            }
+            Route::Album(id) => {
+                let already_loaded = matches!(
+                    &self.active_album,
+                    LoadState::Loaded(album) if album.id == id
+                );
+                if !already_loaded {
+                    self.load_album(id, cx);
+                }
+            }
+            Route::Playlist(id) => {
+                let already_loaded = matches!(
+                    &self.active_playlist,
+                    LoadState::Loaded(pl) if pl.id == id
+                );
+                if !already_loaded {
+                    self.load_playlist(id, cx);
+                }
+            }
+            Route::Artist(id) => {
+                let already_loaded = matches!(
+                    &self.active_artist,
+                    LoadState::Loaded(artist) if artist.id == id
+                );
+                if !already_loaded {
+                    self.load_artist(id, cx);
+                }
+            }
+            Route::Search | Route::Settings | Route::Plugins => {}
+        }
+    }
+
+    pub fn load_home(&mut self, cx: &mut Context<Self>) {
+        self.home_sections = LoadState::Loading;
+        let rx = self.data_client.fetch_home();
+        cx.spawn(async move |this, cx| {
+            let res = rx
+                .recv_async()
+                .await
+                .unwrap_or_else(|_| Err("Home fetch cancelled".to_owned()));
+            let _ = this.update(cx, |shell, cx| {
+                match res {
+                    Ok(sections) => {
+                        shell.prefetch_sections_covers(&sections, cx);
+                        shell.home_sections = LoadState::Loaded(sections);
+                    }
+                    Err(err) => {
+                        shell.home_sections = LoadState::Error(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn load_explore(&mut self, cx: &mut Context<Self>) {
+        self.active_mood_id = None;
+        self.explore_sections = LoadState::Loading;
+        let rx = self.data_client.fetch_explore();
+        cx.spawn(async move |this, cx| {
+            let res = rx
+                .recv_async()
+                .await
+                .unwrap_or_else(|_| Err("Explore fetch cancelled".to_owned()));
+            let _ = this.update(cx, |shell, cx| {
+                match res {
+                    Ok((sections, moods)) => {
+                        shell.prefetch_sections_covers(&sections, cx);
+                        shell.explore_moods = moods;
+                        shell.explore_sections = LoadState::Loaded(sections);
+                    }
+                    Err(err) => {
+                        shell.explore_sections = LoadState::Error(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn select_mood(&mut self, mood_id: Option<String>, cx: &mut Context<Self>) {
+        let Some(id) = mood_id else {
+            self.load_explore(cx);
+            return;
+        };
+        self.active_mood_id = Some(id.clone());
+        self.explore_sections = LoadState::Loading;
+        let rx = self.data_client.fetch_mood_playlists(id);
+        cx.spawn(async move |this, cx| {
+            let res = rx
+                .recv_async()
+                .await
+                .unwrap_or_else(|_| Err("Mood fetch cancelled".to_owned()));
+            let _ = this.update(cx, |shell, cx| {
+                match res {
+                    Ok(sections) => {
+                        shell.prefetch_sections_covers(&sections, cx);
+                        shell.explore_sections = LoadState::Loaded(sections);
+                    }
+                    Err(err) => {
+                        shell.explore_sections = LoadState::Error(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn load_library(&mut self, cx: &mut Context<Self>) {
+        let rx = self.data_client.fetch_library_local();
+        cx.spawn(async move |this, cx| {
+            if let Ok((playlists, history)) = rx.recv_async().await {
+                let _ = this.update(cx, |shell, cx| {
+                    shell.local_playlists = playlists;
+                    shell.play_history = history;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn on_search_query_changed(&mut self, query: String, cx: &mut Context<Self>) {
+        self.search_query = query.clone();
+        self.suggest_gen = self.suggest_gen.wrapping_add(1);
+        let generation = self.suggest_gen;
+        let trimmed = query.trim().to_owned();
+        if trimmed.len() < 2 {
+            self.search_suggestions.clear();
+            cx.notify();
+            return;
+        }
+        let rx = self.data_client.fetch_search_suggestions(trimmed);
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(suggestions)) = rx.recv_async().await {
+                let _ = this.update(cx, |shell, cx| {
+                    if shell.suggest_gen == generation {
+                        shell.search_suggestions = suggestions;
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn submit_search(&mut self, query: String, cx: &mut Context<Self>) {
+        let trimmed = query.trim().to_owned();
+        self.search_query = trimmed.clone();
+        self.search_suggestions.clear();
+        if trimmed.is_empty() {
+            self.search_results = LoadState::Idle;
+            cx.notify();
+            return;
+        }
+        self.search_gen = self.search_gen.wrapping_add(1);
+        let generation = self.search_gen;
+        self.search_results = LoadState::Loading;
+        let filter = self.search_filter;
+        let rx = self.data_client.fetch_search(trimmed, filter);
+        cx.spawn(async move |this, cx| {
+            let res = rx
+                .recv_async()
+                .await
+                .unwrap_or_else(|_| Err("Search cancelled".to_owned()));
+            let _ = this.update(cx, |shell, cx| {
+                if shell.search_gen != generation {
+                    return;
+                }
+                match res {
+                    Ok(results) => {
+                        let cover_urls: Vec<String> = results
+                            .albums
+                            .iter()
+                            .filter_map(|a| pick_thumbnail_url(&a.thumbnails, 256).map(str::to_owned))
+                            .chain(
+                                results
+                                    .playlists
+                                    .iter()
+                                    .filter_map(|p| pick_thumbnail_url(&p.thumbnails, 256).map(str::to_owned)),
+                            )
+                            .chain(
+                                results
+                                    .artists
+                                    .iter()
+                                    .filter_map(|a| pick_thumbnail_url(&a.thumbnails, 256).map(str::to_owned)),
+                            )
+                            .take(24)
+                            .collect();
+                        for url in cover_urls {
+                            let _ = shell.ensure_cover(&url, cx);
+                        }
+                        shell.search_results = LoadState::Loaded(results);
+                    }
+                    Err(err) => {
+                        shell.search_results = LoadState::Error(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn set_search_filter(&mut self, filter: SearchFilter, cx: &mut Context<Self>) {
+        if self.search_filter == filter {
+            return;
+        }
+        self.search_filter = filter;
+        if !self.search_query.trim().is_empty() {
+            let q = self.search_query.clone();
+            self.submit_search(q, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub fn load_album(&mut self, id: AlbumId, cx: &mut Context<Self>) {
+        self.active_album = LoadState::Loading;
+        let rx = self.data_client.fetch_album(id);
+        cx.spawn(async move |this, cx| {
+            let res = rx
+                .recv_async()
+                .await
+                .unwrap_or_else(|_| Err("Album fetch cancelled".to_owned()));
+            let _ = this.update(cx, |shell, cx| {
+                match res {
+                    Ok(album) => {
+                        if let Some(url) = pick_thumbnail_url(&album.thumbnails, 256) {
+                            let url_owned = url.to_owned();
+                            let _ = shell.ensure_cover(&url_owned, cx);
+                        }
+                        shell.active_album = LoadState::Loaded(album);
+                    }
+                    Err(err) => {
+                        shell.active_album = LoadState::Error(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn load_playlist(&mut self, id: PlaylistId, cx: &mut Context<Self>) {
+        self.active_playlist = LoadState::Loading;
+        let rx = self.data_client.fetch_playlist(id);
+        cx.spawn(async move |this, cx| {
+            let res = rx
+                .recv_async()
+                .await
+                .unwrap_or_else(|_| Err("Playlist fetch cancelled".to_owned()));
+            let _ = this.update(cx, |shell, cx| {
+                match res {
+                    Ok(playlist) => {
+                        if let Some(url) = pick_thumbnail_url(&playlist.thumbnails, 256) {
+                            let url_owned = url.to_owned();
+                            let _ = shell.ensure_cover(&url_owned, cx);
+                        }
+                        shell.active_playlist = LoadState::Loaded(playlist);
+                    }
+                    Err(err) => {
+                        shell.active_playlist = LoadState::Error(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn load_artist(&mut self, id: ArtistId, cx: &mut Context<Self>) {
+        self.active_artist = LoadState::Loading;
+        let rx = self.data_client.fetch_artist(id);
+        cx.spawn(async move |this, cx| {
+            let res = rx
+                .recv_async()
+                .await
+                .unwrap_or_else(|_| Err("Artist fetch cancelled".to_owned()));
+            let _ = this.update(cx, |shell, cx| {
+                match res {
+                    Ok(artist) => {
+                        if let Some(url) = pick_thumbnail_url(&artist.thumbnails, 256) {
+                            let url_owned = url.to_owned();
+                            let _ = shell.ensure_cover(&url_owned, cx);
+                        }
+                        let album_urls: Vec<String> = artist
+                            .albums
+                            .iter()
+                            .chain(artist.singles.iter())
+                            .filter_map(|a| pick_thumbnail_url(&a.thumbnails, 256).map(str::to_owned))
+                            .take(20)
+                            .collect();
+                        for url in album_urls {
+                            let _ = shell.ensure_cover(&url, cx);
+                        }
+                        shell.active_artist = LoadState::Loaded(artist);
+                    }
+                    Err(err) => {
+                        shell.active_artist = LoadState::Error(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn prefetch_sections_covers(&mut self, sections: &[BrowseSection], cx: &mut Context<Self>) {
+        let mut urls = Vec::new();
+        for section in sections {
+            for item in &section.items {
+                let maybe_url = match item {
+                    BrowseItem::Track(t) => t.best_thumbnail(256).map(|th| th.url.as_str()),
+                    BrowseItem::Album(a) => pick_thumbnail_url(&a.thumbnails, 256),
+                    BrowseItem::Playlist(p) => pick_thumbnail_url(&p.thumbnails, 256),
+                    BrowseItem::Artist(a) => pick_thumbnail_url(&a.thumbnails, 256),
+                };
+                if let Some(url) = maybe_url {
+                    urls.push(url.to_owned());
+                }
+                if urls.len() >= 40 {
+                    break;
+                }
+            }
+            if urls.len() >= 40 {
+                break;
+            }
+        }
+        for url in urls {
+            let _ = self.ensure_cover(&url, cx);
+        }
+    }
+
+    pub fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.palette_open = true;
+        self.palette_query.clear();
+        self.palette_selected_index = 0;
+        self.palette_input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+        });
+        let handle = self.palette_input.read(cx).focus_handle(cx);
+        window.focus(&handle, cx);
+        cx.notify();
+    }
+
+    pub fn close_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette_open {
+            self.palette_open = false;
+            window.focus(&self.focus_handle, cx);
+            cx.notify();
+        }
+    }
+
+    pub fn palette_move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let count = ui::command_palette::build_palette_entries(
+            &self.palette_query,
+            &self.queue_entries,
+        )
+        .len();
+        if count == 0 {
+            self.palette_selected_index = 0;
+        } else {
+            let current = self.palette_selected_index.min(count - 1) as isize;
+            let next = (current + delta).rem_euclid(count as isize) as usize;
+            self.palette_selected_index = next;
+        }
+        cx.notify();
+    }
+
+    pub fn confirm_palette_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let entries = ui::command_palette::build_palette_entries(
+            &self.palette_query,
+            &self.queue_entries,
+        );
+        if let Some(entry) = entries.get(self.palette_selected_index).or_else(|| entries.first()) {
+            let action = entry.action.clone();
+            self.execute_palette_action(action, window, cx);
+        } else {
+            self.close_command_palette(window, cx);
+        }
+    }
+
+    pub fn execute_palette_action(
+        &mut self,
+        action: ui::command_palette::PaletteAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_command_palette(window, cx);
+        match action {
+            ui::command_palette::PaletteAction::Navigate(route) => {
+                self.navigate(route, cx);
+            }
+            ui::command_palette::PaletteAction::GoBack => {
+                self.go_back(cx);
+            }
+            ui::command_palette::PaletteAction::GoForward => {
+                self.go_forward(cx);
+            }
+            ui::command_palette::PaletteAction::Command(cmd) => {
+                self.dispatch(cmd);
+            }
+            ui::command_palette::PaletteAction::ToggleCompactSidebar => {
+                self.toggle_compact_sidebar(cx);
+            }
+            ui::command_palette::PaletteAction::ToggleTheme => {
+                theme::toggle_theme_mode(cx);
+            }
+            ui::command_palette::PaletteAction::SearchCatalog(query) => {
+                self.navigate(Route::Search, cx);
+                self.search_input.update(cx, |input, cx| {
+                    input.set_value(query.clone(), window, cx);
+                });
+                self.submit_search(query, cx);
+            }
         }
     }
 
@@ -305,10 +860,65 @@ impl AppShell {
     }
 }
 
+impl Focusable for AppShell {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
 impl Render for AppShell {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         v_flex()
+            .relative()
             .size_full()
+            .key_context("PearShell")
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &OpenCommandPalette, window, cx| {
+                if this.palette_open {
+                    this.close_command_palette(window, cx);
+                } else {
+                    this.open_command_palette(window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &TogglePlayPause, _, _| {
+                this.dispatch(AppCommand::TogglePlayPause);
+            }))
+            .on_action(cx.listener(|this, _: &NextTrack, _, _| {
+                this.dispatch(AppCommand::NextTrack);
+            }))
+            .on_action(cx.listener(|this, _: &PreviousTrack, _, _| {
+                this.dispatch(AppCommand::PreviousTrack);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleMute, _, _| {
+                this.dispatch(AppCommand::ToggleMute);
+            }))
+            .on_action(cx.listener(|this, _: &NavigateBack, _, cx| {
+                this.go_back(cx);
+            }))
+            .on_action(cx.listener(|this, _: &NavigateForward, _, cx| {
+                this.go_forward(cx);
+            }))
+            .on_action(cx.listener(|this, _: &GoHome, _, cx| {
+                this.navigate(Route::Home, cx);
+            }))
+            .on_action(cx.listener(|this, _: &GoExplore, _, cx| {
+                this.navigate(Route::Explore, cx);
+            }))
+            .on_action(cx.listener(|this, _: &GoLibrary, _, cx| {
+                this.navigate(Route::Library, cx);
+            }))
+            .on_action(cx.listener(|this, _: &GoSearch, _, cx| {
+                this.navigate(Route::Search, cx);
+            }))
+            .on_action(cx.listener(|this, _: &GoSettings, _, cx| {
+                this.navigate(Route::Settings, cx);
+            }))
+            .on_action(cx.listener(|this, _: &GoPlugins, _, cx| {
+                this.navigate(Route::Plugins, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleCompactSidebar, _, cx| {
+                this.toggle_compact_sidebar(cx);
+            }))
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .child(ui::titlebar::render_titlebar(self, cx))
@@ -331,5 +941,8 @@ impl Render for AppShell {
                     }),
             )
             .child(ui::player_bar::render_player_bar(self, cx))
+            .when(self.palette_open, |root| {
+                root.child(ui::command_palette::render_command_palette(self, cx))
+            })
     }
 }

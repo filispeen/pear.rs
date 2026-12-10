@@ -1,15 +1,16 @@
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, TitleBar, h_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, TitleBar, h_flex,
+};
 use gpui_kit::{
     Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, div, px,
 };
 
 use crate::app::AppShell;
-use crate::router::Route;
 use crate::theme;
 
-/// Custom titlebar with browser-style Back/Forward navigation, search trigger, and theme toggle.
+/// Custom titlebar with browser-style Back/Forward navigation, Command Palette trigger, and theme toggle.
 pub fn render_titlebar(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoElement {
     let can_back = shell.history.can_go_back();
     let can_forward = shell.history.can_go_forward();
@@ -42,7 +43,7 @@ pub fn render_titlebar(shell: &AppShell, cx: &mut Context<AppShell>) -> impl Int
                             .ghost()
                             .xsmall()
                             .icon(sidebar_icon)
-                            .tooltip("Toggle Compact Sidebar")
+                            .tooltip("Toggle Compact Sidebar (Ctrl+B)")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.toggle_compact_sidebar(cx);
                             })),
@@ -53,7 +54,7 @@ pub fn render_titlebar(shell: &AppShell, cx: &mut Context<AppShell>) -> impl Int
                             .xsmall()
                             .icon(IconName::ChevronLeft)
                             .disabled(!can_back)
-                            .tooltip("Back")
+                            .tooltip("Back (Alt+Left)")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.go_back(cx);
                             })),
@@ -64,7 +65,7 @@ pub fn render_titlebar(shell: &AppShell, cx: &mut Context<AppShell>) -> impl Int
                             .xsmall()
                             .icon(IconName::ChevronRight)
                             .disabled(!can_forward)
-                            .tooltip("Forward")
+                            .tooltip("Forward (Alt+Right)")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.go_forward(cx);
                             })),
@@ -111,15 +112,15 @@ pub fn render_titlebar(shell: &AppShell, cx: &mut Context<AppShell>) -> impl Int
                     .text_color(cx.theme().muted_foreground)
                     .cursor_pointer()
                     .hover(|s| s.border_color(cx.theme().primary))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.navigate(Route::Search, cx);
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_command_palette(window, cx);
                     }))
                     .child(
                         h_flex()
                             .items_center()
                             .gap_2()
                             .child(Icon::new(IconName::Search).size_3())
-                            .child("Search songs, artists, albums..."),
+                            .child("Command Palette & Search..."),
                     )
                     .child(
                         div()

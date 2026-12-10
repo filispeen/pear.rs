@@ -8,10 +8,14 @@ mod ui;
 use std::sync::Arc;
 
 use anyhow::Context as _;
-use app::AppShell;
+use app::{
+    AppShell, CloseCommandPalette, GoExplore, GoHome, GoLibrary, GoPlugins, GoSearch, GoSettings,
+    NavigateBack, NavigateForward, NextTrack, OpenCommandPalette, PaletteMoveDown, PaletteMoveUp,
+    PreviousTrack, ToggleCompactSidebar, ToggleMute, TogglePlayPause,
+};
 use data::UiDataClient;
 use gpui_kit::component::TitleBar;
-use gpui_kit::{AppContext as _, Bounds, WindowBounds, WindowOptions, px, size};
+use gpui_kit::{App, AppContext as _, Bounds, KeyBinding, WindowBounds, WindowOptions, px, size};
 use pear_core::EventBus;
 use tracing::error;
 use tracing_subscriber::EnvFilter;
@@ -21,6 +25,33 @@ fn init_tracing() {
         EnvFilter::new("pear_app=debug,pear_core=debug,pear_audio=debug,pear_ytm=debug,warn")
     });
     tracing_subscriber::fmt().with_env_filter(filter).init();
+}
+
+fn register_keybindings(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("ctrl-k", OpenCommandPalette, Some("PearShell")),
+        KeyBinding::new("cmd-k", OpenCommandPalette, Some("PearShell")),
+        KeyBinding::new("escape", CloseCommandPalette, Some("CommandPalette")),
+        KeyBinding::new("up", PaletteMoveUp, Some("CommandPalette")),
+        KeyBinding::new("down", PaletteMoveDown, Some("CommandPalette")),
+        KeyBinding::new("space", TogglePlayPause, Some("PearShell && !Input")),
+        KeyBinding::new("ctrl-right", NextTrack, Some("PearShell")),
+        KeyBinding::new("cmd-right", NextTrack, Some("PearShell")),
+        KeyBinding::new("ctrl-left", PreviousTrack, Some("PearShell")),
+        KeyBinding::new("cmd-left", PreviousTrack, Some("PearShell")),
+        KeyBinding::new("ctrl-shift-m", ToggleMute, Some("PearShell")),
+        KeyBinding::new("cmd-shift-m", ToggleMute, Some("PearShell")),
+        KeyBinding::new("alt-left", NavigateBack, Some("PearShell")),
+        KeyBinding::new("alt-right", NavigateForward, Some("PearShell")),
+        KeyBinding::new("ctrl-1", GoHome, Some("PearShell")),
+        KeyBinding::new("ctrl-2", GoExplore, Some("PearShell")),
+        KeyBinding::new("ctrl-3", GoLibrary, Some("PearShell")),
+        KeyBinding::new("ctrl-4", GoSearch, Some("PearShell")),
+        KeyBinding::new("ctrl-5", GoSettings, Some("PearShell")),
+        KeyBinding::new("ctrl-6", GoPlugins, Some("PearShell")),
+        KeyBinding::new("ctrl-b", ToggleCompactSidebar, Some("PearShell")),
+        KeyBinding::new("cmd-b", ToggleCompactSidebar, Some("PearShell")),
+    ]);
 }
 
 fn main() -> anyhow::Result<()> {
@@ -40,6 +71,8 @@ fn main() -> anyhow::Result<()> {
     let config = bootstrap.config;
     let data_client = UiDataClient::new(
         runtime.handle().clone(),
+        Arc::clone(&bootstrap.deps.provider),
+        bootstrap.deps.db.clone(),
         bootstrap.deps.cover_cache.clone(),
         bootstrap.deps.http_client.clone(),
     );
@@ -57,6 +90,7 @@ fn main() -> anyhow::Result<()> {
         .run(move |cx| {
             // Required GPUI Kit initialization before opening any windows.
             gpui_kit::init(cx);
+            register_keybindings(cx);
             theme::configure_initial_theme(config.theme.mode, cx);
 
             let bounds = Bounds::centered(None, size(px(1360.0), px(860.0)), cx);
@@ -68,8 +102,8 @@ fn main() -> anyhow::Result<()> {
             let app_bus = bus.clone();
             let app_config = config.clone();
             let app_data = data_client.clone();
-            if let Err(err) = gpui_kit::open_window(options, cx, move |_window, cx| {
-                cx.new(|cx| AppShell::new(app_bus, app_config, app_data, cx))
+            if let Err(err) = gpui_kit::open_window(options, cx, move |window, cx| {
+                cx.new(|cx| AppShell::new(app_bus, app_config, app_data, window, cx))
             }) {
                 error!(%err, "failed to open main window");
             }

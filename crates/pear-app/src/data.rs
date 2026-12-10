@@ -1,25 +1,56 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use flume::Receiver;
-use pear_storage::CoverCache;
+use pear_core::{
+    Album, AlbumId, Artist, ArtistId, BrowseSection, Playlist, PlaylistId, PlaylistSummary,
+    SearchFilter, SearchResults,
+};
+use pear_storage::{CoverCache, HistoryEntry, StorageDb};
+use pear_ytm::{MoodCategory, YtmProvider};
 use reqwest::Client;
 use tokio::runtime::Handle;
 use tracing::debug;
+
+const LOCAL_HISTORY_LIMIT: usize = 200;
+
+/// Combined Explore feed sections and mood/genre categories.
+pub type ExploreData = (Vec<BrowseSection>, Vec<MoodCategory>);
+
+/// Async loading state for UI pages and detail screens.
+#[derive(Debug, Clone, Default)]
+pub enum LoadState<T> {
+    #[default]
+    Idle,
+    Loading,
+    Loaded(T),
+    Error(String),
+}
 
 /// Non-blocking bridge from the GPUI main thread to background Tokio I/O.
 #[derive(Clone)]
 pub struct UiDataClient {
     handle: Handle,
+    provider: Arc<dyn YtmProvider>,
+    db: StorageDb,
     cover_cache: CoverCache,
     http_client: Client,
 }
 
 impl UiDataClient {
     #[must_use]
-    pub fn new(handle: Handle, cover_cache: CoverCache, http_client: Client) -> Self {
+    pub fn new(
+        handle: Handle,
+        provider: Arc<dyn YtmProvider>,
+        db: StorageDb,
+        cover_cache: CoverCache,
+        http_client: Client,
+    ) -> Self {
         Self {
             handle,
+            provider,
+            db,
             cover_cache,
             http_client,
         }
@@ -75,6 +106,200 @@ impl UiDataClient {
             let _ = tx.send(downloaded);
         });
 
+        rx
+    }
+
+    /// Fetches Home feed sections from YouTube Music.
+    #[must_use]
+    pub fn fetch_home(&self) -> Receiver<Result<Vec<BrowseSection>, String>> {
+        let (tx, rx) = flume::bounded(1);
+        let provider = Arc::clone(&self.provider);
+        self.handle.spawn(async move {
+            let res = provider.home().await.map_err(|err| err.to_string());
+            let _ = tx.send(res);
+        });
+        rx
+    }
+
+    /// Fetches Explore sections and Moods/Genres categories in parallel.
+    #[must_use]
+    pub fn fetch_explore(&self) -> Receiver<Result<ExploreData, String>> {
+        let (tx, rx) = flume::bounded(1);
+        let provider = Arc::clone(&self.provider);
+        self.handle.spawn(async move {
+            let (sections_res, moods_res) = tokio::join!(provider.explore(), provider.moods());
+            let moods = moods_res.unwrap_or_default();
+            let res = sections_res
+                .map(|sections| (sections, moods))
+                .map_err(|err| err.to_string());
+            let _ = tx.send(res);
+        });
+        rx
+    }
+
+    /// Fetches playlists for a selected mood or genre category.
+    #[must_use]
+    pub fn fetch_mood_playlists(
+        &self,
+        mood_id: String,
+    ) -> Receiver<Result<Vec<BrowseSection>, String>> {
+        let (tx, rx) = flume::bounded(1);
+        let provider = Arc::clone(&self.provider);
+        self.handle.spawn(async move {
+            let res = provider
+                .mood_playlists(&mood_id)
+                .await
+                .map_err(|err| err.to_string());
+            let _ = tx.send(res);
+        });
+        rx
+    }
+
+    /// Searches YouTube Music with the given query and category filter.
+    #[must_use]
+    pub fn fetch_search(
+        &self,
+        query: String,
+        filter: SearchFilter,
+    ) -> Receiver<Result<SearchResults, String>> {
+        let (tx, rx) = flume::bounded(1);
+        let provider = Arc::clone(&self.provider);
+        self.handle.spawn(async move {
+            let res = provider
+                .search(&query, filter)
+                .await
+                .map_err(|err| err.to_string());
+            let _ = tx.send(res);
+        });
+        rx
+    }
+
+    /// Fetches live search autocomplete suggestions.
+    #[must_use]
+    pub fn fetch_search_suggestions(&self, query: String) -> Receiver<Result<Vec<String>, String>> {
+        let (tx, rx) = flume::bounded(1);
+        let provider = Arc::clone(&self.provider);
+        self.handle.spawn(async move {
+            let res = provider
+                .search_suggestions(&query)
+                .await
+                .map_err(|err| err.to_string());
+            let _ = tx.send(res);
+        });
+        rx
+    }
+
+    /// Fetches full album metadata and tracks (using SQLite cache as fallback).
+    #[must_use]
+    pub fn fetch_album(&self, id: AlbumId) -> Receiver<Result<Album, String>> {
+        let (tx, rx) = flume::bounded(1);
+        let provider = Arc::clone(&self.provider);
+        let db = self.db.clone();
+        self.handle.spawn(async move {
+            match provider.album(&id).await {
+                Ok(album) => {
+                    let cached = album.clone();
+                    let db_write = db.clone();
+                    let _ = tokio::task::spawn_blocking(move || db_write.upsert_album(&cached)).await;
+                    let _ = tx.send(Ok(album));
+                }
+                Err(err) => {
+                    let fallback = tokio::task::spawn_blocking(move || db.get_album(&id))
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .flatten();
+                    match fallback {
+                        Some(album) => {
+                            let _ = tx.send(Ok(album));
+                        }
+                        None => {
+                            let _ = tx.send(Err(err.to_string()));
+                        }
+                    }
+                }
+            }
+        });
+        rx
+    }
+
+    /// Fetches a local SQLite playlist or a remote YouTube Music playlist.
+    #[must_use]
+    pub fn fetch_playlist(&self, id: PlaylistId) -> Receiver<Result<Playlist, String>> {
+        let (tx, rx) = flume::bounded(1);
+        let provider = Arc::clone(&self.provider);
+        let db = self.db.clone();
+        self.handle.spawn(async move {
+            if id.as_str().starts_with("local:") {
+                let res = tokio::task::spawn_blocking(move || db.get_local_playlist(&id))
+                    .await
+                    .map_err(|err| err.to_string())
+                    .and_then(|inner| inner.map_err(|err| err.to_string()))
+                    .and_then(|opt| opt.ok_or_else(|| "Local playlist not found".to_owned()));
+                let _ = tx.send(res);
+                return;
+            }
+
+            match provider.playlist(&id).await {
+                Ok(playlist) => {
+                    let cached = playlist.clone();
+                    let db_write = db.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        db_write.upsert_playlist_cache(&cached)
+                    })
+                    .await;
+                    let _ = tx.send(Ok(playlist));
+                }
+                Err(err) => {
+                    let fallback =
+                        tokio::task::spawn_blocking(move || db.get_playlist_cache(&id))
+                            .await
+                            .ok()
+                            .and_then(Result::ok)
+                            .flatten();
+                    match fallback {
+                        Some(playlist) => {
+                            let _ = tx.send(Ok(playlist));
+                        }
+                        None => {
+                            let _ = tx.send(Err(err.to_string()));
+                        }
+                    }
+                }
+            }
+        });
+        rx
+    }
+
+    /// Fetches a full artist page from YouTube Music.
+    #[must_use]
+    pub fn fetch_artist(&self, id: ArtistId) -> Receiver<Result<Artist, String>> {
+        let (tx, rx) = flume::bounded(1);
+        let provider = Arc::clone(&self.provider);
+        self.handle.spawn(async move {
+            let res = provider.artist(&id).await.map_err(|err| err.to_string());
+            let _ = tx.send(res);
+        });
+        rx
+    }
+
+    /// Loads local playlists and recent playback history from SQLite.
+    #[must_use]
+    pub fn fetch_library_local(&self) -> Receiver<(Vec<PlaylistSummary>, Vec<HistoryEntry>)> {
+        let (tx, rx) = flume::bounded(1);
+        let db = self.db.clone();
+        self.handle.spawn(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                let playlists = db.list_local_playlists().unwrap_or_default();
+                let history = db
+                    .recent_history(LOCAL_HISTORY_LIMIT)
+                    .unwrap_or_default();
+                (playlists, history)
+            })
+            .await
+            .unwrap_or_default();
+            let _ = tx.send(result);
+        });
         rx
     }
 }
