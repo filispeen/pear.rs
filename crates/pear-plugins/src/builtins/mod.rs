@@ -2,6 +2,8 @@ pub mod compressor;
 pub mod crossfade;
 pub mod discord_rpc;
 pub mod equalizer;
+pub mod playback_speed;
+pub mod precise_volume;
 pub mod scrobbler;
 pub mod skip_silences;
 pub mod sponsorblock;

@@ -2,6 +2,8 @@ use crate::builtins::compressor::AudioCompressorPlugin;
 use crate::builtins::crossfade::CrossfadePlugin;
 use crate::builtins::discord_rpc::DiscordRpcPlugin;
 use crate::builtins::equalizer::EqualizerPlugin;
+use crate::builtins::playback_speed::PlaybackSpeedPlugin;
+use crate::builtins::precise_volume::PreciseVolumePlugin;
 use crate::builtins::scrobbler::ScrobblerPlugin;
 use crate::builtins::skip_silences::SkipSilencesPlugin;
 use crate::builtins::sponsorblock::SponsorBlockPlugin;
@@ -9,40 +11,6 @@ use crate::builtins::synced_lyrics::{SharedLyricsStore, SyncedLyricsPlugin};
 use crate::manager::PluginManager;
 use crate::plugin::{DspSlot, PearPlugin, PluginCategory, PluginMeta, UiSlot};
 use crate::schema::{SettingField, SettingKind};
-
-const PRECISE_VOLUME_SCHEMA: &[SettingField] = &[
-    SettingField {
-        key: "exponential_curve",
-        label: "Exponential Volume Curve",
-        description: "Use perceptual logarithmic scaling for smoother low-volume control.",
-        kind: SettingKind::Bool { default: true },
-    },
-    SettingField {
-        key: "step_percent",
-        label: "Wheel Step",
-        description: "Volume increment per scroll step.",
-        kind: SettingKind::Int {
-            default: 2,
-            min: 1,
-            max: 10,
-            step: 1,
-            unit: "%",
-        },
-    },
-];
-
-const PLAYBACK_SPEED_SCHEMA: &[SettingField] = &[SettingField {
-    key: "speed",
-    label: "Playback Tempo",
-    description: "Target audio playback speed multiplier.",
-    kind: SettingKind::Float {
-        default: 1.0,
-        min: 0.5,
-        max: 2.0,
-        step: 0.25,
-        unit: "x",
-    },
-}];
 
 const NOTIFICATIONS_SCHEMA: &[SettingField] = &[SettingField {
     key: "show_cover",
@@ -96,32 +64,10 @@ pub fn register_builtin_plugins(manager: &mut PluginManager, lyrics_store: Share
     manager.register(Box::new(AudioCompressorPlugin::new()));
     manager.register(Box::new(CrossfadePlugin::new()));
     manager.register(Box::new(SkipSilencesPlugin::new()));
+    manager.register(Box::new(PreciseVolumePlugin::new()));
+    manager.register(Box::new(PlaybackSpeedPlugin::new()));
 
     let items = [
-        (
-            PluginMeta {
-                id: "precise-volume",
-                name: "Exponential & Precise Volume",
-                category: PluginCategory::AudioDsp,
-                description: "Logarithmic volume curve with fine-grained scroll wheel steps.",
-                default_enabled: true,
-                dsp_slot: DspSlot::VolumeCurve,
-                ui_slot: UiSlot::PlayerBarControl,
-            },
-            PRECISE_VOLUME_SCHEMA,
-        ),
-        (
-            PluginMeta {
-                id: "playback-speed",
-                name: "Playback Speed",
-                category: PluginCategory::AudioDsp,
-                description: "Adjust playback tempo between 0.5x and 2.0x.",
-                default_enabled: false,
-                dsp_slot: DspSlot::PlaybackSpeed,
-                ui_slot: UiSlot::PlayerBarControl,
-            },
-            PLAYBACK_SPEED_SCHEMA,
-        ),
         (
             PluginMeta {
                 id: "skip-disliked",

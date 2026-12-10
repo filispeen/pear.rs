@@ -1,7 +1,7 @@
 # pear-rs
 
 > [!NOTE]  
-> This repo was made in for my educational purposes to learn gpui-kit. But i will not work on it unless i have job to do in other projects like [EDPE](https://github.com/filispeen/EDPE) but if anyone will use it and if anyone will occur some issue and report it, i work on it. 
+> This repo was made in for my educational purposes to extend my skills working with AI. But i will not work on it unless i have job to do in other projects like [EDPE](https://github.com/filispeen/EDPE) but if anyone will use it and if anyone will occur some issue and report it, i work on it. 
 
 A native cross-platform alternative to PEAR Desktop (YouTube Music desktop client, formerly `th-ch/youtube-music`), written in Rust with GPUI Kit (`longbridge/gpui-kit`).
 

@@ -6,6 +6,8 @@ use gpui_kit::component::{
 };
 use gpui_kit::{Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Role, StatefulInteractiveElement as _, Styled as _, div, px};
 use pear_core::{AppCommand, LikeStatus, PlaybackStatus, RepeatMode, format_duration};
+use pear_plugins::{format_playback_speed, next_playback_speed, step_volume};
+use serde_json::json;
 
 use crate::app::{AppShell, RightPanelTab};
 use crate::ui::{seek_bar, track_list};
@@ -283,21 +285,60 @@ pub fn render_player_bar(shell: &AppShell, cx: &mut Context<AppShell>) -> impl I
                         ),
                 ),
         )
-        // Right section: volume and right-panel toggles (Queue / Lyrics / Related)
-        .child(
-            h_flex()
-                .w(px(280.0))
+        // Right section: playback speed, volume, and right-panel toggles (Queue / Lyrics / Related)
+        .child({
+            let precise_enabled = shell.plugin_manager.is_enabled("precise-volume");
+            let vol_step = if precise_enabled {
+                shell
+                    .plugin_manager
+                    .settings("precise-volume")
+                    .map_or(2, |s| s.get_i64("step_percent", 2))
+            } else {
+                10
+            };
+            let speed_enabled = shell.plugin_manager.is_enabled("playback-speed");
+            let current_speed = shell
+                .plugin_manager
+                .settings("playback-speed")
+                .map_or(snap.playback_speed, |s| s.get_f64("speed", 1.0) as f32);
+
+            let mut right = h_flex()
+                .w(px(320.0))
                 .items_center()
                 .justify_end()
-                .gap_2()
+                .gap_2();
+
+            if speed_enabled {
+                let speed_label = format_playback_speed(current_speed);
+                let next_speed = next_playback_speed(current_speed);
+                right = right.child(
+                    Button::new("pb-speed-cycle")
+                        .ghost()
+                        .xsmall()
+                        .label(speed_label)
+                        .selected((current_speed - 1.0).abs() > 0.01)
+                        .toggled((current_speed - 1.0).abs() > 0.01)
+                        .tooltip("Cycle Playback Speed")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.update_plugin_setting(
+                                "playback-speed",
+                                "speed",
+                                json!(f64::from(next_speed)),
+                                cx,
+                            );
+                        })),
+                );
+            }
+
+            right
                 .child(
                     Button::new("pb-vol-down")
                         .ghost()
                         .xsmall()
                         .icon(IconName::Minus)
-                        .tooltip("Volume -10%")
+                        .tooltip(format!("Volume -{vol_step}%"))
                         .on_click(cx.listener(move |this, _, _, _| {
-                            let next = (current_vol - 0.1).clamp(0.0, 1.0);
+                            let next = step_volume(current_vol, -1, vol_step);
                             this.dispatch(AppCommand::SetVolume(next));
                         })),
                 )
@@ -322,9 +363,9 @@ pub fn render_player_bar(shell: &AppShell, cx: &mut Context<AppShell>) -> impl I
                         .ghost()
                         .xsmall()
                         .icon(IconName::Plus)
-                        .tooltip("Volume +10%")
+                        .tooltip(format!("Volume +{vol_step}%"))
                         .on_click(cx.listener(move |this, _, _, _| {
-                            let next = (current_vol + 0.1).clamp(0.0, 1.0);
+                            let next = step_volume(current_vol, 1, vol_step);
                             this.dispatch(AppCommand::SetVolume(next));
                         })),
                 )
@@ -382,6 +423,6 @@ pub fn render_player_bar(shell: &AppShell, cx: &mut Context<AppShell>) -> impl I
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.toggle_mini_player_mode(cx);
                         })),
-                ),
-        )
+                )
+        })
 }

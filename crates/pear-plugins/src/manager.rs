@@ -134,6 +134,24 @@ impl PluginManager {
         }
     }
 
+    /// Returns `true` if the plugin with `plugin_id` is currently enabled.
+    #[must_use]
+    pub fn is_enabled(&self, plugin_id: &str) -> bool {
+        self.entries
+            .iter()
+            .find(|e| e.plugin.meta().id == plugin_id)
+            .is_some_and(|e| e.enabled)
+    }
+
+    /// Returns the current validated settings bag for `plugin_id`, if registered.
+    #[must_use]
+    pub fn settings(&self, plugin_id: &str) -> Option<&PluginSettings> {
+        self.entries
+            .iter()
+            .find(|e| e.plugin.meta().id == plugin_id)
+            .map(|e| &e.settings)
+    }
+
     /// Returns UI-ready descriptors for all registered plugins in registration order.
     #[must_use]
     pub fn descriptors(&self) -> Vec<PluginDescriptor> {

@@ -11,6 +11,10 @@ pub use builtins::crossfade::{CrossfadePlugin, build_crossfade_config};
 pub use builtins::discord_rpc::{
     DiscordPresencePayload, DiscordRpcPlugin, build_presence_payload,
 };
+pub use builtins::playback_speed::{
+    PLAYBACK_SPEED_STEPS, PlaybackSpeedPlugin, format_playback_speed, next_playback_speed,
+};
+pub use builtins::precise_volume::{PreciseVolumePlugin, step_volume};
 pub use builtins::scrobbler::{
     ScrobblerPlugin, build_listenbrainz_single_payload, lastfm_api_signature, md5_hex,
     should_scrobble,
