@@ -56,6 +56,20 @@ impl OsIntegration {
         (integration, signal_rx)
     }
 
+    /// Returns an inert OS integration handle for headless UI tests.
+    #[cfg(test)]
+    #[must_use]
+    pub fn disabled() -> Self {
+        Self {
+            media_controls: None,
+            _tray_icon: None,
+            _hotkey_manager: None,
+            last_track_id: None,
+            last_status: None,
+            last_reported_pos_ms: 0,
+        }
+    }
+
     /// Synchronizes current track metadata and playback state to OS media controls.
     pub fn sync_snapshot(&mut self, snapshot: &PlayerSnapshot) {
         let Some(controls) = self.media_controls.as_mut() else {

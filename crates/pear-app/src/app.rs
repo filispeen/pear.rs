@@ -164,6 +164,54 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::build(
+            bus,
+            config,
+            data_client,
+            dsp_tx,
+            spectrum_analyzer,
+            true,
+            true,
+            window,
+            cx,
+        )
+    }
+
+    #[cfg(test)]
+    pub fn new_headless(
+        bus: EventBus,
+        config: AppConfig,
+        data_client: UiDataClient,
+        dsp_tx: Option<flume::Sender<pear_audio::DspCommand>>,
+        spectrum_analyzer: Option<pear_audio::SpectrumAnalyzer>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::build(
+            bus,
+            config,
+            data_client,
+            dsp_tx,
+            spectrum_analyzer,
+            false,
+            false,
+            window,
+            cx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        bus: EventBus,
+        config: AppConfig,
+        data_client: UiDataClient,
+        dsp_tx: Option<flume::Sender<pear_audio::DspCommand>>,
+        spectrum_analyzer: Option<pear_audio::SpectrumAnalyzer>,
+        enable_os: bool,
+        autoload_home: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let compact_sidebar = config.theme.compact_sidebar;
         let event_rx = bus.subscribe_events();
 
@@ -235,13 +283,32 @@ impl AppShell {
         pear_plugins::register_builtin_plugins(&mut plugin_manager, lyrics_store.clone());
         plugin_manager.apply_config(&config, &plugin_ctx);
 
-        let (os_integration, os_signal_rx) = OsIntegration::initialize(window, bus.clone());
-        cx.spawn(async move |_this, cx| {
-            if let Ok(OsShellSignal::Quit) = os_signal_rx.recv_async().await {
-                cx.update(|cx| cx.quit());
-            }
-        })
-        .detach();
+        #[cfg(test)]
+        let os_integration = if enable_os {
+            let (integration, os_signal_rx) = OsIntegration::initialize(window, bus.clone());
+            cx.spawn(async move |_this, cx| {
+                if let Ok(OsShellSignal::Quit) = os_signal_rx.recv_async().await {
+                    cx.update(|cx| cx.quit());
+                }
+            })
+            .detach();
+            integration
+        } else {
+            OsIntegration::disabled()
+        };
+
+        #[cfg(not(test))]
+        let os_integration = {
+            let _ = enable_os;
+            let (integration, os_signal_rx) = OsIntegration::initialize(window, bus.clone());
+            cx.spawn(async move |_this, cx| {
+                if let Ok(OsShellSignal::Quit) = os_signal_rx.recv_async().await {
+                    cx.update(|cx| cx.quit());
+                }
+            })
+            .detach();
+            integration
+        };
 
         let mut shell = Self {
             bus,
@@ -290,7 +357,9 @@ impl AppShell {
             suggest_gen: 0,
             _subscriptions: vec![search_sub, palette_sub],
         };
-        shell.load_home(cx);
+        if autoload_home {
+            shell.load_home(cx);
+        }
         shell
     }
 
@@ -1056,5 +1125,325 @@ impl Render for AppShell {
             .when(self.palette_open, |root| {
                 root.child(ui::command_palette::render_command_palette(self, cx))
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use flume::Receiver;
+    use gpui_kit::base::Root;
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext};
+    use pear_core::{
+        Album, AlbumId, AppCommand, AppConfig, AppEvent, Artist, ArtistId, BrowseSection,
+        EventBus, PlaybackStatus, PlayerSnapshot, Playlist, PlaylistId, QueueEntry, SearchFilter,
+        SearchResults, Track, TrackId,
+    };
+    use pear_storage::{CoverCache, StorageDb};
+    use pear_ytm::{
+        AudioQuality, LyricsResult, MoodCategory, ResolvedAudioStream, YtmError, YtmFuture,
+        YtmProvider,
+    };
+    use reqwest::Client;
+
+    use super::{AppShell, RightPanelTab};
+    use crate::data::UiDataClient;
+    use crate::router::Route;
+
+    static UI_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_cover_dir() -> PathBuf {
+        let seq = UI_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!("pear-ui-test-{}-{seq}", std::process::id()))
+    }
+
+    struct HeadlessStubProvider;
+
+    impl YtmProvider for HeadlessStubProvider {
+        fn home(&self) -> YtmFuture<'_, Vec<BrowseSection>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn explore(&self) -> YtmFuture<'_, Vec<BrowseSection>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn charts<'a>(
+            &'a self,
+            _country_code: Option<&'a str>,
+        ) -> YtmFuture<'a, Vec<BrowseSection>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn moods(&self) -> YtmFuture<'_, Vec<MoodCategory>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn mood_playlists<'a>(&'a self, _mood_id: &'a str) -> YtmFuture<'a, Vec<BrowseSection>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn search<'a>(
+            &'a self,
+            query: &'a str,
+            filter: SearchFilter,
+        ) -> YtmFuture<'a, SearchResults> {
+            let query = query.to_owned();
+            Box::pin(async move {
+                Ok(SearchResults {
+                    query,
+                    filter,
+                    ..SearchResults::default()
+                })
+            })
+        }
+        fn search_suggestions<'a>(&'a self, _query: &'a str) -> YtmFuture<'a, Vec<String>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn album<'a>(&'a self, id: &'a AlbumId) -> YtmFuture<'a, Album> {
+            let msg = id.as_str().to_owned();
+            Box::pin(async move { Err(YtmError::NotFound(msg)) })
+        }
+        fn playlist<'a>(&'a self, id: &'a PlaylistId) -> YtmFuture<'a, Playlist> {
+            let msg = id.as_str().to_owned();
+            Box::pin(async move { Err(YtmError::NotFound(msg)) })
+        }
+        fn artist<'a>(&'a self, id: &'a ArtistId) -> YtmFuture<'a, Artist> {
+            let msg = id.as_str().to_owned();
+            Box::pin(async move { Err(YtmError::NotFound(msg)) })
+        }
+        fn radio<'a>(&'a self, _track_id: &'a TrackId) -> YtmFuture<'a, Vec<Track>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn related<'a>(&'a self, _track_id: &'a TrackId) -> YtmFuture<'a, Vec<BrowseSection>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn lyrics<'a>(&'a self, _track_id: &'a TrackId) -> YtmFuture<'a, Option<LyricsResult>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn resolve_audio_stream<'a>(
+            &'a self,
+            _track_id: &'a TrackId,
+            _quality: AudioQuality,
+        ) -> YtmFuture<'a, ResolvedAudioStream> {
+            Box::pin(async { Err(YtmError::NoAudioStream) })
+        }
+    }
+
+    struct HeadlessHarness {
+        visual_cx: VisualTestContext,
+        shell: Entity<AppShell>,
+        bus: EventBus,
+        cmd_rx: Receiver<AppCommand>,
+        _runtime: Arc<tokio::runtime::Runtime>,
+        cover_dir: PathBuf,
+    }
+
+    impl Drop for HeadlessHarness {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.cover_dir);
+        }
+    }
+
+    fn setup_headless_shell(cx: &mut TestAppContext) -> HeadlessHarness {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+        });
+
+        let Ok(runtime) = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+        else {
+            panic!("failed to build test Tokio runtime");
+        };
+        let runtime = Arc::new(runtime);
+
+        let (bus, cmd_rx) = EventBus::new();
+        let Ok(db) = StorageDb::open_in_memory() else {
+            panic!("failed to open in-memory StorageDb");
+        };
+        let cover_dir = temp_cover_dir();
+        let Ok(cover_cache) = CoverCache::new(cover_dir.clone(), 4 * 1024 * 1024, 256) else {
+            panic!("failed to initialize test CoverCache");
+        };
+        let Ok(http_client) = Client::builder().user_agent("pear-rs-ui-test/0.1").build() else {
+            panic!("failed to build test HTTP client");
+        };
+        let provider: Arc<dyn YtmProvider> = Arc::new(HeadlessStubProvider);
+        let data_client = UiDataClient::new(
+            runtime.handle().clone(),
+            provider,
+            db,
+            cover_cache,
+            http_client,
+        );
+
+        let mut shell_slot: Option<Entity<AppShell>> = None;
+        let bus_clone = bus.clone();
+        let window_handle = cx.add_window(|window, cx| {
+            let view = cx.new(|cx| {
+                AppShell::new_headless(
+                    bus_clone,
+                    AppConfig::default(),
+                    data_client,
+                    None,
+                    None,
+                    window,
+                    cx,
+                )
+            });
+            shell_slot = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+
+        let Some(shell) = shell_slot else {
+            panic!("headless window did not construct AppShell");
+        };
+        let mut visual_cx = VisualTestContext::from_window(window_handle.into(), cx);
+        visual_cx.run_until_parked();
+
+        HeadlessHarness {
+            visual_cx,
+            shell,
+            bus,
+            cmd_rx,
+            _runtime: runtime,
+            cover_dir,
+        }
+    }
+
+    #[gpui_kit::test]
+    async fn headless_shell_renders_landmarks_and_navigates_routes(cx: &mut TestAppContext) {
+        let mut h = setup_headless_shell(cx);
+
+        h.visual_cx.update(|window, cx| {
+            assert!(
+                window
+                    .try_find("main-sidebar")
+                    .is_some_and(|snapshot| snapshot.visible()),
+                "main-sidebar landmark should be rendered and visible"
+            );
+            assert!(
+                window
+                    .try_find("player-bar")
+                    .is_some_and(|snapshot| snapshot.visible()),
+                "player-bar landmark should be rendered and visible"
+            );
+
+            h.shell.update(cx, |shell, cx| {
+                shell.navigate(Route::Explore, cx);
+                shell.navigate(Route::Plugins, cx);
+                shell.navigate(Route::Settings, cx);
+                assert_eq!(shell.history.current(), &Route::Settings);
+
+                shell.go_back(cx);
+                assert_eq!(shell.history.current(), &Route::Plugins);
+
+                shell.go_forward(cx);
+                assert_eq!(shell.history.current(), &Route::Settings);
+
+                shell.toggle_right_panel_tab(RightPanelTab::Lyrics, cx);
+                assert!(shell.right_panel_open);
+                assert_eq!(shell.right_panel_tab, RightPanelTab::Lyrics);
+
+                shell.toggle_mini_player_mode(cx);
+                assert!(shell.mini_player_mode);
+            });
+        });
+
+        h.visual_cx.run_until_parked();
+
+        h.visual_cx.update(|window, cx| {
+            assert!(
+                window.try_find("main-sidebar").is_none(),
+                "main-sidebar should be hidden in compact mini-player mode"
+            );
+            h.shell.update(cx, |shell, cx| {
+                shell.toggle_mini_player_mode(cx);
+                assert!(!shell.mini_player_mode);
+            });
+        });
+
+        h.visual_cx.run_until_parked();
+
+        h.visual_cx.update(|window, _cx| {
+            assert!(
+                window
+                    .try_find("main-sidebar")
+                    .is_some_and(|snapshot| snapshot.visible()),
+                "main-sidebar should reappear after leaving mini-player mode"
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn headless_shell_handles_events_command_palette_and_plugin_toggle(
+        cx: &mut TestAppContext,
+    ) {
+        let mut h = setup_headless_shell(cx);
+
+        let track = Track::new(TrackId::new("ui-track-1"), "Headless Track");
+        let snapshot = PlayerSnapshot {
+            status: PlaybackStatus::Playing,
+            current_track: Some(track.clone()),
+            position_ms: 15_000,
+            duration_ms: 180_000,
+            ..PlayerSnapshot::default()
+        };
+
+        h.bus.publish_event(AppEvent::TrackChanged(Some(track.clone())));
+        h.bus.publish_event(AppEvent::PlayerStateChanged(snapshot));
+        h.bus.publish_event(AppEvent::QueueChanged {
+            entries: vec![QueueEntry::new(track)],
+            current_index: Some(0),
+        });
+        h.visual_cx.run_until_parked();
+
+        h.visual_cx.update(|window, cx| {
+            h.shell.update(cx, |shell, cx| {
+                assert_eq!(
+                    shell.snapshot.current_track.as_ref().map(|t| t.id.as_str()),
+                    Some("ui-track-1")
+                );
+                assert_eq!(shell.queue_entries.len(), 1);
+                assert_eq!(shell.queue_current_index, Some(0));
+
+                shell.open_command_palette(window, cx);
+                assert!(shell.palette_open);
+                shell.close_command_palette(window, cx);
+                assert!(!shell.palette_open);
+
+                assert!(!shell.plugin_manager.is_enabled("downloader"));
+            });
+        });
+
+        h.bus.publish_event(AppEvent::PluginToggled {
+            plugin_id: "downloader".to_owned(),
+            enabled: true,
+        });
+        h.visual_cx.run_until_parked();
+
+        h.visual_cx.update(|_window, cx| {
+            h.shell.update(cx, |shell, cx| {
+                assert!(shell.plugin_manager.is_enabled("downloader"));
+                shell.update_plugin_setting(
+                    "downloader",
+                    "embed_metadata",
+                    serde_json::json!(false),
+                    cx,
+                );
+            });
+        });
+
+        let mut saw_config_update = false;
+        while let Ok(cmd) = h.cmd_rx.try_recv() {
+            if matches!(cmd, AppCommand::UpdateConfig(_)) {
+                saw_config_update = true;
+            }
+        }
+        assert!(
+            saw_config_update,
+            "toggling a plugin should dispatch AppCommand::UpdateConfig"
+        );
     }
 }

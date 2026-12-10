@@ -4,7 +4,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, IconName, Selectable as _, Sizable as _, h_flex, v_flex,
 };
-use gpui_kit::{Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Role, StatefulInteractiveElement as _, Styled as _, div, px};
+use gpui_kit::{Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Role, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, div, px};
 use pear_core::{AppCommand, LikeStatus, PlaybackStatus, RepeatMode, format_duration};
 use pear_plugins::{format_playback_speed, next_playback_speed, step_volume};
 use serde_json::json;
@@ -68,6 +68,7 @@ pub fn render_player_bar(shell: &AppShell, cx: &mut Context<AppShell>) -> impl I
 
     h_flex()
         .id("player-bar")
+        .test_support()
         .role(Role::Toolbar)
         .aria_label("Playback controls")
         .h(px(84.0))
