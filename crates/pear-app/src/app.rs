@@ -300,6 +300,11 @@ impl AppShell {
         }
     }
 
+    pub fn request_download(&self, track: pear_core::Track) {
+        self.bus
+            .publish_event(AppEvent::DownloadTrackRequested(track));
+    }
+
     /// Returns a cached local cover path if ready, or starts a deduplicated background fetch.
     pub fn ensure_cover(&mut self, url: &str, cx: &mut Context<Self>) -> Option<&Path> {
         if self.covers.begin_load(url) {
@@ -954,7 +959,7 @@ impl AppShell {
                     }
                 }
             }
-            AppEvent::Toast { .. } => {}
+            AppEvent::DownloadTrackRequested(_) | AppEvent::Toast { .. } => {}
         }
     }
 }

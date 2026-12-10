@@ -55,6 +55,7 @@ ringbuf = "0.4"
 rustfft = "6"
 symphonia = { version = "0.6", features = ["aac", "flac", "isomp4", "mkv", "mp3", "ogg", "pcm", "vorbis", "wav"] }
 symphonia-opus = "0.1"
+lofty = "0.26"
 
 # Storage and caching
 rusqlite = { version = "0.43", features = ["bundled"] }

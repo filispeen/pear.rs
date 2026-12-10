@@ -12,6 +12,10 @@ pub use builtins::disable_autoplay::DisableAutoplayPlugin;
 pub use builtins::discord_rpc::{
     DiscordPresencePayload, DiscordRpcPlugin, build_presence_payload,
 };
+pub use builtins::downloader::{
+    DownloaderPlugin, build_unique_output_path, extension_for_stream, parse_download_quality,
+    resolve_output_dir, sanitize_filename_component,
+};
 pub use builtins::notifications::{NotificationsPlugin, format_notification_text};
 pub use builtins::playback_speed::{
     PLAYBACK_SPEED_STEPS, PlaybackSpeedPlugin, format_playback_speed, next_playback_speed,

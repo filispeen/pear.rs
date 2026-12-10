@@ -1,0 +1,461 @@
+use std::collections::HashSet;
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use lofty::config::WriteOptions;
+use lofty::file::TaggedFileExt;
+use lofty::picture::{Picture, PictureType};
+use lofty::probe::Probe;
+use lofty::tag::{Accessor, Tag, TagExt};
+use pear_core::{AppEvent, ToastLevel, Track, TrackId};
+use pear_ytm::AudioQuality;
+use tracing::{debug, warn};
+
+use crate::plugin::{DspSlot, PearPlugin, PluginCategory, PluginContext, PluginMeta, UiSlot};
+use crate::schema::{PluginSettings, SettingField, SettingKind};
+
+const MAX_FILENAME_COMPONENT_CHARS: usize = 80;
+
+const DOWNLOADER_SCHEMA: &[SettingField] = &[
+    SettingField {
+        key: "embed_metadata",
+        label: "Embed Tags and Cover Art",
+        description: "Write title, artist, album, and cover image metadata to downloaded files.",
+        kind: SettingKind::Bool { default: true },
+    },
+    SettingField {
+        key: "quality",
+        label: "Download Quality",
+        description: "Preferred audio stream quality tier when downloading tracks.",
+        kind: SettingKind::Select {
+            default: "best",
+            options: &["best", "high", "normal", "low"],
+        },
+    },
+    SettingField {
+        key: "output_dir",
+        label: "Download Folder",
+        description: "Optional custom folder path. Leave empty to use the system Music/Downloads folder.",
+        kind: SettingKind::Text {
+            default: "",
+            placeholder: "Default Music/Downloads folder",
+            secret: false,
+        },
+    },
+];
+
+/// Sanitizes a track title or artist name into a safe cross-platform filename component.
+#[must_use]
+pub fn sanitize_filename_component(input: &str) -> String {
+    let mut cleaned = String::with_capacity(input.len());
+    let mut prev_space = false;
+    for ch in input.chars() {
+        let forbidden = matches!(
+            ch,
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'
+        ) || ch.is_control();
+        if forbidden || ch.is_whitespace() {
+            if !prev_space && !cleaned.is_empty() {
+                cleaned.push(' ');
+                prev_space = true;
+            }
+        } else {
+            cleaned.push(ch);
+            prev_space = false;
+        }
+    }
+
+    let trimmed = cleaned.trim_matches(|c: char| c == '.' || c.is_whitespace());
+    let truncated: String = trimmed.chars().take(MAX_FILENAME_COMPONENT_CHARS).collect();
+    let final_str = truncated.trim_matches(|c: char| c == '.' || c.is_whitespace());
+    if final_str.is_empty() {
+        "Unknown".to_owned()
+    } else {
+        final_str.to_owned()
+    }
+}
+
+/// Picks an audio file extension based on stream MIME type and codec.
+#[must_use]
+pub fn extension_for_stream(mime_type: &str, codec: &str) -> &'static str {
+    let mime = mime_type.to_ascii_lowercase();
+    let codec_lc = codec.to_ascii_lowercase();
+    if mime.contains("mp4") || codec_lc.contains("mp4a") || codec_lc.contains("aac") {
+        "m4a"
+    } else if mime.contains("webm") {
+        "webm"
+    } else if mime.contains("ogg") {
+        "ogg"
+    } else if codec_lc.contains("opus") {
+        "opus"
+    } else if mime.contains("mpeg") || codec_lc.contains("mp3") {
+        "mp3"
+    } else if mime.contains("flac") || codec_lc.contains("flac") {
+        "flac"
+    } else {
+        "m4a"
+    }
+}
+
+/// Maps the plugin quality setting string to [`AudioQuality`].
+#[must_use]
+pub fn parse_download_quality(raw: &str) -> AudioQuality {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "low" => AudioQuality::Low,
+        "normal" => AudioQuality::Normal,
+        "high" => AudioQuality::High,
+        _ => AudioQuality::Best,
+    }
+}
+
+/// Resolves the destination directory for downloaded audio files.
+#[must_use]
+pub fn resolve_output_dir(custom_dir: &str) -> PathBuf {
+    let trimmed = custom_dir.trim();
+    if !trimmed.is_empty() {
+        return PathBuf::from(trimmed);
+    }
+
+    if let Some(user_dirs) = directories::UserDirs::new()
+        && let Some(base) = user_dirs.audio_dir().or_else(|| user_dirs.download_dir())
+    {
+        return base.join("pear-rs");
+    }
+
+    std::env::temp_dir().join("pear-rs-downloads")
+}
+
+/// Builds a non-colliding output file path inside `dir` for `track` and `extension`.
+#[must_use]
+pub fn build_unique_output_path(dir: &Path, track: &Track, extension: &str) -> PathBuf {
+    let title = sanitize_filename_component(&track.title);
+    let artists_raw = track.artists_display();
+    let stem = if artists_raw.trim().is_empty() {
+        title
+    } else {
+        let artists = sanitize_filename_component(&artists_raw);
+        format!("{artists} - {title}")
+    };
+
+    let candidate = dir.join(format!("{stem}.{extension}"));
+    if !candidate.exists() {
+        return candidate;
+    }
+
+    for suffix in 1u32..10_000 {
+        let next = dir.join(format!("{stem} ({suffix}).{extension}"));
+        if !next.exists() {
+            return next;
+        }
+    }
+
+    dir.join(format!("{stem} ({}).{extension}", track.id.as_str()))
+}
+
+fn embed_lofty_metadata(
+    path: &Path,
+    track: &Track,
+    cover_bytes: Option<&[u8]>,
+) -> Result<(), String> {
+    let mut tagged_file = Probe::open(path)
+        .map_err(|err| format!("failed to open downloaded file: {err}"))?
+        .guess_file_type()
+        .map_err(|err| format!("failed to detect audio container: {err}"))?
+        .read()
+        .map_err(|err| format!("failed to parse audio tags: {err}"))?;
+
+    let primary_tag_type = tagged_file.primary_tag_type();
+    let tag = match tagged_file.primary_tag_mut() {
+        Some(existing) => existing,
+        None => {
+            tagged_file.insert_tag(Tag::new(primary_tag_type));
+            tagged_file
+                .primary_tag_mut()
+                .ok_or_else(|| "failed to initialize primary metadata tag".to_owned())?
+        }
+    };
+
+    tag.set_title(track.title.clone());
+    let artists = track.artists_display();
+    if !artists.is_empty() {
+        tag.set_artist(artists);
+    }
+    if let Some(album) = &track.album
+        && !album.title.is_empty()
+    {
+        tag.set_album(album.title.clone());
+    }
+
+    if let Some(bytes) = cover_bytes {
+        let mut cursor = Cursor::new(bytes);
+        if let Ok(mut picture) = Picture::from_reader(&mut cursor) {
+            picture.set_pic_type(PictureType::CoverFront);
+            tag.set_picture(0, picture);
+        }
+    }
+
+    tag.save_to_path(path, WriteOptions::default())
+        .map_err(|err| format!("failed to save metadata tags: {err}"))?;
+
+    Ok(())
+}
+
+/// Built-in Downloader plugin saving YouTube Music audio streams locally with optional tags.
+#[derive(Default)]
+pub struct DownloaderPlugin {
+    in_flight: Arc<Mutex<HashSet<TrackId>>>,
+}
+
+impl DownloaderPlugin {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl PearPlugin for DownloaderPlugin {
+    fn meta(&self) -> PluginMeta {
+        PluginMeta {
+            id: "downloader",
+            name: "Downloader",
+            category: PluginCategory::Utilities,
+            description: "Save audio streams locally with metadata and cover art.",
+            default_enabled: false,
+            dsp_slot: DspSlot::None,
+            ui_slot: UiSlot::TrackContextAction,
+        }
+    }
+
+    fn settings_schema(&self) -> &'static [SettingField] {
+        DOWNLOADER_SCHEMA
+    }
+
+    fn on_event(&mut self, ctx: &PluginContext, settings: &PluginSettings, event: &AppEvent) {
+        let AppEvent::DownloadTrackRequested(track) = event else {
+            return;
+        };
+
+        let Some(runtime) = ctx.runtime().cloned() else {
+            ctx.publish_event(AppEvent::Toast {
+                level: ToastLevel::Error,
+                message: "Downloader requires an active background runtime.".to_owned(),
+            });
+            return;
+        };
+
+        let Some(provider) = ctx.ytm_provider().cloned() else {
+            ctx.publish_event(AppEvent::Toast {
+                level: ToastLevel::Error,
+                message: "Downloader requires an active YouTube Music provider.".to_owned(),
+            });
+            return;
+        };
+
+        {
+            let mut active = self
+                .in_flight
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !active.insert(track.id.clone()) {
+                ctx.publish_event(AppEvent::Toast {
+                    level: ToastLevel::Info,
+                    message: format!("Already downloading {}...", track.title),
+                });
+                return;
+            }
+        }
+
+        let track = track.clone();
+        let quality = parse_download_quality(settings.get_str("quality", "best"));
+        let embed_metadata = settings.get_bool("embed_metadata", true);
+        let output_dir = resolve_output_dir(settings.get_str("output_dir", ""));
+        let http_client = ctx.http_client().clone();
+        let cover_cache = ctx.cover_cache().cloned();
+        let ctx_clone = ctx.clone();
+        let in_flight = Arc::clone(&self.in_flight);
+
+        ctx.publish_event(AppEvent::Toast {
+            level: ToastLevel::Info,
+            message: format!("Downloading {}...", track.title),
+        });
+
+        runtime.spawn(async move {
+            let outcome = download_track_async(
+                &track,
+                quality,
+                embed_metadata,
+                &output_dir,
+                provider,
+                http_client,
+                cover_cache,
+            )
+            .await;
+
+            {
+                let mut active = in_flight
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                active.remove(&track.id);
+            }
+
+            match outcome {
+                Ok(dest_path) => {
+                    let display_name = dest_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("audio file");
+                    ctx_clone.publish_event(AppEvent::Toast {
+                        level: ToastLevel::Success,
+                        message: format!("Downloaded {display_name}"),
+                    });
+                }
+                Err(err) => {
+                    warn!(track_id = %track.id, %err, "track download failed");
+                    ctx_clone.publish_event(AppEvent::Toast {
+                        level: ToastLevel::Error,
+                        message: format!("Download failed for {}: {err}", track.title),
+                    });
+                }
+            }
+        });
+    }
+}
+
+async fn download_track_async(
+    track: &Track,
+    quality: AudioQuality,
+    embed_metadata: bool,
+    output_dir: &Path,
+    provider: Arc<dyn pear_ytm::YtmProvider>,
+    http_client: reqwest::Client,
+    cover_cache: Option<pear_storage::CoverCache>,
+) -> Result<PathBuf, String> {
+    let stream = provider
+        .resolve_audio_stream(&track.id, quality)
+        .await
+        .map_err(|err| format!("failed to resolve stream: {err}"))?;
+
+    std::fs::create_dir_all(output_dir)
+        .map_err(|err| format!("failed to create download directory: {err}"))?;
+
+    let ext = extension_for_stream(&stream.mime_type, &stream.codec);
+    let dest_path = build_unique_output_path(output_dir, track, ext);
+    let part_path = dest_path.with_extension(format!("{ext}.part"));
+
+    let response = http_client
+        .get(&stream.url)
+        .send()
+        .await
+        .map_err(|err| format!("network error: {err}"))?
+        .error_for_status()
+        .map_err(|err| format!("HTTP error: {err}"))?;
+
+    let audio_bytes = response
+        .bytes()
+        .await
+        .map_err(|err| format!("failed to read stream body: {err}"))?;
+
+    std::fs::write(&part_path, &audio_bytes)
+        .map_err(|err| format!("failed to write temporary file: {err}"))?;
+
+    if let Err(err) = std::fs::rename(&part_path, &dest_path) {
+        let _ = std::fs::remove_file(&part_path);
+        return Err(format!("failed to finalize download file: {err}"));
+    }
+
+    if embed_metadata {
+        let cover_bytes = fetch_cover_bytes(track, &http_client, cover_cache.as_ref()).await;
+        if let Err(err) = embed_lofty_metadata(&dest_path, track, cover_bytes.as_deref()) {
+            debug!(
+                path = %dest_path.display(),
+                %err,
+                "metadata embedding skipped or unsupported for downloaded container"
+            );
+        }
+    }
+
+    Ok(dest_path)
+}
+
+async fn fetch_cover_bytes(
+    track: &Track,
+    http_client: &reqwest::Client,
+    cover_cache: Option<&pear_storage::CoverCache>,
+) -> Option<Vec<u8>> {
+    let thumb = track.best_thumbnail(512)?;
+    if let Some(cache) = cover_cache
+        && let Some(path) = cache.get_path(&thumb.url)
+        && let Ok(bytes) = std::fs::read(path)
+    {
+        return Some(bytes);
+    }
+
+    let resp = http_client.get(&thumb.url).send().await.ok()?;
+    let ok = resp.error_for_status().ok()?;
+    ok.bytes().await.ok().map(|b| b.to_vec())
+}
+
+#[cfg(test)]
+mod tests {
+    use pear_core::ArtistRef;
+
+    use super::*;
+
+    fn sample_track() -> Track {
+        let mut track = Track::new(TrackId::new("dl-1"), "Track: One / Two?");
+        track.artists = vec![ArtistRef {
+            id: None,
+            name: "Artist*Name".to_owned(),
+        }];
+        track
+    }
+
+    #[test]
+    fn sanitize_filename_component_strips_forbidden_chars_and_handles_empty() {
+        assert_eq!(
+            sanitize_filename_component("  Track: One / Two?  "),
+            "Track One Two"
+        );
+        assert_eq!(sanitize_filename_component("...   ..."), "Unknown");
+        assert_eq!(sanitize_filename_component("A<b>c|d*e"), "A b c d e");
+    }
+
+    #[test]
+    fn extension_and_quality_mapping_cover_supported_formats() {
+        assert_eq!(extension_for_stream("audio/mp4", "mp4a.40.2"), "m4a");
+        assert_eq!(extension_for_stream("audio/webm", "opus"), "webm");
+        assert_eq!(extension_for_stream("audio/ogg", "vorbis"), "ogg");
+        assert_eq!(extension_for_stream("audio/flac", "flac"), "flac");
+
+        assert_eq!(parse_download_quality("low"), AudioQuality::Low);
+        assert_eq!(parse_download_quality("normal"), AudioQuality::Normal);
+        assert_eq!(parse_download_quality("high"), AudioQuality::High);
+        assert_eq!(parse_download_quality("best"), AudioQuality::Best);
+    }
+
+    #[test]
+    fn build_unique_output_path_deduplicates_existing_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "pear-rs-dl-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let track = sample_track();
+
+        let first = build_unique_output_path(&dir, &track, "m4a");
+        assert_eq!(
+            first.file_name().and_then(|n| n.to_str()),
+            Some("Artist Name - Track One Two.m4a")
+        );
+
+        let _ = std::fs::write(&first, b"test");
+        let second = build_unique_output_path(&dir, &track, "m4a");
+        assert_eq!(
+            second.file_name().and_then(|n| n.to_str()),
+            Some("Artist Name - Track One Two (1).m4a")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

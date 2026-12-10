@@ -69,6 +69,7 @@ pub enum AppEvent {
         enabled: bool,
     },
     ConfigChanged(Box<AppConfig>),
+    DownloadTrackRequested(Track),
     Toast {
         level: ToastLevel,
         message: String,

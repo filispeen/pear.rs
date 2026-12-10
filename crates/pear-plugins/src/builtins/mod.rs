@@ -2,6 +2,7 @@ pub mod compressor;
 pub mod crossfade;
 pub mod disable_autoplay;
 pub mod discord_rpc;
+pub mod downloader;
 pub mod equalizer;
 pub mod notifications;
 pub mod playback_speed;

@@ -52,7 +52,7 @@ Verified: `cargo test --workspace` (53 tests: 14 `pear-core`, 20 `pear-audio`, 9
 - [x] Step 4.3 (`step-4.3a-command-palette-and-shortcuts.patch`, `fix-4.3a-palette-test-types.patch`, `step-4.3b-queue-dnd-mini-player-a11y.patch`): Command Palette (`Ctrl+K` / `Cmd+K`), global keyboard shortcuts, queue drag-and-drop reordering, in-window Mini-Player plus standalone Picture-in-Picture window, and AccessKit roles.
 - [x] Step 4.4 (`step-4.4-os-integrations.patch`): OS integrations with `souvlaki` (Windows SMTC via safe `raw-window-handle` HWND, Linux MPRIS2, macOS Now Playing), procedural system tray (`tray-icon`) with native context menu, and global media hotkeys (`global-hotkey`).
 
-## Stage 5: Modular plugin system `pear-plugins` (In progress)
+## Stage 5: Modular plugin system `pear-plugins` (Completed)
 
 - [x] Step 5.1 (`step-5.1-pear-plugins-core.patch`): `pear-plugins` crate with `PearPlugin` trait, typed settings schema (`Bool`, `Float`, `Int`, `Select`, `Text`) with auto-generated UI in Plugins Manager, `PluginManager` with hot-toggle without restart, lifecycle hooks, DSP slots, UI slots, and all 15 built-in plugin descriptors.
 - [x] Step 5.2 (`step-5.2-sponsorblock-and-lyrics.patch`): live `SponsorBlockPlugin` (SponsorBlock segment API, SeekBar timeline markers, category-filtered auto-skip) and `SyncedLyricsPlugin` (LRCLib LRC parser + YouTube Music fallback, live Right Panel Lyrics tab with active line highlight and click-to-seek).
@@ -62,8 +62,7 @@ Verified: `cargo test --workspace` (53 tests: 14 `pear-core`, 20 `pear-audio`, 9
 - [x] Step 5.6 (`step-5.6-volume-and-playback-speed.patch`): implemented `PreciseVolumePlugin` (exponential DSP volume curve and fine-step Player Bar volume controls) and `PlaybackSpeedPlugin` (0.5x to 2.0x DSP tempo with Player Bar quick speed cycler).
 - [x] Step 5.7 (`step-5.7-skip-disliked-and-disable-autoplay.patch`): implemented `SkipDislikedPlugin` (deduplicated automatic skip of disliked tracks) and `DisableAutoplayPlugin` (pauses newly loaded tracks once until manual Play).
 - [x] Step 5.8 (`step-5.8-notifications-and-visualizer.patch`): implemented `NotificationsPlugin` (`notify-rust` with cached cover art) and `AudioVisualizerPlugin` (wired `AudioEngine::take_spectrum_analyzer()` to live GPUI FFT spectrum bars in the Player Bar).
-- [ ] Step 5.9 (final Stage 5 plugin):
-  1. Downloader (local stream saving plus tags and cover art via `lofty`)
+- [x] Step 5.9 (`step-5.9-downloader.patch`): implemented `DownloaderPlugin` (local audio stream saving, filename sanitization, deduplication, and `lofty` metadata and cover art embedding, plus Player Bar download button) and removed the last catalog placeholder so all 15 built-in plugins are live implementations.
 
 ## Stage 6: Testing, edge cases, and optimization (Planned)
 

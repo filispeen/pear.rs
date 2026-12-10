@@ -31,7 +31,9 @@ pub fn render_player_bar(shell: &AppShell, cx: &mut Context<AppShell>) -> impl I
             |t| t.artists_display(),
         ),
     };
-    let track_id = snap.current_track.as_ref().map(|t| t.id.clone());
+    let current_track = snap.current_track.clone();
+    let track_id = current_track.as_ref().map(|t| t.id.clone());
+    let downloader_enabled = shell.plugin_manager.is_enabled("downloader");
     let cover_path = snap
         .current_track
         .as_ref()
@@ -105,8 +107,8 @@ pub fn render_player_bar(shell: &AppShell, cx: &mut Context<AppShell>) -> impl I
                                 .child(artists),
                         ),
                 )
-                .child(
-                    h_flex()
+                .child({
+                    let mut actions = h_flex()
                         .items_center()
                         .gap_1()
                         .child({
@@ -158,8 +160,26 @@ pub fn render_player_bar(shell: &AppShell, cx: &mut Context<AppShell>) -> impl I
                                         });
                                     }
                                 }))
-                        }),
-                ),
+                        });
+
+                    if downloader_enabled {
+                        let track_opt = current_track;
+                        actions = actions.child(
+                            Button::new("pb-download")
+                                .ghost()
+                                .xsmall()
+                                .label("Save")
+                                .disabled(!has_track)
+                                .tooltip("Download Track")
+                                .on_click(cx.listener(move |this, _, _, _| {
+                                    if let Some(track) = track_opt.clone() {
+                                        this.request_download(track);
+                                    }
+                                })),
+                        );
+                    }
+                    actions
+                }),
         )
         // Center section: optional FFT visualizer, transport controls, and timeline
         .child({
