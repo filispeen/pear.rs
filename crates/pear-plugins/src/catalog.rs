@@ -1,38 +1,14 @@
 use crate::builtins::compressor::AudioCompressorPlugin;
+use crate::builtins::crossfade::CrossfadePlugin;
 use crate::builtins::discord_rpc::DiscordRpcPlugin;
 use crate::builtins::equalizer::EqualizerPlugin;
 use crate::builtins::scrobbler::ScrobblerPlugin;
+use crate::builtins::skip_silences::SkipSilencesPlugin;
 use crate::builtins::sponsorblock::SponsorBlockPlugin;
 use crate::builtins::synced_lyrics::{SharedLyricsStore, SyncedLyricsPlugin};
 use crate::manager::PluginManager;
 use crate::plugin::{DspSlot, PearPlugin, PluginCategory, PluginMeta, UiSlot};
 use crate::schema::{SettingField, SettingKind};
-
-const CROSSFADE_SCHEMA: &[SettingField] = &[SettingField {
-    key: "duration_sec",
-    label: "Crossfade Duration",
-    description: "Overlap duration between consecutive tracks.",
-    kind: SettingKind::Int {
-        default: 4,
-        min: 1,
-        max: 12,
-        step: 1,
-        unit: "s",
-    },
-}];
-
-const SKIP_SILENCES_SCHEMA: &[SettingField] = &[SettingField {
-    key: "threshold_db",
-    label: "Silence Threshold",
-    description: "Audio level below which frames count as silence.",
-    kind: SettingKind::Float {
-        default: -48.0,
-        min: -70.0,
-        max: -20.0,
-        step: 2.0,
-        unit: "dB",
-    },
-}];
 
 const PRECISE_VOLUME_SCHEMA: &[SettingField] = &[
     SettingField {
@@ -118,32 +94,10 @@ pub fn register_builtin_plugins(manager: &mut PluginManager, lyrics_store: Share
     manager.register(Box::new(ScrobblerPlugin::new()));
     manager.register(Box::new(EqualizerPlugin::new()));
     manager.register(Box::new(AudioCompressorPlugin::new()));
+    manager.register(Box::new(CrossfadePlugin::new()));
+    manager.register(Box::new(SkipSilencesPlugin::new()));
 
     let items = [
-        (
-            PluginMeta {
-                id: "crossfade",
-                name: "Crossfade",
-                category: PluginCategory::AudioDsp,
-                description: "Smooth overlap transitions between tracks (1 to 12 seconds).",
-                default_enabled: false,
-                dsp_slot: DspSlot::Crossfade,
-                ui_slot: UiSlot::None,
-            },
-            CROSSFADE_SCHEMA,
-        ),
-        (
-            PluginMeta {
-                id: "skip-silences",
-                name: "Skip Silences",
-                category: PluginCategory::AudioDsp,
-                description: "Detect and skip leading or trailing silence by dBFS threshold.",
-                default_enabled: false,
-                dsp_slot: DspSlot::SilenceSkip,
-                ui_slot: UiSlot::None,
-            },
-            SKIP_SILENCES_SCHEMA,
-        ),
         (
             PluginMeta {
                 id: "precise-volume",
