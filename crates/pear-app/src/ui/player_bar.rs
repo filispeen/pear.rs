@@ -161,13 +161,37 @@ pub fn render_player_bar(shell: &AppShell, cx: &mut Context<AppShell>) -> impl I
                         }),
                 ),
         )
-        // Center section: transport controls and timeline
-        .child(
-            v_flex()
+        // Center section: optional FFT visualizer, transport controls, and timeline
+        .child({
+            let show_viz = shell.plugin_manager.is_enabled("audio-visualizer")
+                && !shell.visualizer_bars.is_empty();
+            let mut center = v_flex()
                 .flex_1()
                 .max_w(px(560.0))
                 .items_center()
-                .gap_1()
+                .gap_1();
+
+            if show_viz {
+                center = center.child(
+                    h_flex()
+                        .w_full()
+                        .h(px(18.0))
+                        .items_end()
+                        .justify_center()
+                        .gap(px(2.0))
+                        .children(shell.visualizer_bars.iter().copied().map(|level| {
+                            let h = 2.0 + level.clamp(0.0, 1.0) * 16.0;
+                            div()
+                                .flex_1()
+                                .max_w(px(8.0))
+                                .h(px(h))
+                                .rounded_sm()
+                                .bg(cx.theme().primary)
+                        })),
+                );
+            }
+
+            center
                 .child(
                     h_flex()
                         .items_center()
@@ -283,8 +307,8 @@ pub fn render_player_bar(shell: &AppShell, cx: &mut Context<AppShell>) -> impl I
                                 .text_color(cx.theme().muted_foreground)
                                 .child(total_str),
                         ),
-                ),
-        )
+                )
+        })
         // Right section: playback speed, volume, and right-panel toggles (Queue / Lyrics / Related)
         .child({
             let precise_enabled = shell.plugin_manager.is_enabled("precise-volume");

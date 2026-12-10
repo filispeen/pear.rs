@@ -72,6 +72,7 @@ tray-icon = "0.22"
 global-hotkey = "0.8"
 raw-window-handle = "0.6"
 discord-rich-presence = "1.1"
+notify-rust = "4"
 
 # Utility primitives
 uuid = { version = "1", features = ["v4", "serde"] }

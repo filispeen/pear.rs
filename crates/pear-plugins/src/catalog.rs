@@ -1,36 +1,20 @@
 use crate::builtins::compressor::AudioCompressorPlugin;
 use crate::builtins::crossfade::CrossfadePlugin;
+use crate::builtins::disable_autoplay::DisableAutoplayPlugin;
 use crate::builtins::discord_rpc::DiscordRpcPlugin;
 use crate::builtins::equalizer::EqualizerPlugin;
+use crate::builtins::notifications::NotificationsPlugin;
 use crate::builtins::playback_speed::PlaybackSpeedPlugin;
 use crate::builtins::precise_volume::PreciseVolumePlugin;
 use crate::builtins::scrobbler::ScrobblerPlugin;
+use crate::builtins::skip_disliked::SkipDislikedPlugin;
 use crate::builtins::skip_silences::SkipSilencesPlugin;
 use crate::builtins::sponsorblock::SponsorBlockPlugin;
 use crate::builtins::synced_lyrics::{SharedLyricsStore, SyncedLyricsPlugin};
+use crate::builtins::visualizer::AudioVisualizerPlugin;
 use crate::manager::PluginManager;
 use crate::plugin::{DspSlot, PearPlugin, PluginCategory, PluginMeta, UiSlot};
 use crate::schema::{SettingField, SettingKind};
-
-const NOTIFICATIONS_SCHEMA: &[SettingField] = &[SettingField {
-    key: "show_cover",
-    label: "Include Cover Art",
-    description: "Attach cached album artwork to OS track-change notifications.",
-    kind: SettingKind::Bool { default: true },
-}];
-
-const VISUALIZER_SCHEMA: &[SettingField] = &[SettingField {
-    key: "bars",
-    label: "Spectrum Bands",
-    description: "Number of logarithmic FFT bars rendered in the visualizer.",
-    kind: SettingKind::Int {
-        default: 32,
-        min: 16,
-        max: 64,
-        step: 8,
-        unit: "bars",
-    },
-}];
 
 const DOWNLOADER_SCHEMA: &[SettingField] = &[SettingField {
     key: "embed_metadata",
@@ -66,56 +50,12 @@ pub fn register_builtin_plugins(manager: &mut PluginManager, lyrics_store: Share
     manager.register(Box::new(SkipSilencesPlugin::new()));
     manager.register(Box::new(PreciseVolumePlugin::new()));
     manager.register(Box::new(PlaybackSpeedPlugin::new()));
+    manager.register(Box::new(SkipDislikedPlugin::new()));
+    manager.register(Box::new(DisableAutoplayPlugin::new()));
+    manager.register(Box::new(NotificationsPlugin::new()));
+    manager.register(Box::new(AudioVisualizerPlugin::new()));
 
     let items = [
-        (
-            PluginMeta {
-                id: "skip-disliked",
-                name: "Skip Disliked Songs",
-                category: PluginCategory::Playback,
-                description: "Automatically skip tracks marked as Disliked.",
-                default_enabled: true,
-                dsp_slot: DspSlot::None,
-                ui_slot: UiSlot::None,
-            },
-            &[] as &[SettingField],
-        ),
-        (
-            PluginMeta {
-                id: "disable-autoplay",
-                name: "Disable Autoplay",
-                category: PluginCategory::Playback,
-                description: "Start newly selected tracks or startup state paused.",
-                default_enabled: false,
-                dsp_slot: DspSlot::None,
-                ui_slot: UiSlot::None,
-            },
-            &[] as &[SettingField],
-        ),
-        (
-            PluginMeta {
-                id: "notifications",
-                name: "Notifications",
-                category: PluginCategory::Integrations,
-                description: "Native OS track-change notifications with cover art.",
-                default_enabled: true,
-                dsp_slot: DspSlot::None,
-                ui_slot: UiSlot::None,
-            },
-            NOTIFICATIONS_SCHEMA,
-        ),
-        (
-            PluginMeta {
-                id: "audio-visualizer",
-                name: "Audio Visualizer",
-                category: PluginCategory::Ui,
-                description: "Real-time GPU-rendered FFT spectrum via GPUI Canvas.",
-                default_enabled: false,
-                dsp_slot: DspSlot::None,
-                ui_slot: UiSlot::AudioVisualizerCanvas,
-            },
-            VISUALIZER_SCHEMA,
-        ),
         (
             PluginMeta {
                 id: "downloader",

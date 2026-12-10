@@ -73,6 +73,9 @@ fn main() -> anyhow::Result<()> {
     let bootstrap = controller::bootstrap_production(&bus, runtime.handle())?;
     let config = bootstrap.config;
     let dsp_tx = bootstrap.deps.audio.dsp_sender();
+    let spectrum_analyzer = std::sync::Arc::new(std::sync::Mutex::new(
+        bootstrap.deps.audio.take_spectrum_analyzer(),
+    ));
     let data_client = UiDataClient::new(
         runtime.handle().clone(),
         Arc::clone(&bootstrap.deps.provider),
@@ -107,8 +110,22 @@ fn main() -> anyhow::Result<()> {
             let app_config = config.clone();
             let app_data = data_client.clone();
             let app_dsp_tx = dsp_tx.clone();
+            let app_analyzer = spectrum_analyzer
+                .lock()
+                .ok()
+                .and_then(|mut g| g.take());
             if let Err(err) = gpui_kit::open_window(options, cx, move |window, cx| {
-                cx.new(|cx| AppShell::new(app_bus, app_config, app_data, Some(app_dsp_tx), window, cx))
+                cx.new(|cx| {
+                    AppShell::new(
+                        app_bus,
+                        app_config,
+                        app_data,
+                        Some(app_dsp_tx),
+                        app_analyzer,
+                        window,
+                        cx,
+                    )
+                })
             }) {
                 error!(%err, "failed to open main window");
             }

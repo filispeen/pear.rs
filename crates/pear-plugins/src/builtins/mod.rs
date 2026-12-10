@@ -1,10 +1,14 @@
 pub mod compressor;
 pub mod crossfade;
+pub mod disable_autoplay;
 pub mod discord_rpc;
 pub mod equalizer;
+pub mod notifications;
 pub mod playback_speed;
 pub mod precise_volume;
 pub mod scrobbler;
+pub mod skip_disliked;
 pub mod skip_silences;
 pub mod sponsorblock;
 pub mod synced_lyrics;
+pub mod visualizer;

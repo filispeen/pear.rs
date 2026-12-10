@@ -60,12 +60,10 @@ Verified: `cargo test --workspace` (53 tests: 14 `pear-core`, 20 `pear-audio`, 9
 - [x] Step 5.4 (`step-5.4-equalizer-and-compressor.patch`): wired live `AudioEngine::dsp_sender()` into `PluginContext` and implemented `EqualizerPlugin` (presets + 10-band custom sliders) and `AudioCompressorPlugin` (threshold/ratio/attack/release/makeup gain) over lock-free `DspCommand`.
 - [x] Step 5.5 (`step-5.5-crossfade-and-skip-silences.patch`): implemented `CrossfadePlugin` (1 to 12 s equal-power transitions via `DspCommand::SetCrossfade`) and `SkipSilencesPlugin` (dBFS threshold and minimum silence duration via `DspCommand::SetSilenceDetector`).
 - [x] Step 5.6 (`step-5.6-volume-and-playback-speed.patch`): implemented `PreciseVolumePlugin` (exponential DSP volume curve and fine-step Player Bar volume controls) and `PlaybackSpeedPlugin` (0.5x to 2.0x DSP tempo with Player Bar quick speed cycler).
-- [ ] Steps 5.7 to 5.9 (1 to 2 plugins per step):
-  1. Skip Disliked Songs
-  2. Disable Autoplay
-  3. Notifications (`notify-rust` with cover art and buttons where supported by the OS)
-  4. Audio Visualizer (`SpectrumAnalyzer` rendering via GPUI Canvas)
-  5. Downloader (local stream saving plus tags and cover art via `lofty`)
+- [x] Step 5.7 (`step-5.7-skip-disliked-and-disable-autoplay.patch`): implemented `SkipDislikedPlugin` (deduplicated automatic skip of disliked tracks) and `DisableAutoplayPlugin` (pauses newly loaded tracks once until manual Play).
+- [x] Step 5.8 (`step-5.8-notifications-and-visualizer.patch`): implemented `NotificationsPlugin` (`notify-rust` with cached cover art) and `AudioVisualizerPlugin` (wired `AudioEngine::take_spectrum_analyzer()` to live GPUI FFT spectrum bars in the Player Bar).
+- [ ] Step 5.9 (final Stage 5 plugin):
+  1. Downloader (local stream saving plus tags and cover art via `lofty`)
 
 ## Stage 6: Testing, edge cases, and optimization (Planned)
 

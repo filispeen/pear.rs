@@ -8,9 +8,11 @@ pub mod schema;
 pub use builtins::compressor::{AudioCompressorPlugin, build_compressor_config};
 pub use builtins::equalizer::{EqualizerPlugin, parse_eq_preset, read_custom_eq_gains};
 pub use builtins::crossfade::{CrossfadePlugin, build_crossfade_config};
+pub use builtins::disable_autoplay::DisableAutoplayPlugin;
 pub use builtins::discord_rpc::{
     DiscordPresencePayload, DiscordRpcPlugin, build_presence_payload,
 };
+pub use builtins::notifications::{NotificationsPlugin, format_notification_text};
 pub use builtins::playback_speed::{
     PLAYBACK_SPEED_STEPS, PlaybackSpeedPlugin, format_playback_speed, next_playback_speed,
 };
@@ -19,12 +21,14 @@ pub use builtins::scrobbler::{
     ScrobblerPlugin, build_listenbrainz_single_payload, lastfm_api_signature, md5_hex,
     should_scrobble,
 };
+pub use builtins::skip_disliked::SkipDislikedPlugin;
 pub use builtins::skip_silences::{SkipSilencesPlugin, build_silence_config};
 pub use builtins::sponsorblock::{SponsorBlockPlugin, parse_sponsorblock_json};
 pub use builtins::synced_lyrics::{
     LyricLine, LyricsSnapshot, LyricsState, SharedLyricsStore, SyncedLyricsPlugin,
     active_line_index, new_shared_lyrics_store, parse_lrc,
 };
+pub use builtins::visualizer::{AudioVisualizerPlugin, resample_spectrum_bars};
 pub use catalog::register_builtin_plugins;
 pub use error::{PluginError, PluginResult};
 pub use manager::{PluginDescriptor, PluginManager};

@@ -11,6 +11,7 @@ description = "Modular plugin runtime, typed settings schema, and built-in plugi
 discord-rich-presence.workspace = true
 flume.workspace = true
 jiff.workspace = true
+notify-rust.workspace = true
 pear-audio.workspace = true
 pear-core.workspace = true
 pear-storage.workspace = true

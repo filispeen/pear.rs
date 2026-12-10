@@ -145,6 +145,8 @@ pub struct AppShell {
     pub plugin_manager: PluginManager,
     plugin_ctx: PluginContext,
     pub lyrics_store: SharedLyricsStore,
+    pub visualizer_bars: Vec<f32>,
+    spectrum_analyzer: Option<pear_audio::SpectrumAnalyzer>,
     pub expanded_plugin_id: Option<String>,
     os_integration: OsIntegration,
     search_gen: u64,
@@ -158,6 +160,7 @@ impl AppShell {
         config: AppConfig,
         data_client: UiDataClient,
         dsp_tx: Option<flume::Sender<pear_audio::DspCommand>>,
+        spectrum_analyzer: Option<pear_audio::SpectrumAnalyzer>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -226,7 +229,8 @@ impl AppShell {
             .with_http_client(data_client.http_client().clone())
             .with_ytm_provider(std::sync::Arc::clone(data_client.provider()))
             .with_db(data_client.db().clone())
-            .with_secrets(pear_storage::SecretVault::system());
+            .with_secrets(pear_storage::SecretVault::system())
+            .with_cover_cache(data_client.cover_cache().clone());
         let mut plugin_manager = PluginManager::new();
         pear_plugins::register_builtin_plugins(&mut plugin_manager, lyrics_store.clone());
         plugin_manager.apply_config(&config, &plugin_ctx);
@@ -278,6 +282,8 @@ impl AppShell {
             plugin_manager,
             plugin_ctx,
             lyrics_store,
+            visualizer_bars: Vec::new(),
+            spectrum_analyzer,
             expanded_plugin_id: None,
             os_integration,
             search_gen: 0,
@@ -866,6 +872,18 @@ impl AppShell {
             } => {
                 self.snapshot.position_ms = position_ms;
                 self.snapshot.duration_ms = duration_ms;
+                if self.plugin_manager.is_enabled("audio-visualizer") {
+                    let target_bars = self
+                        .plugin_manager
+                        .settings("audio-visualizer")
+                        .map_or(32, |s| usize::try_from(s.get_i64("bars", 32)).unwrap_or(32));
+                    if let Some(analyzer) = self.spectrum_analyzer.as_mut() {
+                        let bins = analyzer.update_spectrum();
+                        self.visualizer_bars = pear_plugins::resample_spectrum_bars(bins, target_bars);
+                    }
+                } else if !self.visualizer_bars.is_empty() {
+                    self.visualizer_bars.clear();
+                }
                 self.os_integration.sync_snapshot(&self.snapshot);
             }
             AppEvent::TrackChanged(track) => {

@@ -76,6 +76,11 @@ impl UiDataClient {
         &self.db
     }
 
+    #[must_use]
+    pub fn cover_cache(&self) -> &CoverCache {
+        &self.cover_cache
+    }
+
     /// Resolves a cover image URL to a local PNG path via the disk [`CoverCache`].
     #[must_use]
     pub fn fetch_cover_path(&self, url: String) -> Receiver<Option<PathBuf>> {

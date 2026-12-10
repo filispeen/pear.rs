@@ -3,7 +3,7 @@ use std::sync::Arc;
 use flume::Sender;
 use pear_audio::DspCommand;
 use pear_core::{AppCommand, AppEvent, EventBus};
-use pear_storage::{SecretVault, StorageDb};
+use pear_storage::{CoverCache, SecretVault, StorageDb};
 use pear_ytm::YtmProvider;
 use reqwest::Client;
 use tokio::runtime::Handle;
@@ -80,6 +80,7 @@ pub struct PluginContext {
     ytm_provider: Option<Arc<dyn YtmProvider>>,
     db: Option<StorageDb>,
     secrets: Option<SecretVault>,
+    cover_cache: Option<CoverCache>,
 }
 
 impl PluginContext {
@@ -93,6 +94,7 @@ impl PluginContext {
             ytm_provider: None,
             db: None,
             secrets: None,
+            cover_cache: None,
         }
     }
 
@@ -126,6 +128,12 @@ impl PluginContext {
         self
     }
 
+    #[must_use]
+    pub fn with_cover_cache(mut self, cover_cache: CoverCache) -> Self {
+        self.cover_cache = Some(cover_cache);
+        self
+    }
+
     /// Returns the background Tokio runtime handle when attached by the host.
     #[must_use]
     pub fn runtime(&self) -> Option<&Handle> {
@@ -154,6 +162,12 @@ impl PluginContext {
     #[must_use]
     pub fn secrets(&self) -> Option<&SecretVault> {
         self.secrets.as_ref()
+    }
+
+    /// Returns the disk cover art cache when attached by the host.
+    #[must_use]
+    pub fn cover_cache(&self) -> Option<&CoverCache> {
+        self.cover_cache.as_ref()
     }
 
     /// Sends an [`AppCommand`] to the background `AppController`.
