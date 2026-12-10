@@ -14,7 +14,7 @@ use pear_core::{
     EventBus, PlayerSnapshot, Playlist, PlaylistId, PlaylistSummary, QueueEntry, SearchFilter,
     SearchResults,
 };
-use pear_plugins::{PluginContext, PluginManager};
+use pear_plugins::{PluginContext, PluginManager, SharedLyricsStore, new_shared_lyrics_store};
 use pear_storage::HistoryEntry;
 use pear_ytm::MoodCategory;
 use tracing::error;
@@ -144,6 +144,7 @@ pub struct AppShell {
     pub seek_scrub_ms: Option<u64>,
     pub plugin_manager: PluginManager,
     plugin_ctx: PluginContext,
+    pub lyrics_store: SharedLyricsStore,
     pub expanded_plugin_id: Option<String>,
     os_integration: OsIntegration,
     search_gen: u64,
@@ -218,9 +219,13 @@ impl AppShell {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
 
-        let plugin_ctx = PluginContext::new(bus.clone(), None);
+        let lyrics_store = new_shared_lyrics_store();
+        let plugin_ctx = PluginContext::new(bus.clone(), None)
+            .with_runtime(data_client.runtime_handle().clone())
+            .with_http_client(data_client.http_client().clone())
+            .with_ytm_provider(std::sync::Arc::clone(data_client.provider()));
         let mut plugin_manager = PluginManager::new();
-        pear_plugins::register_builtin_plugins(&mut plugin_manager);
+        pear_plugins::register_builtin_plugins(&mut plugin_manager, lyrics_store.clone());
         plugin_manager.apply_config(&config, &plugin_ctx);
 
         let (os_integration, os_signal_rx) = OsIntegration::initialize(window, bus.clone());
@@ -269,6 +274,7 @@ impl AppShell {
             seek_scrub_ms: None,
             plugin_manager,
             plugin_ctx,
+            lyrics_store,
             expanded_plugin_id: None,
             os_integration,
             search_gen: 0,
@@ -861,6 +867,7 @@ impl AppShell {
             }
             AppEvent::TrackChanged(track) => {
                 self.seek_scrub_ms = None;
+                self.snapshot.sponsor_segments.clear();
                 if let Some(url) = track
                     .as_ref()
                     .and_then(|t| t.best_thumbnail(256))

@@ -5,8 +5,11 @@ use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, h_flex, v_flex,
 };
 use gpui_kit::{
-    Context, FontWeight, IntoElement, ParentElement as _, Styled as _, div, px, uniform_list,
+    Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
+    StatefulInteractiveElement as _, Styled as _, div, px, uniform_list,
 };
+use pear_core::AppCommand;
+use pear_plugins::{LyricsState, active_line_index};
 
 use crate::app::{AppShell, RightPanelTab};
 use crate::ui::track_list;
@@ -132,25 +135,153 @@ fn render_lyrics_tab(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoE
         .as_ref()
         .map_or_else(|| "No active track".to_owned(), |t| t.title.clone());
 
-    v_flex()
-        .flex_1()
-        .items_center()
-        .justify_center()
-        .p_6()
-        .gap_2()
-        .child(Icon::new(IconName::FileText).size_6())
-        .child(
-            div()
-                .text_sm()
-                .font_weight(FontWeight::MEDIUM)
-                .child(track_label),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child("Synced LRC lyrics (LRCLib + YT Music) will connect in Stage 5."),
-        )
+    let lyrics_state = shell
+        .lyrics_store
+        .lock()
+        .map(|guard| guard.clone())
+        .unwrap_or(LyricsState::Idle);
+
+    match lyrics_state {
+        LyricsState::Idle => v_flex()
+            .flex_1()
+            .items_center()
+            .justify_center()
+            .p_6()
+            .gap_2()
+            .child(Icon::new(IconName::FileText).size_6())
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(track_label),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("Start playback with Synced Lyrics enabled to load lyrics."),
+            )
+            .into_any_element(),
+        LyricsState::Loading(_) => v_flex()
+            .flex_1()
+            .items_center()
+            .justify_center()
+            .p_6()
+            .gap_2()
+            .child(Icon::new(IconName::FileText).size_6())
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(track_label),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("Loading synced lyrics..."),
+            )
+            .into_any_element(),
+        LyricsState::Unavailable(_) => v_flex()
+            .flex_1()
+            .items_center()
+            .justify_center()
+            .p_6()
+            .gap_2()
+            .child(Icon::new(IconName::FileText).size_6())
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(track_label),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("No lyrics found for this track."),
+            )
+            .into_any_element(),
+        LyricsState::Loaded(snapshot) => {
+            let position_ms = shell.snapshot.position_ms;
+            let active_idx = active_line_index(&snapshot.synced, position_ms);
+
+            let mut container = v_flex()
+                .id("rp-lyrics-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .p_4()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .items_center()
+                        .justify_between()
+                        .pb_2()
+                        .border_b_1()
+                        .border_color(cx.theme().border)
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .truncate()
+                                .child(track_label),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(snapshot.source),
+                        ),
+                );
+
+            if !snapshot.synced.is_empty() {
+                container = container.children(snapshot.synced.into_iter().enumerate().map(
+                    |(idx, line)| {
+                        let is_active = active_idx == Some(idx);
+                        let seek_ms = line.time_ms;
+                        let text = if line.text.is_empty() {
+                            "...".to_owned()
+                        } else {
+                            line.text
+                        };
+                        let mut row = div()
+                            .id(("lyric-line", idx))
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .hover(|style| style.bg(cx.theme().muted))
+                            .on_click(cx.listener(move |this, _, _, _| {
+                                this.dispatch(AppCommand::SeekTo {
+                                    position_ms: seek_ms,
+                                });
+                            }))
+                            .child(text);
+                        if is_active {
+                            row = row
+                                .bg(cx.theme().secondary)
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(cx.theme().primary);
+                        } else {
+                            row = row.text_sm().text_color(cx.theme().muted_foreground);
+                        }
+                        row
+                    },
+                ));
+            } else if let Some(plain) = snapshot.plain {
+                container = container.child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().foreground)
+                        .child(plain),
+                );
+            }
+
+            container.into_any_element()
+        }
+    }
 }
 
 fn render_related_tab(cx: &mut Context<AppShell>) -> impl IntoElement {

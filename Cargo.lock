@@ -6068,9 +6068,12 @@ dependencies = [
  "flume 0.11.1",
  "pear-audio",
  "pear-core",
+ "pear-ytm",
+ "reqwest",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "tokio",
  "tracing",
 ]
 

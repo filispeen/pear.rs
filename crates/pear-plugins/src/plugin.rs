@@ -1,6 +1,11 @@
+use std::sync::Arc;
+
 use flume::Sender;
 use pear_audio::DspCommand;
 use pear_core::{AppCommand, AppEvent, EventBus};
+use pear_ytm::YtmProvider;
+use reqwest::Client;
+use tokio::runtime::Handle;
 use tracing::debug;
 
 use crate::schema::{PluginSettings, SettingField};
@@ -69,12 +74,57 @@ pub struct PluginMeta {
 pub struct PluginContext {
     bus: EventBus,
     dsp_tx: Option<Sender<DspCommand>>,
+    runtime: Option<Handle>,
+    http_client: Client,
+    ytm_provider: Option<Arc<dyn YtmProvider>>,
 }
 
 impl PluginContext {
     #[must_use]
     pub fn new(bus: EventBus, dsp_tx: Option<Sender<DspCommand>>) -> Self {
-        Self { bus, dsp_tx }
+        Self {
+            bus,
+            dsp_tx,
+            runtime: None,
+            http_client: Client::new(),
+            ytm_provider: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_runtime(mut self, runtime: Handle) -> Self {
+        self.runtime = Some(runtime);
+        self
+    }
+
+    #[must_use]
+    pub fn with_http_client(mut self, http_client: Client) -> Self {
+        self.http_client = http_client;
+        self
+    }
+
+    #[must_use]
+    pub fn with_ytm_provider(mut self, ytm_provider: Arc<dyn YtmProvider>) -> Self {
+        self.ytm_provider = Some(ytm_provider);
+        self
+    }
+
+    /// Returns the background Tokio runtime handle when attached by the host.
+    #[must_use]
+    pub fn runtime(&self) -> Option<&Handle> {
+        self.runtime.as_ref()
+    }
+
+    /// Returns the shared HTTP client for plugin network requests.
+    #[must_use]
+    pub fn http_client(&self) -> &Client {
+        &self.http_client
+    }
+
+    /// Returns the YouTube Music provider when attached by the host.
+    #[must_use]
+    pub fn ytm_provider(&self) -> Option<&Arc<dyn YtmProvider>> {
+        self.ytm_provider.as_ref()
     }
 
     /// Sends an [`AppCommand`] to the background `AppController`.

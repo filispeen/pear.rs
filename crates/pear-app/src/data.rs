@@ -56,6 +56,21 @@ impl UiDataClient {
         }
     }
 
+    #[must_use]
+    pub fn runtime_handle(&self) -> &Handle {
+        &self.handle
+    }
+
+    #[must_use]
+    pub fn http_client(&self) -> &Client {
+        &self.http_client
+    }
+
+    #[must_use]
+    pub fn provider(&self) -> &Arc<dyn YtmProvider> {
+        &self.provider
+    }
+
     /// Resolves a cover image URL to a local PNG path via the disk [`CoverCache`].
     #[must_use]
     pub fn fetch_cover_path(&self, url: String) -> Receiver<Option<PathBuf>> {

@@ -1,9 +1,15 @@
+pub mod builtins;
 pub mod catalog;
 pub mod error;
 pub mod manager;
 pub mod plugin;
 pub mod schema;
 
+pub use builtins::sponsorblock::{SponsorBlockPlugin, parse_sponsorblock_json};
+pub use builtins::synced_lyrics::{
+    LyricLine, LyricsSnapshot, LyricsState, SharedLyricsStore, SyncedLyricsPlugin,
+    active_line_index, new_shared_lyrics_store, parse_lrc,
+};
 pub use catalog::register_builtin_plugins;
 pub use error::{PluginError, PluginResult};
 pub use manager::{PluginDescriptor, PluginManager};
@@ -135,7 +141,7 @@ mod tests {
     #[test]
     fn builtin_catalog_registers_all_15_unique_plugins() {
         let mut manager = PluginManager::new();
-        register_builtin_plugins(&mut manager);
+        register_builtin_plugins(&mut manager, new_shared_lyrics_store());
         let descriptors = manager.descriptors();
         assert_eq!(descriptors.len(), 15);
 

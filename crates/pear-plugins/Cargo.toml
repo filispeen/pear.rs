@@ -11,9 +11,12 @@ description = "Modular plugin runtime, typed settings schema, and built-in plugi
 flume.workspace = true
 pear-audio.workspace = true
 pear-core.workspace = true
+pear-ytm.workspace = true
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
 tracing.workspace = true
 
 [lints]

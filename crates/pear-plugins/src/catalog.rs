@@ -1,39 +1,8 @@
+use crate::builtins::sponsorblock::SponsorBlockPlugin;
+use crate::builtins::synced_lyrics::{SharedLyricsStore, SyncedLyricsPlugin};
 use crate::manager::PluginManager;
 use crate::plugin::{DspSlot, PearPlugin, PluginCategory, PluginMeta, UiSlot};
 use crate::schema::{SettingField, SettingKind};
-
-const SPONSORBLOCK_SCHEMA: &[SettingField] = &[
-    SettingField {
-        key: "skip_music_offtopic",
-        label: "Skip Non-Music Sections",
-        description: "Automatically jump past non-music video segments.",
-        kind: SettingKind::Bool { default: true },
-    },
-    SettingField {
-        key: "skip_intro_outro",
-        label: "Skip Intros and Outros",
-        description: "Automatically skip intro and outro segments when marked.",
-        kind: SettingKind::Bool { default: true },
-    },
-];
-
-const LYRICS_SCHEMA: &[SettingField] = &[
-    SettingField {
-        key: "auto_scroll",
-        label: "Auto-Scroll Lyrics",
-        description: "Keep the active lyric line centered during playback.",
-        kind: SettingKind::Bool { default: true },
-    },
-    SettingField {
-        key: "provider",
-        label: "Primary Provider",
-        description: "Preferred lyrics source before falling back to YouTube Music.",
-        kind: SettingKind::Select {
-            default: "lrclib",
-            options: &["lrclib", "ytmusic"],
-        },
-    },
-];
 
 const DISCORD_RPC_SCHEMA: &[SettingField] = &[SettingField {
     key: "show_elapsed",
@@ -206,32 +175,11 @@ impl PearPlugin for BuiltinCatalogPlugin {
 }
 
 /// Registers all 15 built-in PEAR plugins with their metadata, slot declarations, and typed schemas.
-pub fn register_builtin_plugins(manager: &mut PluginManager) {
+pub fn register_builtin_plugins(manager: &mut PluginManager, lyrics_store: SharedLyricsStore) {
+    manager.register(Box::new(SponsorBlockPlugin::new()));
+    manager.register(Box::new(SyncedLyricsPlugin::new(lyrics_store)));
+
     let items = [
-        (
-            PluginMeta {
-                id: "sponsorblock",
-                name: "SponsorBlock",
-                category: PluginCategory::Playback,
-                description: "Auto-skip non-music segments (intro, outro, interaction, off-topic).",
-                default_enabled: true,
-                dsp_slot: DspSlot::None,
-                ui_slot: UiSlot::None,
-            },
-            SPONSORBLOCK_SCHEMA,
-        ),
-        (
-            PluginMeta {
-                id: "synced-lyrics",
-                name: "Synced Lyrics",
-                category: PluginCategory::Ui,
-                description: "Time-synced LRC lyrics from LRCLib with YouTube Music fallback.",
-                default_enabled: true,
-                dsp_slot: DspSlot::None,
-                ui_slot: UiSlot::RightPanelLyrics,
-            },
-            LYRICS_SCHEMA,
-        ),
         (
             PluginMeta {
                 id: "discord-rpc",
