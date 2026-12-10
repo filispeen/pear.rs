@@ -1,76 +1,12 @@
+use crate::builtins::compressor::AudioCompressorPlugin;
+use crate::builtins::discord_rpc::DiscordRpcPlugin;
+use crate::builtins::equalizer::EqualizerPlugin;
+use crate::builtins::scrobbler::ScrobblerPlugin;
 use crate::builtins::sponsorblock::SponsorBlockPlugin;
 use crate::builtins::synced_lyrics::{SharedLyricsStore, SyncedLyricsPlugin};
 use crate::manager::PluginManager;
 use crate::plugin::{DspSlot, PearPlugin, PluginCategory, PluginMeta, UiSlot};
 use crate::schema::{SettingField, SettingKind};
-
-const DISCORD_RPC_SCHEMA: &[SettingField] = &[SettingField {
-    key: "show_elapsed",
-    label: "Show Elapsed Timer",
-    description: "Display remaining or elapsed track timestamps in Discord status.",
-    kind: SettingKind::Bool { default: true },
-}];
-
-const SCROBBLER_SCHEMA: &[SettingField] = &[
-    SettingField {
-        key: "provider",
-        label: "Scrobble Service",
-        description: "Target listening history service.",
-        kind: SettingKind::Select {
-            default: "lastfm",
-            options: &["lastfm", "listenbrainz"],
-        },
-    },
-    SettingField {
-        key: "min_percent",
-        label: "Scrobble Threshold",
-        description: "Percentage of track played before recording a scrobble.",
-        kind: SettingKind::Int {
-            default: 50,
-            min: 25,
-            max: 95,
-            step: 5,
-            unit: "%",
-        },
-    },
-];
-
-const EQUALIZER_SCHEMA: &[SettingField] = &[SettingField {
-    key: "preset",
-    label: "EQ Preset",
-    description: "Active 10-band parametric equalizer curve.",
-    kind: SettingKind::Select {
-        default: "Flat",
-        options: &["Flat", "BassBoost", "Vocal", "Rock", "Electronic"],
-    },
-}];
-
-const COMPRESSOR_SCHEMA: &[SettingField] = &[
-    SettingField {
-        key: "threshold_db",
-        label: "Threshold",
-        description: "Level above which dynamic range compression engages.",
-        kind: SettingKind::Float {
-            default: -18.0,
-            min: -40.0,
-            max: 0.0,
-            step: 2.0,
-            unit: "dB",
-        },
-    },
-    SettingField {
-        key: "ratio",
-        label: "Compression Ratio",
-        description: "Attenuation slope above the threshold.",
-        kind: SettingKind::Float {
-            default: 4.0,
-            min: 1.0,
-            max: 12.0,
-            step: 0.5,
-            unit: ":1",
-        },
-    },
-];
 
 const CROSSFADE_SCHEMA: &[SettingField] = &[SettingField {
     key: "duration_sec",
@@ -178,56 +114,12 @@ impl PearPlugin for BuiltinCatalogPlugin {
 pub fn register_builtin_plugins(manager: &mut PluginManager, lyrics_store: SharedLyricsStore) {
     manager.register(Box::new(SponsorBlockPlugin::new()));
     manager.register(Box::new(SyncedLyricsPlugin::new(lyrics_store)));
+    manager.register(Box::new(DiscordRpcPlugin::new()));
+    manager.register(Box::new(ScrobblerPlugin::new()));
+    manager.register(Box::new(EqualizerPlugin::new()));
+    manager.register(Box::new(AudioCompressorPlugin::new()));
 
     let items = [
-        (
-            PluginMeta {
-                id: "discord-rpc",
-                name: "Discord Rich Presence",
-                category: PluginCategory::Integrations,
-                description: "Show listening status with track cover, timer, and link.",
-                default_enabled: false,
-                dsp_slot: DspSlot::None,
-                ui_slot: UiSlot::None,
-            },
-            DISCORD_RPC_SCHEMA,
-        ),
-        (
-            PluginMeta {
-                id: "scrobbler",
-                name: "Scrobbler",
-                category: PluginCategory::Integrations,
-                description: "Scrobble listening history to Last.fm and ListenBrainz with offline retry queue.",
-                default_enabled: false,
-                dsp_slot: DspSlot::None,
-                ui_slot: UiSlot::None,
-            },
-            SCROBBLER_SCHEMA,
-        ),
-        (
-            PluginMeta {
-                id: "equalizer",
-                name: "Equalizer",
-                category: PluginCategory::AudioDsp,
-                description: "10-band graphic parametric EQ built on lock-free biquad filters.",
-                default_enabled: false,
-                dsp_slot: DspSlot::Equalizer,
-                ui_slot: UiSlot::None,
-            },
-            EQUALIZER_SCHEMA,
-        ),
-        (
-            PluginMeta {
-                id: "audio-compressor",
-                name: "Audio Compressor",
-                category: PluginCategory::AudioDsp,
-                description: "Dynamic range compressor for consistent loudness across tracks.",
-                default_enabled: false,
-                dsp_slot: DspSlot::Compressor,
-                ui_slot: UiSlot::None,
-            },
-            COMPRESSOR_SCHEMA,
-        ),
         (
             PluginMeta {
                 id: "crossfade",

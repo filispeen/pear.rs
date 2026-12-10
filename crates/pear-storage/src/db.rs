@@ -33,6 +33,16 @@ pub struct SavedQueueState {
     pub updated_at: Timestamp,
 }
 
+/// Queued scrobble awaiting delivery to Last.fm or ListenBrainz.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingScrobble {
+    pub id: i64,
+    pub track: Track,
+    pub started_at_ms: i64,
+    pub attempts: u32,
+    pub last_error: Option<String>,
+}
+
 /// Thread-safe interface to the local SQLite database (WAL mode).
 ///
 /// All methods are synchronous and must be called from background `tokio::task::spawn_blocking`
@@ -532,6 +542,70 @@ impl StorageDb {
         conn.execute("DELETE FROM saved_queue WHERE slot = 1", [])?;
         Ok(())
     }
+
+    // Offline scrobble retry queue
+
+    /// Enqueues a scrobble into SQLite so it survives offline periods and restarts.
+    pub fn enqueue_scrobble(&self, track: &Track, started_at_ms: i64) -> StorageResult<i64> {
+        let track_json = serde_json::to_string(track)?;
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO scrobble_queue (track_json, started_at_ms) VALUES (?1, ?2)",
+            params![track_json, started_at_ms],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    /// Lists up to `limit` pending scrobbles in FIFO order.
+    pub fn list_pending_scrobbles(&self, limit: usize) -> StorageResult<Vec<PendingScrobble>> {
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, track_json, started_at_ms, attempts, last_error
+             FROM scrobble_queue
+             ORDER BY id ASC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit_i64], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, Option<String>>(4)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, track_json, started_at_ms, attempts, last_error) = row?;
+            let track: Track = serde_json::from_str(&track_json)?;
+            out.push(PendingScrobble {
+                id,
+                track,
+                started_at_ms,
+                attempts: u32::try_from(attempts).unwrap_or(0),
+                last_error,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Increments retry attempts and records the latest error for a deferred scrobble.
+    pub fn mark_scrobble_failed(&self, id: i64, error: &str) -> StorageResult<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE scrobble_queue SET attempts = attempts + 1, last_error = ?1 WHERE id = ?2",
+            params![error, id],
+        )?;
+        Ok(())
+    }
+
+    /// Deletes a scrobble from the retry queue after successful submission.
+    pub fn delete_pending_scrobble(&self, id: i64) -> StorageResult<bool> {
+        let conn = self.lock();
+        let affected = conn.execute("DELETE FROM scrobble_queue WHERE id = ?1", params![id])?;
+        Ok(affected > 0)
+    }
 }
 
 fn configure_connection(conn: &Connection, enable_wal: bool) -> StorageResult<()> {
@@ -758,6 +832,25 @@ mod tests {
 
         db.clear_saved_queue()?;
         assert!(db.load_queue()?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn scrobble_queue_enqueue_retry_and_delete_roundtrip() -> StorageResult<()> {
+        let db = StorageDb::open_in_memory()?;
+        let t1 = sample_track("s1", "Scrobble One");
+        let id = db.enqueue_scrobble(&t1, 1_700_000_000_000)?;
+
+        db.mark_scrobble_failed(id, "offline")?;
+        let pending = db.list_pending_scrobbles(10)?;
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id, id);
+        assert_eq!(pending[0].track.id.as_str(), "s1");
+        assert_eq!(pending[0].attempts, 1);
+        assert_eq!(pending[0].last_error.as_deref(), Some("offline"));
+
+        assert!(db.delete_pending_scrobble(id)?);
+        assert!(db.list_pending_scrobbles(10)?.is_empty());
         Ok(())
     }
 }

@@ -9,7 +9,7 @@ pub mod secrets;
 
 pub use config_store::ConfigStore;
 pub use covers::{CachedCover, CoverCache};
-pub use db::{CURRENT_SCHEMA_VERSION, HistoryEntry, SavedQueueState, StorageDb};
+pub use db::{CURRENT_SCHEMA_VERSION, HistoryEntry, PendingScrobble, SavedQueueState, StorageDb};
 pub use error::{StorageError, StorageResult};
 pub use paths::AppPaths;
 pub use secrets::{

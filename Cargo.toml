@@ -46,7 +46,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 
 # Networking
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
 bytes = "1"
 
 # Audio and DSP
@@ -71,6 +71,7 @@ souvlaki = "0.8"
 tray-icon = "0.22"
 global-hotkey = "0.8"
 raw-window-handle = "0.6"
+discord-rich-presence = "1.1"
 
 # Utility primitives
 uuid = { version = "1", features = ["v4", "serde"] }

@@ -5,6 +5,15 @@ pub mod manager;
 pub mod plugin;
 pub mod schema;
 
+pub use builtins::compressor::{AudioCompressorPlugin, build_compressor_config};
+pub use builtins::equalizer::{EqualizerPlugin, parse_eq_preset, read_custom_eq_gains};
+pub use builtins::discord_rpc::{
+    DiscordPresencePayload, DiscordRpcPlugin, build_presence_payload,
+};
+pub use builtins::scrobbler::{
+    ScrobblerPlugin, build_listenbrainz_single_payload, lastfm_api_signature, md5_hex,
+    should_scrobble,
+};
 pub use builtins::sponsorblock::{SponsorBlockPlugin, parse_sponsorblock_json};
 pub use builtins::synced_lyrics::{
     LyricLine, LyricsSnapshot, LyricsState, SharedLyricsStore, SyncedLyricsPlugin,

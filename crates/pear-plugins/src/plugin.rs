@@ -3,6 +3,7 @@ use std::sync::Arc;
 use flume::Sender;
 use pear_audio::DspCommand;
 use pear_core::{AppCommand, AppEvent, EventBus};
+use pear_storage::{SecretVault, StorageDb};
 use pear_ytm::YtmProvider;
 use reqwest::Client;
 use tokio::runtime::Handle;
@@ -77,6 +78,8 @@ pub struct PluginContext {
     runtime: Option<Handle>,
     http_client: Client,
     ytm_provider: Option<Arc<dyn YtmProvider>>,
+    db: Option<StorageDb>,
+    secrets: Option<SecretVault>,
 }
 
 impl PluginContext {
@@ -88,6 +91,8 @@ impl PluginContext {
             runtime: None,
             http_client: Client::new(),
             ytm_provider: None,
+            db: None,
+            secrets: None,
         }
     }
 
@@ -109,6 +114,18 @@ impl PluginContext {
         self
     }
 
+    #[must_use]
+    pub fn with_db(mut self, db: StorageDb) -> Self {
+        self.db = Some(db);
+        self
+    }
+
+    #[must_use]
+    pub fn with_secrets(mut self, secrets: SecretVault) -> Self {
+        self.secrets = Some(secrets);
+        self
+    }
+
     /// Returns the background Tokio runtime handle when attached by the host.
     #[must_use]
     pub fn runtime(&self) -> Option<&Handle> {
@@ -125,6 +142,18 @@ impl PluginContext {
     #[must_use]
     pub fn ytm_provider(&self) -> Option<&Arc<dyn YtmProvider>> {
         self.ytm_provider.as_ref()
+    }
+
+    /// Returns the local SQLite database handle when attached by the host.
+    #[must_use]
+    pub fn db(&self) -> Option<&StorageDb> {
+        self.db.as_ref()
+    }
+
+    /// Returns the system keyring vault when attached by the host.
+    #[must_use]
+    pub fn secrets(&self) -> Option<&SecretVault> {
+        self.secrets.as_ref()
     }
 
     /// Sends an [`AppCommand`] to the background `AppController`.

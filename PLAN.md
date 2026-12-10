@@ -56,20 +56,18 @@ Verified: `cargo test --workspace` (53 tests: 14 `pear-core`, 20 `pear-audio`, 9
 
 - [x] Step 5.1 (`step-5.1-pear-plugins-core.patch`): `pear-plugins` crate with `PearPlugin` trait, typed settings schema (`Bool`, `Float`, `Int`, `Select`, `Text`) with auto-generated UI in Plugins Manager, `PluginManager` with hot-toggle without restart, lifecycle hooks, DSP slots, UI slots, and all 15 built-in plugin descriptors.
 - [x] Step 5.2 (`step-5.2-sponsorblock-and-lyrics.patch`): live `SponsorBlockPlugin` (SponsorBlock segment API, SeekBar timeline markers, category-filtered auto-skip) and `SyncedLyricsPlugin` (LRCLib LRC parser + YouTube Music fallback, live Right Panel Lyrics tab with active line highlight and click-to-seek).
-- [ ] Steps 5.3 to 5.9 (1 to 2 plugins per step):
-  1. Discord Rich Presence (`discord-rich-presence`)
-  2. Scrobbler (Last.fm, ListenBrainz, offline retry queue in SQLite)
-  3. Equalizer (10-band UI and presets over `DspPipeline`)
-  4. Audio Compressor (threshold/ratio/attack/release UI over `DspPipeline`)
-  5. Crossfade (1 to 12 s smooth blending between tracks)
-  6. Skip Silences (dBFS threshold over `SilenceDetector`)
-  7. Exponential & Precise Volume (curve, fine wheel step, HUD)
-  8. Playback Speed (0.5x to 2.0x control in the player bar)
-  9. Skip Disliked Songs
-  10. Disable Autoplay
-  11. Notifications (`notify-rust` with cover art and buttons where supported by the OS)
-  12. Audio Visualizer (`SpectrumAnalyzer` rendering via GPUI Canvas)
-  13. Downloader (local stream saving plus tags and cover art via `lofty`)
+- [x] Step 5.3 (`step-5.3-discord-rpc-and-scrobbler.patch`): live `DiscordRpcPlugin` (`discord-rich-presence`, non-blocking IPC worker, Listening activity, elapsed timer, YouTube Music link) and `ScrobblerPlugin` (Last.fm with pure-Rust MD5 signing + ListenBrainz + persistent SQLite `scrobble_queue` offline retry queue).
+- [x] Step 5.4 (`step-5.4-equalizer-and-compressor.patch`): wired live `AudioEngine::dsp_sender()` into `PluginContext` and implemented `EqualizerPlugin` (presets + 10-band custom sliders) and `AudioCompressorPlugin` (threshold/ratio/attack/release/makeup gain) over lock-free `DspCommand`.
+- [ ] Steps 5.5 to 5.9 (1 to 2 plugins per step):
+  1. Crossfade (1 to 12 s smooth blending between tracks)
+  2. Skip Silences (dBFS threshold over `SilenceDetector`)
+  3. Exponential & Precise Volume (curve, fine wheel step, HUD)
+  4. Playback Speed (0.5x to 2.0x control in the player bar)
+  5. Skip Disliked Songs
+  6. Disable Autoplay
+  7. Notifications (`notify-rust` with cover art and buttons where supported by the OS)
+  8. Audio Visualizer (`SpectrumAnalyzer` rendering via GPUI Canvas)
+  9. Downloader (local stream saving plus tags and cover art via `lofty`)
 
 ## Stage 6: Testing, edge cases, and optimization (Planned)
 

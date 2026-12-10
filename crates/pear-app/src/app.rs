@@ -157,6 +157,7 @@ impl AppShell {
         bus: EventBus,
         config: AppConfig,
         data_client: UiDataClient,
+        dsp_tx: Option<flume::Sender<pear_audio::DspCommand>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -220,10 +221,12 @@ impl AppShell {
         window.focus(&focus_handle, cx);
 
         let lyrics_store = new_shared_lyrics_store();
-        let plugin_ctx = PluginContext::new(bus.clone(), None)
+        let plugin_ctx = PluginContext::new(bus.clone(), dsp_tx)
             .with_runtime(data_client.runtime_handle().clone())
             .with_http_client(data_client.http_client().clone())
-            .with_ytm_provider(std::sync::Arc::clone(data_client.provider()));
+            .with_ytm_provider(std::sync::Arc::clone(data_client.provider()))
+            .with_db(data_client.db().clone())
+            .with_secrets(pear_storage::SecretVault::system());
         let mut plugin_manager = PluginManager::new();
         pear_plugins::register_builtin_plugins(&mut plugin_manager, lyrics_store.clone());
         plugin_manager.apply_config(&config, &plugin_ctx);
