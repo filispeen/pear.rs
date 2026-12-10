@@ -45,12 +45,12 @@ Verified: `cargo test --workspace` (15 tests: 14 in `pear-core`, 1 in `pear-app`
 
 Verified: `cargo test --workspace` (53 tests: 14 `pear-core`, 20 `pear-audio`, 9 `pear-storage`, 9 `pear-ytm`, 1 `pear-app`) and `cargo clippy --workspace --all-targets` passed with 0 errors and 0 warnings.
 
-## Stage 4: UI integration with real audio, API, and OS (In progress)
+## Stage 4: UI integration with real audio, API, and OS (Completed)
 
 - [x] Step 4.1 (`step-4.1a-app-controller.patch`, `fix-4.1a-persist-order.patch`, `step-4.1b-seekbar-dynamic-accent.patch`): replaced Stage 1 stub with real `AppController` (`pear-audio`, `pear-ytm`, `pear-storage`, FIFO persistence worker), real YouTube Music playback, pixel-accurate `SeekBar` with buffering and SponsorBlock markers, and dynamic accent color from cover art.
 - [x] Step 4.2 (`step-4.2a-ui-data-and-covers.patch`, `fix-4.2a-styled-image.patch`, `step-4.2b-live-pages-and-search.patch`): virtualized lists (`uniform_list`) for 1000+ tracks, deduplicated async cover art cache in GPUI, and live Home / Explore / Library / Search (GPUI `Input` with live suggestions) / Album / Playlist / Artist screens.
 - [x] Step 4.3 (`step-4.3a-command-palette-and-shortcuts.patch`, `fix-4.3a-palette-test-types.patch`, `step-4.3b-queue-dnd-mini-player-a11y.patch`): Command Palette (`Ctrl+K` / `Cmd+K`), global keyboard shortcuts, queue drag-and-drop reordering, in-window Mini-Player plus standalone Picture-in-Picture window, and AccessKit roles.
-- [ ] Step 4.4: OS integrations with `souvlaki` (Windows SMTC, Linux MPRIS2, macOS Now Playing), system tray (`tray-icon`), and global hotkeys (`global-hotkey`).
+- [x] Step 4.4 (`step-4.4-os-integrations.patch`): OS integrations with `souvlaki` (Windows SMTC via safe `raw-window-handle` HWND, Linux MPRIS2, macOS Now Playing), procedural system tray (`tray-icon`) with native context menu, and global media hotkeys (`global-hotkey`).
 
 ## Stage 5: Modular plugin system `pear-plugins` (Planned)
 

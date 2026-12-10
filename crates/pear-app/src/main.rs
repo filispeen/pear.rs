@@ -1,6 +1,7 @@
 mod app;
 mod controller;
 mod data;
+mod os_integration;
 mod router;
 mod theme;
 mod ui;

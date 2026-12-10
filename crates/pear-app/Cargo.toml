@@ -10,15 +10,19 @@ description = "Native cross-platform YouTube Music desktop client built with GPU
 [dependencies]
 anyhow.workspace = true
 flume.workspace = true
+global-hotkey.workspace = true
 gpui-kit.workspace = true
 pear-audio.workspace = true
 pear-core.workspace = true
 pear-storage.workspace = true
 pear-ytm.workspace = true
+raw-window-handle.workspace = true
 reqwest.workspace = true
+souvlaki.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+tray-icon.workspace = true
 
 [lints]
 workspace = true

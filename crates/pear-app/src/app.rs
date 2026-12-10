@@ -19,6 +19,7 @@ use pear_ytm::MoodCategory;
 use tracing::error;
 
 use crate::data::{CoverArtCache, LoadState, UiDataClient};
+use crate::os_integration::{OsIntegration, OsShellSignal};
 use crate::router::{NavigationHistory, Route};
 use crate::theme;
 use crate::ui;
@@ -140,6 +141,7 @@ pub struct AppShell {
     pub palette_selected_index: usize,
     pub seek_bar_bounds: Rc<Cell<Bounds<Pixels>>>,
     pub seek_scrub_ms: Option<u64>,
+    os_integration: OsIntegration,
     search_gen: u64,
     suggest_gen: u64,
     _subscriptions: Vec<Subscription>,
@@ -212,6 +214,14 @@ impl AppShell {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
 
+        let (os_integration, os_signal_rx) = OsIntegration::initialize(window, bus.clone());
+        cx.spawn(async move |_this, cx| {
+            if let Ok(OsShellSignal::Quit) = os_signal_rx.recv_async().await {
+                cx.update(|cx| cx.quit());
+            }
+        })
+        .detach();
+
         let mut shell = Self {
             bus,
             data_client,
@@ -248,6 +258,7 @@ impl AppShell {
             palette_selected_index: 0,
             seek_bar_bounds: Rc::new(Cell::new(Bounds::default())),
             seek_scrub_ms: None,
+            os_integration,
             search_gen: 0,
             suggest_gen: 0,
             _subscriptions: vec![search_sub, palette_sub],
@@ -807,6 +818,7 @@ impl AppShell {
                     let _ = self.ensure_cover(&url, cx);
                 }
                 self.snapshot = snapshot;
+                self.os_integration.sync_snapshot(&self.snapshot);
             }
             AppEvent::PlaybackPositionTick {
                 position_ms,
@@ -814,6 +826,7 @@ impl AppShell {
             } => {
                 self.snapshot.position_ms = position_ms;
                 self.snapshot.duration_ms = duration_ms;
+                self.os_integration.sync_snapshot(&self.snapshot);
             }
             AppEvent::TrackChanged(track) => {
                 self.seek_scrub_ms = None;
@@ -830,6 +843,7 @@ impl AppShell {
                     }
                 }
                 self.snapshot.current_track = track;
+                self.os_integration.sync_snapshot(&self.snapshot);
             }
             AppEvent::TrackAccentChanged { track_id, rgb } => {
                 let matches_current = self
