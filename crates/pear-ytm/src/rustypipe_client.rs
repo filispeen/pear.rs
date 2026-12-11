@@ -609,7 +609,11 @@ impl YtmProvider for RustyPipeYtmProvider {
                     .map(str::trim)
                     .filter(|c| !c.is_empty());
                 let (sabr_client_name, sabr_client_version) = sabr_client_info(player.client_type);
-                let player_po_token = player.po_token.clone();
+                let player_po_token = player
+                    .po_token
+                    .clone()
+                    .map(|t| t.trim().to_owned())
+                    .filter(|t| !t.is_empty());
 
                 let candidates: Vec<StreamCandidate> = player
                     .audio_streams
@@ -658,9 +662,46 @@ impl YtmProvider for RustyPipeYtmProvider {
                     })
                     .collect();
                 match select_best_audio_stream(&candidates, quality) {
-                    Ok(chosen) => {
-                        let has_pot = chosen.url.contains("pot=")
-                            || chosen.sabr.as_ref().is_some_and(|s| s.po_token.is_some());
+                    Ok(mut chosen) => {
+                        if let Some(sabr) = chosen.sabr.as_deref_mut() {
+                            let content_po_token =
+                                match self.client.query().get_po_token(&id).await {
+                                    Ok(tok) => {
+                                        let trimmed = tok.po_token.trim().to_owned();
+                                        (!trimmed.is_empty()).then_some(trimmed)
+                                    }
+                                    Err(err) => {
+                                        debug!(
+                                            track_id = %id,
+                                            %err,
+                                            "failed to mint content PO token for SABR stream"
+                                        );
+                                        None
+                                    }
+                                };
+                            if let Some(ref content_tok) = content_po_token {
+                                sabr.abr_url = append_pot_to_url(&sabr.abr_url, content_tok);
+                                if sabr.po_token.is_none() {
+                                    sabr.po_token = Some(content_tok.clone());
+                                }
+                            }
+                            let url_has_pot = url_has_pot_param(&sabr.abr_url);
+                            let session_pot_len =
+                                player_po_token.as_ref().map_or(0, String::len);
+                            let content_pot_len =
+                                content_po_token.as_ref().map_or(0, String::len);
+                            debug!(
+                                track_id = %id,
+                                url_has_pot,
+                                session_pot_len,
+                                content_pot_len,
+                                "prepared SABR PO tokens"
+                            );
+                        }
+                        let has_pot = url_has_pot_param(&chosen.url)
+                            || chosen.sabr.as_ref().is_some_and(|s| {
+                                s.po_token.is_some() || url_has_pot_param(&s.abr_url)
+                            });
                         let is_sabr = chosen.sabr.is_some();
                         let exceeds_unauthenticated_limit =
                             chosen.content_length.is_none_or(|len| len > 1_000_000);
@@ -1117,6 +1158,24 @@ async fn resolve_progressive_innertube_stream(
     None
 }
 
+fn url_has_pot_param(url: &str) -> bool {
+    url.split_once('?').is_some_and(|(_, query)| {
+        query.split('&').any(|param| param.starts_with("pot="))
+    })
+}
+
+fn append_pot_to_url(url: &str, po_token: &str) -> String {
+    let token = po_token.trim();
+    if token.is_empty() || url_has_pot_param(url) {
+        return url.to_owned();
+    }
+    if url.contains('?') {
+        format!("{url}&pot={token}")
+    } else {
+        format!("{url}?pot={token}")
+    }
+}
+
 fn sabr_client_info(client: ClientType) -> (i32, &'static str) {
     match client {
         ClientType::Desktop => (1, "2.20261001.00.00"),
@@ -1304,6 +1363,45 @@ mod tests {
         assert_eq!(
             stream_client_order(false),
             &[ClientType::Ios, ClientType::Android, ClientType::Tv]
+        );
+    }
+
+    #[test]
+    fn append_pot_to_url_handles_query_separator_and_existing_pot() {
+        assert_eq!(
+            append_pot_to_url(
+                "https://rr1---sn.googlevideo.com/videoplayback?sabr=1&expire=123",
+                "content_tok_abc"
+            ),
+            "https://rr1---sn.googlevideo.com/videoplayback?sabr=1&expire=123&pot=content_tok_abc"
+        );
+        assert_eq!(
+            append_pot_to_url(
+                "https://rr1---sn.googlevideo.com/videoplayback",
+                "content_tok_abc"
+            ),
+            "https://rr1---sn.googlevideo.com/videoplayback?pot=content_tok_abc"
+        );
+        assert_eq!(
+            append_pot_to_url(
+                "https://rr1---sn.googlevideo.com/videoplayback?sabr=1&pot=existing_tok",
+                "content_tok_abc"
+            ),
+            "https://rr1---sn.googlevideo.com/videoplayback?sabr=1&pot=existing_tok"
+        );
+        assert_eq!(
+            append_pot_to_url(
+                "https://rr1---sn.googlevideo.com/videoplayback?pot=existing_tok&sabr=1",
+                "content_tok_abc"
+            ),
+            "https://rr1---sn.googlevideo.com/videoplayback?pot=existing_tok&sabr=1"
+        );
+        assert_eq!(
+            append_pot_to_url(
+                "https://rr1---sn.googlevideo.com/videoplayback?depot=1",
+                "content_tok_abc"
+            ),
+            "https://rr1---sn.googlevideo.com/videoplayback?depot=1&pot=content_tok_abc"
         );
     }
 }

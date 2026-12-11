@@ -843,41 +843,6 @@ async fn run_sabr_fetch_loop(
             }
         }
 
-        if let Some(redirect) = parsed.sabr_redirect {
-            let trimmed = redirect.url.trim();
-            if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
-                let mut state = shared.lock();
-                state.fatal_error = Some(SabrFatalError::Network(
-                    "SABR redirect URL has invalid scheme".to_owned(),
-                ));
-                break;
-            }
-            redirects_used = redirects_used.saturating_add(1);
-            if redirects_used > MAX_REDIRECTS {
-                let mut state = shared.lock();
-                state.fatal_error = Some(SabrFatalError::Network(
-                    "SABR stream exceeded maximum redirects".to_owned(),
-                ));
-                break;
-            }
-            debug!(
-                track_id = %track_id,
-                request_num,
-                body_len = body_bytes.len(),
-                ?ump_part_ids,
-                ?control_part_hex,
-                media_bytes = 0usize,
-                "processed SABR UMP response"
-            );
-            debug!(
-                track_id = %track_id,
-                redirects_used,
-                "following SABR redirect URL"
-            );
-            current_url = trimmed.to_owned();
-            continue;
-        }
-
         let mut response_media_bytes: usize = 0;
         let mut hit_fatal_or_cap = false;
 
@@ -1033,9 +998,38 @@ async fn run_sabr_fetch_loop(
             break;
         }
 
+        let mut redirected = false;
+        if let Some(redirect) = parsed.sabr_redirect {
+            let trimmed = redirect.url.trim();
+            if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+                let mut state = shared.lock();
+                state.fatal_error = Some(SabrFatalError::Network(
+                    "SABR redirect URL has invalid scheme".to_owned(),
+                ));
+                break;
+            }
+            redirects_used = redirects_used.saturating_add(1);
+            if redirects_used > MAX_REDIRECTS {
+                let mut state = shared.lock();
+                state.fatal_error = Some(SabrFatalError::Network(
+                    "SABR stream exceeded maximum redirects".to_owned(),
+                ));
+                break;
+            }
+            debug!(
+                track_id = %track_id,
+                redirects_used,
+                "following SABR redirect URL on next request"
+            );
+            current_url = trimmed.to_owned();
+            redirected = true;
+        }
+
         if response_media_bytes > 0 {
             empty_responses = 0;
             backoff_only_responses = 0;
+        } else if redirected {
+            empty_responses = 0;
         } else if next_backoff_ms > 0 {
             empty_responses = 0;
             backoff_only_responses = backoff_only_responses.saturating_add(1);
@@ -2962,6 +2956,225 @@ mod tests {
         assert_eq!(bodies.len(), 2);
         assert_eq!(extract_player_time_ms(&bodies[0]), Some(0));
         assert_eq!(extract_player_time_ms(&bodies[1]), Some(5_000));
+
+        Ok(())
+    }
+
+    #[test]
+    fn sabr_redirect_commits_media_and_redirects_next_request() -> AudioResult<()> {
+        let init_bytes: Vec<u8> = (0u8..64).collect();
+        let seg1_bytes: Vec<u8> = (64u8..192).collect();
+        let seg2_bytes: Vec<u8> = (192u8..=255).collect();
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&init_bytes);
+        expected.extend_from_slice(&seg1_bytes);
+        expected.extend_from_slice(&seg2_bytes);
+        let total_len = expected.len() as u64;
+
+        let build_ump_segment = |header_id: u32,
+                                 start_range: u64,
+                                 is_init: bool,
+                                 seq: u64,
+                                 start_ms: u64,
+                                 duration_ms: u64,
+                                 payload: &[u8]|
+         -> Vec<u8> {
+            let mut ump = Vec::new();
+            let mut mh = Vec::new();
+            pb_write_varint_field(&mut mh, 1, u64::from(header_id));
+            pb_write_varint_field(&mut mh, 3, 251);
+            pb_write_varint_field(&mut mh, 6, start_range);
+            if is_init {
+                pb_write_varint_field(&mut mh, 8, 1);
+            }
+            pb_write_varint_field(&mut mh, 9, seq);
+            pb_write_varint_field(&mut mh, 11, start_ms);
+            pb_write_varint_field(&mut mh, 12, duration_ms);
+            pb_write_varint_field(&mut mh, 14, total_len);
+            write_ump_part(&mut ump, UMP_PART_MEDIA_HEADER, &mh);
+
+            let mut media = Vec::new();
+            write_ump_varint(&mut media, header_id);
+            media.extend_from_slice(payload);
+            write_ump_part(&mut ump, UMP_PART_MEDIA, &media);
+
+            let mut mend = Vec::new();
+            write_ump_varint(&mut mend, header_id);
+            write_ump_part(&mut ump, UMP_PART_MEDIA_END, &mend);
+            ump
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        listener.set_nonblocking(true)?;
+        let redirect_url = format!("http://{addr}/redirected?sabr=1");
+
+        // Response 0 carries Part 42 (FORMAT_INITIALIZATION_METADATA), Part 43 (SABR_REDIRECT),
+        // and valid media segments (init + seq 1) in the same UMP payload.
+        let resp0 = {
+            let mut r = Vec::new();
+            let mut fmt_id = Vec::new();
+            pb_write_varint_field(&mut fmt_id, 1, 251);
+            let mut fim = Vec::new();
+            pb_write_bytes_field(&mut fim, 2, &fmt_id);
+            pb_write_varint_field(&mut fim, 3, 10_000);
+            pb_write_varint_field(&mut fim, 4, 2);
+            write_ump_part(&mut r, UMP_PART_FORMAT_INIT_METADATA, &fim);
+
+            let mut redir = Vec::new();
+            pb_write_bytes_field(&mut redir, 1, redirect_url.as_bytes());
+            write_ump_part(&mut r, UMP_PART_SABR_REDIRECT, &redir);
+
+            r.extend_from_slice(&build_ump_segment(1, 0, true, 0, 0, 0, &init_bytes));
+            r.extend_from_slice(&build_ump_segment(
+                2,
+                init_bytes.len() as u64,
+                false,
+                1,
+                0,
+                5_000,
+                &seg1_bytes,
+            ));
+            r
+        };
+        let resp1 = build_ump_segment(
+            3,
+            (init_bytes.len() + seg1_bytes.len()) as u64,
+            false,
+            2,
+            5_000,
+            5_000,
+            &seg2_bytes,
+        );
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let req_count = Arc::new(AtomicUsize::new(0));
+        let req_count_srv = Arc::clone(&req_count);
+        let captured_paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let paths_srv = Arc::clone(&captured_paths);
+
+        let srv = thread::spawn(move || {
+            while !stop_srv.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut conn, _)) => {
+                        let _ = conn.set_nonblocking(false);
+                        let _ = conn.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut req_buf = Vec::new();
+                        let mut tmp = [0u8; 1024];
+                        let mut header_end = None;
+                        while header_end.is_none() {
+                            match conn.read(&mut tmp) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => {
+                                    req_buf.extend_from_slice(&tmp[..n]);
+                                    if let Some(pos) =
+                                        req_buf.windows(4).position(|w| w == b"\r\n\r\n")
+                                    {
+                                        header_end = Some(pos + 4);
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(h_end) = header_end {
+                            let hdr_text = String::from_utf8_lossy(&req_buf[..h_end]);
+                            if let Some(req_line) = hdr_text.lines().next()
+                                && let Some(path) = req_line.split_whitespace().nth(1)
+                            {
+                                paths_srv
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner)
+                                    .push(path.to_owned());
+                            }
+                            let content_len = hdr_text
+                                .lines()
+                                .find_map(|line| {
+                                    let (k, v) = line.split_once(':')?;
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        v.trim().parse::<usize>().ok()
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or(0);
+                            while req_buf.len().saturating_sub(h_end) < content_len {
+                                match conn.read(&mut tmp) {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(n) => req_buf.extend_from_slice(&tmp[..n]),
+                                }
+                            }
+                        }
+
+                        let idx = req_count_srv.fetch_add(1, Ordering::AcqRel);
+                        let body = match idx {
+                            0 => &resp0[..],
+                            1 => &resp1[..],
+                            _ => &[][..],
+                        };
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.yt-ump\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = conn.write_all(header.as_bytes());
+                        let _ = conn.write_all(body);
+                        let _ = conn.flush();
+                        let _ = conn.shutdown(std::net::Shutdown::Write);
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .map_err(AudioError::Io)?;
+        let client = Client::builder()
+            .no_proxy()
+            .build()
+            .map_err(|e| AudioError::Network(e.to_string()))?;
+
+        let params = SabrStreamParams {
+            abr_url: format!("http://{addr}/initial?sabr=1"),
+            ustreamer_config: "AQID".to_owned(),
+            po_token: Some("BAUG".to_owned()),
+            itag: 251,
+            last_modified: 0,
+            xtags: None,
+            duration_ms: Some(10_000),
+            client_name: 1,
+            client_version: "2.20261001.00.00".to_owned(),
+        };
+
+        let cancel = StreamCancelToken::new(1, Arc::new(AtomicBool::new(false)));
+        let mut stream = SabrAudioStream::open_with_cancel(
+            TrackId::new("sabr-redirect-media-test"),
+            params,
+            Some(total_len),
+            Some("audio/webm".to_owned()),
+            client,
+            rt.handle().clone(),
+            StreamConfig::default(),
+            cancel,
+        )?;
+
+        let mut all = Vec::new();
+        stream.read_to_end(&mut all)?;
+        assert_eq!(all, expected);
+
+        stop.store(true, Ordering::Release);
+        let _ = srv.join();
+
+        let paths = captured_paths
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(paths.len(), 2);
+        assert!(paths[0].starts_with("/initial?sabr=1"));
+        assert!(paths[1].starts_with("/redirected?sabr=1"));
 
         Ok(())
     }
