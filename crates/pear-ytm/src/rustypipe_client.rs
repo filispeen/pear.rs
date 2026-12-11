@@ -679,22 +679,23 @@ impl YtmProvider for RustyPipeYtmProvider {
                                         None
                                     }
                                 };
-                            if let Some(ref content_tok) = content_po_token {
-                                sabr.abr_url = append_pot_to_url(&sabr.abr_url, content_tok);
-                                if sabr.po_token.is_none() {
-                                    sabr.po_token = Some(content_tok.clone());
-                                }
-                            }
+                            apply_sabr_po_tokens(
+                                sabr,
+                                content_po_token.as_deref(),
+                                player_po_token.as_deref(),
+                            );
                             let url_has_pot = url_has_pot_param(&sabr.abr_url);
                             let session_pot_len =
                                 player_po_token.as_ref().map_or(0, String::len);
                             let content_pot_len =
                                 content_po_token.as_ref().map_or(0, String::len);
+                            let selected_pot_len = sabr.po_token.as_ref().map_or(0, String::len);
                             debug!(
                                 track_id = %id,
                                 url_has_pot,
                                 session_pot_len,
                                 content_pot_len,
+                                selected_pot_len,
                                 "prepared SABR PO tokens"
                             );
                         }
@@ -1164,6 +1165,22 @@ fn url_has_pot_param(url: &str) -> bool {
     })
 }
 
+fn apply_sabr_po_tokens(
+    sabr: &mut pear_audio::SabrStreamParams,
+    content_po_token: Option<&str>,
+    session_po_token: Option<&str>,
+) {
+    if let Some(content_tok) = content_po_token.map(str::trim).filter(|t| !t.is_empty()) {
+        sabr.abr_url = append_pot_to_url(&sabr.abr_url, content_tok);
+        sabr.po_token = Some(content_tok.to_owned());
+    } else if sabr.po_token.is_none() {
+        sabr.po_token = session_po_token
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned);
+    }
+}
+
 fn append_pot_to_url(url: &str, po_token: &str) -> String {
     let token = po_token.trim();
     if token.is_empty() || url_has_pot_param(url) {
@@ -1402,6 +1419,45 @@ mod tests {
                 "content_tok_abc"
             ),
             "https://rr1---sn.googlevideo.com/videoplayback?depot=1&pot=content_tok_abc"
+        );
+    }
+
+    #[test]
+    fn apply_sabr_po_tokens_prefers_content_token_and_falls_back_to_session() {
+        let base_params = |po_token: Option<String>| pear_audio::SabrStreamParams {
+            abr_url: "https://rr1---sn.googlevideo.com/videoplayback?sabr=1".to_owned(),
+            ustreamer_config: "AQID".to_owned(),
+            po_token,
+            itag: 251,
+            last_modified: 0,
+            xtags: None,
+            duration_ms: Some(180_000),
+            client_name: 1,
+            client_version: "2.20261001.00.00".to_owned(),
+        };
+
+        let mut with_both = base_params(Some("session_tok_long".to_owned()));
+        apply_sabr_po_tokens(&mut with_both, Some("content_tok_short"), Some("session_tok_long"));
+        assert_eq!(with_both.po_token.as_deref(), Some("content_tok_short"));
+        assert_eq!(
+            with_both.abr_url,
+            "https://rr1---sn.googlevideo.com/videoplayback?sabr=1&pot=content_tok_short"
+        );
+
+        let mut fallback_existing = base_params(Some("session_tok_long".to_owned()));
+        apply_sabr_po_tokens(&mut fallback_existing, None, Some("session_tok_long"));
+        assert_eq!(fallback_existing.po_token.as_deref(), Some("session_tok_long"));
+        assert_eq!(
+            fallback_existing.abr_url,
+            "https://rr1---sn.googlevideo.com/videoplayback?sabr=1"
+        );
+
+        let mut fallback_from_none = base_params(None);
+        apply_sabr_po_tokens(&mut fallback_from_none, Some("   "), Some("session_tok_long"));
+        assert_eq!(fallback_from_none.po_token.as_deref(), Some("session_tok_long"));
+        assert_eq!(
+            fallback_from_none.abr_url,
+            "https://rr1---sn.googlevideo.com/videoplayback?sabr=1"
         );
     }
 }

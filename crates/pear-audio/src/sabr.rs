@@ -342,6 +342,9 @@ impl Read for SabrAudioStream {
                 .ready_cv
                 .wait_timeout(state, Duration::from_millis(50))
                 .unwrap_or_else(PoisonError::into_inner);
+            if self.cancel.is_cancelled() {
+                return Err(io::Error::other(AudioError::Cancelled));
+            }
         }
     }
 }
@@ -3176,6 +3179,91 @@ mod tests {
         assert!(paths[0].starts_with("/initial?sabr=1"));
         assert!(paths[1].starts_with("/redirected?sabr=1"));
 
+        Ok(())
+    }
+
+    #[test]
+    fn sabr_read_returns_cancelled_error_when_cancelled_during_wait() -> AudioResult<()> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        listener.set_nonblocking(true)?;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let srv = thread::spawn(move || {
+            let mut held = Vec::new();
+            while !stop_srv.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((conn, _)) => held.push(conn),
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .map_err(AudioError::Io)?;
+        let client = Client::builder()
+            .no_proxy()
+            .build()
+            .map_err(|e| AudioError::Network(e.to_string()))?;
+
+        let params = SabrStreamParams {
+            abr_url: format!("http://{addr}/videoplayback?sabr=1"),
+            ustreamer_config: "AQID".to_owned(),
+            po_token: Some("BAUG".to_owned()),
+            itag: 251,
+            last_modified: 0,
+            xtags: None,
+            duration_ms: Some(10_000),
+            client_name: 1,
+            client_version: "2.20261001.00.00".to_owned(),
+        };
+
+        let flag = Arc::new(AtomicBool::new(false));
+        let cancel = StreamCancelToken::new(1, Arc::clone(&flag));
+        let mut stream = SabrAudioStream::open_with_cancel(
+            TrackId::new("sabr-cancel-read-test"),
+            params,
+            Some(1024),
+            Some("audio/webm".to_owned()),
+            client,
+            rt.handle().clone(),
+            StreamConfig::default(),
+            cancel.clone(),
+        )?;
+
+        let canceller = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(30));
+            cancel.cancel();
+        });
+
+        let mut buf = [0u8; 64];
+        let err = match stream.read(&mut buf) {
+            Ok(n) => {
+                stop.store(true, Ordering::Release);
+                let _ = canceller.join();
+                let _ = srv.join();
+                return Err(AudioError::Decode(format!(
+                    "expected Cancelled error from SabrAudioStream::read, got Ok({n})"
+                )));
+            }
+            Err(err) => err,
+        };
+
+        stop.store(true, Ordering::Release);
+        let _ = canceller.join();
+        let _ = srv.join();
+
+        let downcast = err
+            .into_inner()
+            .and_then(|inner| inner.downcast::<AudioError>().ok());
+        assert!(matches!(downcast.as_deref(), Some(AudioError::Cancelled)));
         Ok(())
     }
 }

@@ -810,7 +810,11 @@ fn open_track_blocking(
             if hint.mime_type.is_none() {
                 hint.mime_type = handle.mime_type();
             }
-            let dec = SymphoniaDecoder::open(media_source, &hint)?;
+            let dec = match SymphoniaDecoder::open(media_source, &hint) {
+                Ok(dec) => dec,
+                Err(_) if cancel_token.is_cancelled() => return Err(AudioError::Cancelled),
+                Err(err) => return Err(err),
+            };
             let reopen_info = ReopenableSource {
                 track_id: stream_track_id.clone(),
                 resolver,
@@ -828,7 +832,11 @@ fn open_track_blocking(
             (dec, None, track_id, None)
         }
         AudioSource::Custom { source, hint } => {
-            let dec = SymphoniaDecoder::open(source, &hint)?;
+            let dec = match SymphoniaDecoder::open(source, &hint) {
+                Ok(dec) => dec,
+                Err(_) if cancel_token.is_cancelled() => return Err(AudioError::Cancelled),
+                Err(err) => return Err(err),
+            };
             (dec, None, track_id, None)
         }
     };
