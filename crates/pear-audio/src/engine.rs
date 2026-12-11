@@ -760,6 +760,7 @@ fn open_network_stream(
             http_client,
             runtime,
             stream_config,
+            resolver,
             cancel_token,
         )?;
         let handle = stream.buffer_handle();

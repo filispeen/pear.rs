@@ -15,14 +15,15 @@ use tracing::{debug, trace, warn};
 
 use crate::error::{AudioError, AudioResult};
 use crate::stream::{
-    StreamBufferHandle, StreamCancelToken, StreamConfig, effective_stream_user_agent,
-    merge_byte_ranges,
+    StreamBufferHandle, StreamCancelToken, StreamConfig, StreamUrlResolver,
+    effective_stream_user_agent, merge_byte_ranges,
 };
 
 const MAX_SABR_REQUESTS: usize = 64;
 const MAX_SABR_BYTES: usize = 64 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 5;
-const MAX_EMPTY_RESPONSES: usize = 3;
+const MAX_EMPTY_RESPONSES: usize = 2;
+const MAX_SESSION_ROTATIONS: usize = 24;
 const MAX_BACKOFF_ONLY_RESPONSES: usize = 6;
 const MAX_NETWORK_RETRIES: u8 = 2;
 const MAX_BACKOFF_MS: u64 = 15_000;
@@ -243,6 +244,7 @@ impl SabrAudioStream {
         http_client: Client,
         runtime: Handle,
         config: StreamConfig,
+        url_resolver: Option<Arc<dyn StreamUrlResolver>>,
         cancel: StreamCancelToken,
     ) -> AudioResult<Self> {
         if cancel.is_cancelled() {
@@ -272,6 +274,7 @@ impl SabrAudioStream {
                 po_token_bytes,
                 http_client,
                 config,
+                url_resolver,
                 task_cancel,
                 task_shared,
             )
@@ -547,14 +550,46 @@ fn compute_contiguous_buffered_range(
     })
 }
 
+fn is_stream_incomplete(
+    end_segment_number: Option<u64>,
+    end_time_ms: Option<u64>,
+    content_length: Option<u64>,
+    last_segment_index: u64,
+    buffered_end_ms: u64,
+    received_end: u64,
+) -> bool {
+    if let Some(end_seg) = end_segment_number
+        && end_seg > 0
+        && last_segment_index < end_seg
+    {
+        return true;
+    }
+    if let Some(end_ms) = end_time_ms
+        && end_ms > 0
+        && buffered_end_ms.saturating_add(1_000) < end_ms
+    {
+        return true;
+    }
+    if end_segment_number.is_none()
+        && end_time_ms.is_none()
+        && let Some(total_len) = content_length
+        && total_len > 0
+        && received_end < total_len
+    {
+        return true;
+    }
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_sabr_fetch_loop(
     track_id: TrackId,
-    params: SabrStreamParams,
-    ustreamer_config: Vec<u8>,
-    po_token: Option<Vec<u8>>,
+    mut params: SabrStreamParams,
+    mut ustreamer_config: Vec<u8>,
+    mut po_token: Option<Vec<u8>>,
     http_client: Client,
     config: StreamConfig,
+    url_resolver: Option<Arc<dyn StreamUrlResolver>>,
     cancel: StreamCancelToken,
     shared: Arc<SabrSharedState>,
 ) {
@@ -572,11 +607,19 @@ async fn run_sabr_fetch_loop(
     let mut empty_responses: usize = 0;
     let mut backoff_only_responses: usize = 0;
     let mut network_retries: u8 = 0;
+    let mut session_media_bytes: u64 = 0;
+    let mut session_rotations: usize = 0;
+    let max_total_requests = MAX_SABR_REQUESTS.saturating_mul(MAX_SESSION_ROTATIONS + 1);
+    let mut session_request_num: usize = 0;
+    let mut total_requests: usize = 0;
 
-    for request_num in 0..MAX_SABR_REQUESTS {
+    while session_request_num < MAX_SABR_REQUESTS && total_requests < max_total_requests {
         if cancel.is_cancelled() {
             break;
         }
+        let request_num = session_request_num;
+        session_request_num = session_request_num.saturating_add(1);
+        total_requests = total_requests.saturating_add(1);
 
         let buffered_range = compute_contiguous_buffered_range(&buffered_segments);
         let player_time_ms = buffered_range
@@ -1029,6 +1072,7 @@ async fn run_sabr_fetch_loop(
         }
 
         if response_media_bytes > 0 {
+            session_media_bytes = session_media_bytes.saturating_add(response_media_bytes as u64);
             empty_responses = 0;
             backoff_only_responses = 0;
         } else if redirected {
@@ -1047,9 +1091,138 @@ async fn run_sabr_fetch_loop(
         } else if !updated_sabr_contexts {
             empty_responses = empty_responses.saturating_add(1);
             if empty_responses >= MAX_EMPTY_RESPONSES {
+                let (declared_len, received_end) = {
+                    let state = shared.lock();
+                    (state.declared_len, state.received_end)
+                };
+                let last_segment_index = updated_buffered_range
+                    .as_ref()
+                    .map_or(0, |r| r.end_segment_index);
+                let buffered_end_ms = updated_buffered_range
+                    .as_ref()
+                    .map_or(0, BufferedRangeProto::end_time_ms);
+
+                if is_stream_incomplete(
+                    end_segment_number,
+                    end_time_ms,
+                    declared_len,
+                    last_segment_index,
+                    buffered_end_ms,
+                    received_end,
+                ) && session_media_bytes > 0
+                    && session_rotations < MAX_SESSION_ROTATIONS
+                    && let Some(resolver) = url_resolver.as_ref()
+                {
+                    let Some(resolve_res) =
+                        run_cancellable(&cancel, resolver.resolve_stream_url(&track_id)).await
+                    else {
+                        break;
+                    };
+                    let resolved = match resolve_res {
+                        Ok(resolved) => resolved,
+                        Err(err) => {
+                            warn!(
+                                track_id = %track_id,
+                                session_rotations,
+                                %err,
+                                "SABR session rotation failed to resolve fresh stream URL"
+                            );
+                            break;
+                        }
+                    };
+                    let Some(fresh_sabr) = resolved.sabr else {
+                        warn!(
+                            track_id = %track_id,
+                            session_rotations,
+                            "SABR session rotation received non-SABR stream URL, stopping cleanly"
+                        );
+                        break;
+                    };
+                    if fresh_sabr.itag != params.itag
+                        || fresh_sabr.last_modified != params.last_modified
+                    {
+                        warn!(
+                            track_id = %track_id,
+                            expected_itag = params.itag,
+                            got_itag = fresh_sabr.itag,
+                            expected_last_modified = params.last_modified,
+                            got_last_modified = fresh_sabr.last_modified,
+                            "SABR session rotation format mismatch, stopping cleanly"
+                        );
+                        break;
+                    }
+                    if fresh_sabr.abr_url.trim().is_empty() {
+                        warn!(
+                            track_id = %track_id,
+                            session_rotations,
+                            "SABR session rotation returned empty abr_url, stopping cleanly"
+                        );
+                        break;
+                    }
+                    let fresh_ustreamer_config =
+                        match decode_base64_flexible(&fresh_sabr.ustreamer_config) {
+                            Ok(bytes) => bytes,
+                            Err(err) => {
+                                warn!(
+                                    track_id = %track_id,
+                                    session_rotations,
+                                    %err,
+                                    "SABR session rotation returned invalid ustreamer_config, stopping cleanly"
+                                );
+                                break;
+                            }
+                        };
+                    let fresh_po_token = match fresh_sabr.po_token.as_deref() {
+                        Some(tok) if !tok.trim().is_empty() => match decode_base64_flexible(tok) {
+                            Ok(bytes) => Some(bytes),
+                            Err(err) => {
+                                warn!(
+                                    track_id = %track_id,
+                                    session_rotations,
+                                    %err,
+                                    "SABR session rotation returned invalid po_token, stopping cleanly"
+                                );
+                                break;
+                            }
+                        },
+                        _ => None,
+                    };
+
+                    current_url = fresh_sabr.abr_url.clone();
+                    ustreamer_config = fresh_ustreamer_config;
+                    po_token = fresh_po_token;
+                    params.abr_url = fresh_sabr.abr_url;
+                    params.ustreamer_config = fresh_sabr.ustreamer_config;
+                    params.po_token = fresh_sabr.po_token;
+                    params.client_name = fresh_sabr.client_name;
+                    params.client_version = fresh_sabr.client_version;
+
+                    playback_cookie.clear();
+                    sabr_contexts.clear();
+                    active_sabr_context_types.clear();
+                    redirects_used = 0;
+                    empty_responses = 0;
+                    backoff_only_responses = 0;
+                    session_media_bytes = 0;
+                    session_request_num = 0;
+                    session_rotations = session_rotations.saturating_add(1);
+
+                    debug!(
+                        track_id = %track_id,
+                        session_rotations,
+                        buffered_end_ms,
+                        last_segment_index,
+                        received_end,
+                        "rotated SABR session to continue incomplete stream"
+                    );
+                    continue;
+                }
+
                 debug!(
                     track_id = %track_id,
                     empty_responses,
+                    session_rotations,
+                    session_media_bytes,
                     "stopping SABR fetch loop after consecutive empty responses"
                 );
                 break;
@@ -2443,6 +2616,7 @@ mod tests {
             client,
             rt.handle().clone(),
             StreamConfig::default(),
+            None,
             cancel,
         )?;
         let handle = stream.buffer_handle();
@@ -2934,6 +3108,7 @@ mod tests {
             client,
             rt.handle().clone(),
             StreamConfig::default(),
+            None,
             cancel,
         )?;
         let handle = stream.buffer_handle();
@@ -3162,6 +3337,7 @@ mod tests {
             client,
             rt.handle().clone(),
             StreamConfig::default(),
+            None,
             cancel,
         )?;
 
@@ -3235,6 +3411,7 @@ mod tests {
             client,
             rt.handle().clone(),
             StreamConfig::default(),
+            None,
             cancel.clone(),
         )?;
 
@@ -3264,6 +3441,304 @@ mod tests {
             .into_inner()
             .and_then(|inner| inner.downcast::<AudioError>().ok());
         assert!(matches!(downcast.as_deref(), Some(AudioError::Cancelled)));
+        Ok(())
+    }
+
+    #[test]
+    fn sabr_stream_rotates_session_when_server_caps_initial_session() -> AudioResult<()> {
+        use crate::stream::{ResolveUrlFuture, ResolvedStreamUrl};
+
+        struct MockSabrResolver {
+            resolved: ResolvedStreamUrl,
+            calls: Arc<AtomicUsize>,
+        }
+
+        impl StreamUrlResolver for MockSabrResolver {
+            fn resolve_stream_url<'a>(&'a self, _track_id: &'a TrackId) -> ResolveUrlFuture<'a> {
+                self.calls.fetch_add(1, Ordering::AcqRel);
+                let resolved = self.resolved.clone();
+                Box::pin(async move { Ok(resolved) })
+            }
+        }
+
+        let init_bytes: Vec<u8> = (0u8..64).collect();
+        let seg1_bytes: Vec<u8> = (64u8..128).collect();
+        let seg2_bytes: Vec<u8> = (128u8..192).collect();
+        let seg3_bytes: Vec<u8> = (192u8..224).collect();
+        let seg4_bytes: Vec<u8> = (224u8..=255).collect();
+
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&init_bytes);
+        expected.extend_from_slice(&seg1_bytes);
+        expected.extend_from_slice(&seg2_bytes);
+        expected.extend_from_slice(&seg3_bytes);
+        expected.extend_from_slice(&seg4_bytes);
+        let total_len = expected.len() as u64;
+
+        let build_ump_segment = |header_id: u32,
+                                 start_range: u64,
+                                 is_init: bool,
+                                 seq: u64,
+                                 start_ms: u64,
+                                 duration_ms: u64,
+                                 payload: &[u8]|
+         -> Vec<u8> {
+            let mut ump = Vec::new();
+            let mut mh = Vec::new();
+            pb_write_varint_field(&mut mh, 1, u64::from(header_id));
+            pb_write_varint_field(&mut mh, 3, 251);
+            pb_write_varint_field(&mut mh, 6, start_range);
+            if is_init {
+                pb_write_varint_field(&mut mh, 8, 1);
+            }
+            pb_write_varint_field(&mut mh, 9, seq);
+            pb_write_varint_field(&mut mh, 11, start_ms);
+            pb_write_varint_field(&mut mh, 12, duration_ms);
+            pb_write_varint_field(&mut mh, 14, total_len);
+            write_ump_part(&mut ump, UMP_PART_MEDIA_HEADER, &mh);
+
+            let mut media = Vec::new();
+            write_ump_varint(&mut media, header_id);
+            media.extend_from_slice(payload);
+            write_ump_part(&mut ump, UMP_PART_MEDIA, &media);
+
+            let mut mend = Vec::new();
+            write_ump_varint(&mut mend, header_id);
+            write_ump_part(&mut ump, UMP_PART_MEDIA_END, &mend);
+            ump
+        };
+
+        let sabr1_resp0 = {
+            let mut r = Vec::new();
+            let mut fmt_id = Vec::new();
+            pb_write_varint_field(&mut fmt_id, 1, 251);
+            let mut fim = Vec::new();
+            pb_write_bytes_field(&mut fim, 2, &fmt_id);
+            pb_write_varint_field(&mut fim, 3, 40_000);
+            pb_write_varint_field(&mut fim, 4, 4);
+            write_ump_part(&mut r, UMP_PART_FORMAT_INIT_METADATA, &fim);
+
+            r.extend_from_slice(&build_ump_segment(1, 0, true, 0, 0, 0, &init_bytes));
+            r.extend_from_slice(&build_ump_segment(
+                2,
+                init_bytes.len() as u64,
+                false,
+                1,
+                0,
+                10_000,
+                &seg1_bytes,
+            ));
+            r.extend_from_slice(&build_ump_segment(
+                3,
+                (init_bytes.len() + seg1_bytes.len()) as u64,
+                false,
+                2,
+                10_000,
+                10_000,
+                &seg2_bytes,
+            ));
+            r
+        };
+
+        let sabr2_resp0 = {
+            let mut r = Vec::new();
+            r.extend_from_slice(&build_ump_segment(
+                4,
+                (init_bytes.len() + seg1_bytes.len() + seg2_bytes.len()) as u64,
+                false,
+                3,
+                20_000,
+                10_000,
+                &seg3_bytes,
+            ));
+            r.extend_from_slice(&build_ump_segment(
+                5,
+                (init_bytes.len() + seg1_bytes.len() + seg2_bytes.len() + seg3_bytes.len()) as u64,
+                false,
+                4,
+                30_000,
+                10_000,
+                &seg4_bytes,
+            ));
+            r
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        listener.set_nonblocking(true)?;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let sabr1_reqs = Arc::new(AtomicUsize::new(0));
+        let sabr1_reqs_srv = Arc::clone(&sabr1_reqs);
+        let sabr2_reqs = Arc::new(AtomicUsize::new(0));
+        let sabr2_reqs_srv = Arc::clone(&sabr2_reqs);
+        let sabr2_bodies: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+        let sabr2_bodies_srv = Arc::clone(&sabr2_bodies);
+
+        let srv = thread::spawn(move || {
+            while !stop_srv.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut conn, _)) => {
+                        let _ = conn.set_nonblocking(false);
+                        let _ = conn.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut req_buf = Vec::new();
+                        let mut tmp = [0u8; 1024];
+                        let mut header_end = None;
+                        while header_end.is_none() {
+                            match conn.read(&mut tmp) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => {
+                                    req_buf.extend_from_slice(&tmp[..n]);
+                                    if let Some(pos) =
+                                        req_buf.windows(4).position(|w| w == b"\r\n\r\n")
+                                    {
+                                        header_end = Some(pos + 4);
+                                    }
+                                }
+                            }
+                        }
+
+                        let mut path = String::new();
+                        let mut req_body = Vec::new();
+                        if let Some(h_end) = header_end {
+                            let hdr_text = String::from_utf8_lossy(&req_buf[..h_end]);
+                            if let Some(req_line) = hdr_text.lines().next()
+                                && let Some(p) = req_line.split_whitespace().nth(1)
+                            {
+                                path = p.to_owned();
+                            }
+                            let content_len = hdr_text
+                                .lines()
+                                .find_map(|line| {
+                                    let (k, v) = line.split_once(':')?;
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        v.trim().parse::<usize>().ok()
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or(0);
+                            while req_buf.len().saturating_sub(h_end) < content_len {
+                                match conn.read(&mut tmp) {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(n) => req_buf.extend_from_slice(&tmp[..n]),
+                                }
+                            }
+                            let body_end = h_end.saturating_add(content_len).min(req_buf.len());
+                            req_body = req_buf[h_end..body_end].to_vec();
+                        }
+
+                        let body: &[u8] = if path.starts_with("/sabr1") {
+                            let idx = sabr1_reqs_srv.fetch_add(1, Ordering::AcqRel);
+                            if idx == 0 {
+                                &sabr1_resp0[..]
+                            } else {
+                                &[][..]
+                            }
+                        } else if path.starts_with("/sabr2") {
+                            sabr2_bodies_srv
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .push(req_body);
+                            let idx = sabr2_reqs_srv.fetch_add(1, Ordering::AcqRel);
+                            if idx == 0 {
+                                &sabr2_resp0[..]
+                            } else {
+                                &[][..]
+                            }
+                        } else {
+                            &[][..]
+                        };
+
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.yt-ump\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = conn.write_all(header.as_bytes());
+                        let _ = conn.write_all(body);
+                        let _ = conn.flush();
+                        let _ = conn.shutdown(std::net::Shutdown::Write);
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .map_err(AudioError::Io)?;
+        let client = Client::builder()
+            .no_proxy()
+            .build()
+            .map_err(|e| AudioError::Network(e.to_string()))?;
+
+        let initial_params = SabrStreamParams {
+            abr_url: format!("http://{addr}/sabr1?sabr=1"),
+            ustreamer_config: "AQID".to_owned(),
+            po_token: Some("BAUG".to_owned()),
+            itag: 251,
+            last_modified: 1_700_000_000,
+            xtags: None,
+            duration_ms: Some(40_000),
+            client_name: 1,
+            client_version: "2.20261001.00.00".to_owned(),
+        };
+
+        let rotated_params = SabrStreamParams {
+            abr_url: format!("http://{addr}/sabr2?sabr=1"),
+            ustreamer_config: "BwgJ".to_owned(),
+            po_token: Some("CgsM".to_owned()),
+            itag: 251,
+            last_modified: 1_700_000_000,
+            xtags: None,
+            duration_ms: Some(40_000),
+            client_name: 1,
+            client_version: "2.20261001.00.01".to_owned(),
+        };
+
+        let resolver_calls = Arc::new(AtomicUsize::new(0));
+        let resolver: Arc<dyn StreamUrlResolver> = Arc::new(MockSabrResolver {
+            resolved: ResolvedStreamUrl::new_sabr(
+                rotated_params,
+                Some(total_len),
+                Some("audio/webm".to_owned()),
+            ),
+            calls: Arc::clone(&resolver_calls),
+        });
+
+        let cancel = StreamCancelToken::new(1, Arc::new(AtomicBool::new(false)));
+        let mut stream = SabrAudioStream::open_with_cancel(
+            TrackId::new("sabr-rotation-test"),
+            initial_params,
+            Some(total_len),
+            Some("audio/webm".to_owned()),
+            client,
+            rt.handle().clone(),
+            StreamConfig::default(),
+            Some(resolver),
+            cancel,
+        )?;
+
+        let mut all = Vec::new();
+        stream.read_to_end(&mut all)?;
+        assert_eq!(all, expected);
+
+        stop.store(true, Ordering::Release);
+        let _ = srv.join();
+
+        assert_eq!(resolver_calls.load(Ordering::Acquire), 1);
+        assert_eq!(sabr1_reqs.load(Ordering::Acquire), 3);
+        assert_eq!(sabr2_reqs.load(Ordering::Acquire), 1);
+        let bodies = sabr2_bodies.lock().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(extract_player_time_ms(&bodies[0]), Some(20_000));
+
         Ok(())
     }
 }
