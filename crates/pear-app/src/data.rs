@@ -109,7 +109,13 @@ impl UiDataClient {
             let downloaded = match http_client.get(&url).send().await {
                 Ok(resp) if resp.status().is_success() => match resp.bytes().await {
                     Ok(bytes) => tokio::task::spawn_blocking(move || {
-                        cover_cache.put(&url, &bytes).ok().map(|c| c.path)
+                        match cover_cache.put(&url, &bytes) {
+                            Ok(c) => Some(c.path),
+                            Err(err) => {
+                                debug!(%url, %err, "failed to decode or cache cover image");
+                                None
+                            }
+                        }
                     })
                     .await
                     .ok()

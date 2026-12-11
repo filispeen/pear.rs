@@ -616,9 +616,15 @@ impl AppShell {
                 match res {
                     Ok(results) => {
                         let cover_urls: Vec<String> = results
-                            .albums
+                            .tracks
                             .iter()
-                            .filter_map(|a| pick_thumbnail_url(&a.thumbnails, 256).map(str::to_owned))
+                            .filter_map(|t| t.best_thumbnail(120).map(|th| th.url.clone()))
+                            .chain(
+                                results
+                                    .albums
+                                    .iter()
+                                    .filter_map(|a| pick_thumbnail_url(&a.thumbnails, 256).map(str::to_owned)),
+                            )
                             .chain(
                                 results
                                     .playlists
@@ -631,7 +637,7 @@ impl AppShell {
                                     .iter()
                                     .filter_map(|a| pick_thumbnail_url(&a.thumbnails, 256).map(str::to_owned)),
                             )
-                            .take(24)
+                            .take(80)
                             .collect();
                         for url in cover_urls {
                             let _ = shell.ensure_cover(&url, cx);
@@ -763,14 +769,16 @@ impl AppShell {
                     BrowseItem::Playlist(p) => pick_thumbnail_url(&p.thumbnails, 256),
                     BrowseItem::Artist(a) => pick_thumbnail_url(&a.thumbnails, 256),
                 };
-                if let Some(url) = maybe_url {
+                if let Some(url) = maybe_url
+                    && !urls.iter().any(|existing: &String| existing == url)
+                {
                     urls.push(url.to_owned());
                 }
-                if urls.len() >= 40 {
+                if urls.len() >= 160 {
                     break;
                 }
             }
-            if urls.len() >= 40 {
+            if urls.len() >= 160 {
                 break;
             }
         }
@@ -1164,6 +1172,7 @@ impl Render for AppShell {
             .when(!self.mini_player_mode, |root| {
                 root.child(
                     h_flex()
+                        .items_stretch()
                         .flex_1()
                         .min_h_0()
                         .overflow_hidden()
@@ -1171,6 +1180,7 @@ impl Render for AppShell {
                         .child(
                             v_flex()
                                 .flex_1()
+                                .h_full()
                                 .min_w_0()
                                 .min_h_0()
                                 .overflow_hidden()

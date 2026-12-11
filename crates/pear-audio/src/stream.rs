@@ -14,6 +14,16 @@ use tracing::{debug, trace, warn};
 
 use crate::error::{AudioError, AudioResult};
 
+fn effective_stream_user_agent<'a>(url: &str, default_ua: &'a str) -> &'a str {
+    if url.contains("c=IOS") {
+        "com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X;)"
+    } else if url.contains("c=ANDROID") {
+        "com.google.android.youtube/19.29.37 (Linux; U; Android 14) gzip"
+    } else {
+        default_ua
+    }
+}
+
 /// Minimum allowed cache chunk size (4 KiB).
 const MIN_CHUNK_SIZE: usize = 4 * 1024;
 
@@ -412,11 +422,12 @@ impl HttpRangeStream {
         let range_header = format!("bytes={start_byte}-{end_byte}");
         trace!(track_id = %self.track_id, range = %range_header, "HTTP Range request");
 
+        let user_agent = effective_stream_user_agent(url, &self.config.user_agent);
         let mut response = self
             .client
             .get(url)
             .header(header::RANGE, range_header)
-            .header(header::USER_AGENT, &self.config.user_agent)
+            .header(header::USER_AGENT, user_agent)
             .timeout(self.config.request_timeout)
             .send()
             .await

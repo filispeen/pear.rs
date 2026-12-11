@@ -475,40 +475,72 @@ impl YtmProvider for RustyPipeYtmProvider {
         let id = track_id.as_str().to_owned();
         Box::pin(async move {
             const STREAM_CLIENTS: &[ClientType] = &[
-                ClientType::Tv,
                 ClientType::Ios,
                 ClientType::Android,
+                ClientType::Mobile,
                 ClientType::Desktop,
+                ClientType::Tv,
             ];
-            let player = self
-                .client
-                .query()
-                .player_from_clients(&id, STREAM_CLIENTS)
-                .await
-                .map_err(map_rp_error)?;
-            let client_type = player.client_type;
-            let candidates: Vec<StreamCandidate> = player
-                .audio_streams
-                .into_iter()
-                .map(|s| StreamCandidate {
-                    url: s.url,
-                    mime_type: s.mime,
-                    codec: format!("{:?}", s.codec),
-                    bitrate_bps: s.bitrate,
-                    content_length: Some(s.size).filter(|&n| n > 0),
-                    drm: false,
-                })
-                .collect();
-            let chosen = select_best_audio_stream(&candidates, quality)?;
-            debug!(
-                track_id = %id,
-                client = ?client_type,
-                codec = %chosen.codec,
-                bitrate_bps = chosen.bitrate_bps,
-                content_length = ?chosen.content_length,
-                "selected YouTube Music audio stream"
-            );
-            Ok(chosen)
+            let mut last_err: Option<YtmError> = None;
+            for &client_type in STREAM_CLIENTS {
+                let player = match self
+                    .client
+                    .query()
+                    .player_from_client(&id, client_type)
+                    .await
+                {
+                    Ok(player) => player,
+                    Err(err) => {
+                        debug!(
+                            track_id = %id,
+                            client = ?client_type,
+                            %err,
+                            "InnerTube client failed to resolve player, trying next client"
+                        );
+                        last_err = Some(map_rp_error(err));
+                        continue;
+                    }
+                };
+                let candidates: Vec<StreamCandidate> = player
+                    .audio_streams
+                    .into_iter()
+                    .map(|s| StreamCandidate {
+                        url: s.url,
+                        mime_type: s.mime,
+                        codec: format!("{:?}", s.codec),
+                        bitrate_bps: s.bitrate,
+                        content_length: Some(s.size).filter(|&n| n > 0),
+                        drm: false,
+                    })
+                    .collect();
+                match select_best_audio_stream(&candidates, quality) {
+                    Ok(chosen) => {
+                        let has_pot = chosen.url.contains("pot=");
+                        debug!(
+                            track_id = %id,
+                            client = ?player.client_type,
+                            codec = %chosen.codec,
+                            bitrate_bps = chosen.bitrate_bps,
+                            content_length = ?chosen.content_length,
+                            has_pot,
+                            "selected YouTube Music audio stream"
+                        );
+                        return Ok(chosen);
+                    }
+                    Err(err) => {
+                        debug!(
+                            track_id = %id,
+                            client = ?player.client_type,
+                            %err,
+                            "InnerTube client returned no playable audio streams, trying next client"
+                        );
+                        last_err = Some(err);
+                    }
+                }
+            }
+            Err(last_err.unwrap_or_else(|| {
+                YtmError::Client("no InnerTube client returned playable audio streams".to_owned())
+            }))
         })
     }
 }

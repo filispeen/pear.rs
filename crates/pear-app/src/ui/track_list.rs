@@ -474,6 +474,7 @@ pub fn render_browse_section(
     let heading = section.title.clone();
     let subtitle = section.subtitle.clone();
     v_flex()
+        .flex_shrink_0()
         .gap_3()
         .child(
             v_flex()
