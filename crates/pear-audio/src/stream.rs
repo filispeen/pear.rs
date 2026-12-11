@@ -16,6 +16,7 @@ use tokio::sync::futures::Notified;
 use tracing::{debug, trace, warn};
 
 use crate::error::{AudioError, AudioResult};
+use crate::sabr::{SabrSharedState, SabrStreamParams};
 
 fn format_error_chain(err: &dyn std::error::Error) -> String {
     let mut out = err.to_string();
@@ -154,6 +155,7 @@ pub struct ResolvedStreamUrl {
     pub url: String,
     pub content_length: Option<u64>,
     pub mime_type: Option<String>,
+    pub sabr: Option<Box<SabrStreamParams>>,
 }
 
 impl ResolvedStreamUrl {
@@ -164,6 +166,22 @@ impl ResolvedStreamUrl {
             url: url.into(),
             content_length: None,
             mime_type: None,
+            sabr: None,
+        }
+    }
+
+    /// Creates a stream descriptor backed by native SABR/UMP parameters.
+    #[must_use]
+    pub fn new_sabr(
+        sabr: SabrStreamParams,
+        content_length: Option<u64>,
+        mime_type: Option<String>,
+    ) -> Self {
+        Self {
+            url: sabr.abr_url.clone(),
+            content_length,
+            mime_type,
+            sabr: Some(Box::new(sabr)),
         }
     }
 }
@@ -287,33 +305,57 @@ impl StreamSharedState {
 /// Can be cloned and held in `AudioEngine` even after moving
 /// the stream itself into `SymphoniaDecoder`.
 #[derive(Debug, Clone)]
+enum BufferHandleInner {
+    Http(Arc<StreamSharedState>),
+    Sabr(Arc<SabrSharedState>),
+}
+
+#[derive(Debug, Clone)]
 pub struct StreamBufferHandle {
-    shared: Arc<StreamSharedState>,
+    inner: BufferHandleInner,
 }
 
 impl StreamBufferHandle {
+    pub(crate) fn from_sabr(shared: Arc<SabrSharedState>) -> Self {
+        Self {
+            inner: BufferHandleInner::Sabr(shared),
+        }
+    }
+
     /// Total audio stream size in bytes if reported by the server.
     #[must_use]
     pub fn total_len(&self) -> Option<u64> {
-        self.shared.total_len()
+        match &self.inner {
+            BufferHandleInner::Http(shared) => shared.total_len(),
+            BufferHandleInner::Sabr(shared) => shared.total_len(),
+        }
     }
 
     /// Current amount of cached data in bytes.
     #[must_use]
     pub fn cached_bytes(&self) -> usize {
-        self.shared.lock().cached_bytes
+        match &self.inner {
+            BufferHandleInner::Http(shared) => shared.lock().cached_bytes,
+            BufferHandleInner::Sabr(shared) => shared.cached_bytes(),
+        }
     }
 
     /// Detected stream MIME type (from initial metadata or `Content-Type`).
     #[must_use]
     pub fn mime_type(&self) -> Option<String> {
-        self.shared.lock().mime_type.clone()
+        match &self.inner {
+            BufferHandleInner::Http(shared) => shared.lock().mime_type.clone(),
+            BufferHandleInner::Sabr(shared) => shared.mime_type(),
+        }
     }
 
     /// Merged cached byte ranges `[start, end)`.
     #[must_use]
     pub fn buffered_byte_ranges(&self) -> Vec<(u64, u64)> {
-        self.shared.buffered_byte_ranges()
+        match &self.inner {
+            BufferHandleInner::Http(shared) => shared.buffered_byte_ranges(),
+            BufferHandleInner::Sabr(shared) => shared.buffered_byte_ranges(),
+        }
     }
 
     /// Projects cached byte ranges into `BufferedRange` (milliseconds).
@@ -329,7 +371,10 @@ impl StreamBufferHandle {
     /// Last HTTP status of an expired URL (403/410) if refresh failed.
     #[must_use]
     pub fn last_expired_status(&self) -> Option<u16> {
-        self.shared.lock().last_expired_status
+        match &self.inner {
+            BufferHandleInner::Http(shared) => shared.lock().last_expired_status,
+            BufferHandleInner::Sabr(shared) => shared.last_expired_status(),
+        }
     }
 }
 
@@ -408,7 +453,7 @@ impl HttpRangeStream {
     #[must_use]
     pub fn buffer_handle(&self) -> StreamBufferHandle {
         StreamBufferHandle {
-            shared: Arc::clone(&self.shared),
+            inner: BufferHandleInner::Http(Arc::clone(&self.shared)),
         }
     }
 
@@ -504,7 +549,7 @@ impl HttpRangeStream {
                             (base_mime(state.mime_type.as_deref()), base_mime(fresh.mime_type.as_deref())),
                             (Some(old), Some(new)) if !old.eq_ignore_ascii_case(new)
                         );
-                        if length_changed || mime_changed {
+                        if length_changed || mime_changed || fresh.sabr.is_some() {
                             return Err(AudioError::StreamFormatChanged {
                                 old_mime: state.mime_type.clone(),
                                 fresh: Box::new(fresh),
@@ -877,7 +922,7 @@ fn slice_into_chunks(start_byte: u64, data: Bytes, chunk_size: usize) -> Vec<(u6
     out
 }
 
-fn merge_byte_ranges(sorted_ranges: &[(u64, u64)]) -> Vec<(u64, u64)> {
+pub(crate) fn merge_byte_ranges(sorted_ranges: &[(u64, u64)]) -> Vec<(u64, u64)> {
     let mut merged: Vec<(u64, u64)> = Vec::new();
     for &(start, end) in sorted_ranges {
         if end <= start {
@@ -1218,6 +1263,7 @@ mod tests {
                 url: server.url("/fresh"),
                 content_length: None,
                 mime_type: Some("AUDIO/WEBM; codecs=\"opus\"".to_owned()),
+                sabr: None,
             },
             calls: Arc::clone(&calls_same),
         });
@@ -1225,6 +1271,7 @@ mod tests {
             url: server.url("/expired"),
             content_length: Some(payload.len() as u64),
             mime_type: Some("audio/webm".to_owned()),
+            sabr: None,
         };
         let stream_same = HttpRangeStream::open(
             TrackId::new("track-same-base-mime"),
@@ -1247,6 +1294,7 @@ mod tests {
                 url: server.url("/fresh-mp4"),
                 content_length: Some(payload.len() as u64),
                 mime_type: Some("audio/mp4; codecs=\"mp4a.40.2\"".to_owned()),
+                sabr: None,
             },
             calls: Arc::clone(&calls_diff),
         });
@@ -1254,6 +1302,7 @@ mod tests {
             url: server.url("/expired"),
             content_length: Some(payload.len() as u64),
             mime_type: Some("audio/webm; codecs=\"opus\"".to_owned()),
+            sabr: None,
         };
         let res_diff = HttpRangeStream::open(
             TrackId::new("track-diff-mime"),
@@ -1497,6 +1546,7 @@ mod tests {
                 url: format!("http://{addr}/flaky"),
                 content_length: Some(payload.len() as u64),
                 mime_type: Some("audio/webm".to_owned()),
+                sabr: None,
             },
             client,
             rt.handle().clone(),

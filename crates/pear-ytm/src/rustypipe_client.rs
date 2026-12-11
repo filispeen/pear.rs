@@ -442,7 +442,7 @@ impl YtmProvider for RustyPipeYtmProvider {
             Ok(Artist {
                 id: ArtistId::new(artist.id),
                 name: artist.name,
-                description: artist.description,
+                description: artist.description.map(|d| d.to_plaintext()),
                 subscribers: artist.subscriber_count.map(format_subscribers),
                 thumbnails: map_thumbnails(artist.header_image),
                 top_tracks: artist.tracks.into_iter().map(map_track_item).collect(),
@@ -598,21 +598,70 @@ impl YtmProvider for RustyPipeYtmProvider {
                         continue;
                     }
                 };
+                let abr_url = player
+                    .abr_streaming_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|u| !u.is_empty());
+                let abr_config = player
+                    .abr_ustreamer_config
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|c| !c.is_empty());
+                let (sabr_client_name, sabr_client_version) = sabr_client_info(player.client_type);
+                let player_po_token = player.po_token.clone();
+
                 let candidates: Vec<StreamCandidate> = player
                     .audio_streams
                     .into_iter()
-                    .map(|s| StreamCandidate {
-                        url: s.url,
-                        mime_type: s.mime,
-                        codec: format!("{:?}", s.codec),
-                        bitrate_bps: s.bitrate,
-                        content_length: Some(s.size).filter(|&n| n > 0),
-                        drm: false,
+                    .filter_map(|s| {
+                        let drm = s.drm_track_type.is_some() || !s.drm_systems.is_empty();
+                        let direct_url = s
+                            .url
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|u| !u.is_empty())
+                            .map(str::to_owned);
+                        if let Some(url) = direct_url {
+                            Some(StreamCandidate {
+                                url,
+                                mime_type: s.mime,
+                                codec: format!("{:?}", s.codec),
+                                bitrate_bps: s.bitrate,
+                                content_length: Some(s.size).filter(|&n| n > 0),
+                                drm,
+                                sabr: None,
+                            })
+                        } else if let (Some(abr_url), Some(abr_config)) = (abr_url, abr_config) {
+                            Some(StreamCandidate {
+                                url: String::new(),
+                                mime_type: s.mime,
+                                codec: format!("{:?}", s.codec),
+                                bitrate_bps: s.bitrate,
+                                content_length: Some(s.size).filter(|&n| n > 0),
+                                drm,
+                                sabr: Some(pear_audio::SabrStreamParams {
+                                    abr_url: abr_url.to_owned(),
+                                    ustreamer_config: abr_config.to_owned(),
+                                    po_token: player_po_token.clone(),
+                                    itag: s.itag,
+                                    last_modified: s.last_modified.unwrap_or(0),
+                                    xtags: s.xtags,
+                                    duration_ms: s.duration_ms.map(u64::from),
+                                    client_name: sabr_client_name,
+                                    client_version: sabr_client_version.to_owned(),
+                                }),
+                            })
+                        } else {
+                            None
+                        }
                     })
                     .collect();
                 match select_best_audio_stream(&candidates, quality) {
                     Ok(chosen) => {
-                        let has_pot = chosen.url.contains("pot=");
+                        let has_pot = chosen.url.contains("pot=")
+                            || chosen.sabr.as_ref().is_some_and(|s| s.po_token.is_some());
+                        let is_sabr = chosen.sabr.is_some();
                         let exceeds_unauthenticated_limit =
                             chosen.content_length.is_none_or(|len| len > 1_000_000);
                         if has_pot || !exceeds_unauthenticated_limit {
@@ -623,6 +672,7 @@ impl YtmProvider for RustyPipeYtmProvider {
                                 bitrate_bps = chosen.bitrate_bps,
                                 content_length = ?chosen.content_length,
                                 has_pot,
+                                is_sabr,
                                 "selected YouTube Music audio stream"
                             );
                             return Ok(chosen);
@@ -665,6 +715,7 @@ impl YtmProvider for RustyPipeYtmProvider {
                             bitrate_bps = chosen.bitrate_bps,
                             content_length = ?chosen.content_length,
                             has_pot,
+                            is_sabr,
                             "selected YouTube Music audio stream"
                         );
                         return Ok(chosen);
@@ -1066,6 +1117,17 @@ async fn resolve_progressive_innertube_stream(
     None
 }
 
+fn sabr_client_info(client: ClientType) -> (i32, &'static str) {
+    match client {
+        ClientType::Desktop => (1, "2.20261001.00.00"),
+        ClientType::Mobile => (2, "2.20261001.00.00"),
+        ClientType::Tv => (7, "7.20261001.00.00"),
+        ClientType::Android => (3, "20.10.38"),
+        ClientType::Ios => (5, "20.10.4"),
+        _ => (1, "2.20261001.00.00"),
+    }
+}
+
 fn extract_progressive_audio_stream(body: &serde_json::Value) -> Option<ResolvedAudioStream> {
     let formats = body.pointer("/streamingData/formats")?.as_array()?;
     let chosen = formats
@@ -1108,6 +1170,7 @@ fn extract_progressive_audio_stream(body: &serde_json::Value) -> Option<Resolved
         bitrate_bps,
         content_length,
         is_opus: false,
+        sabr: None,
     })
 }
 

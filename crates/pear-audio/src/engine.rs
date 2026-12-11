@@ -14,6 +14,7 @@ use crate::decoder::{DecodeHint, SymphoniaDecoder};
 use crate::dsp::{CrossfadeConfig, DspCommand, DspPipeline, SpectrumAnalyzer};
 use crate::error::{AudioError, AudioResult};
 use crate::output::{AudioSink, CpalAudioOutput, OutputFormat};
+use crate::sabr::SabrAudioStream;
 use crate::stream::{
     HttpRangeStream, ResolvedStreamUrl, StreamBufferHandle, StreamCancelToken, StreamConfig,
     StreamUrlResolver,
@@ -123,6 +124,7 @@ pub enum AudioEngineEvent {
     Error(String),
 }
 
+#[allow(clippy::large_enum_variant)]
 enum EngineCommand {
     LoadAndPlay {
         source: AudioSource,
@@ -739,6 +741,44 @@ impl ActiveTrack {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn open_network_stream(
+    track_id: TrackId,
+    resolved: ResolvedStreamUrl,
+    http_client: Client,
+    runtime: Handle,
+    stream_config: StreamConfig,
+    resolver: Option<Arc<dyn StreamUrlResolver>>,
+    cancel_token: StreamCancelToken,
+) -> AudioResult<(Box<dyn MediaSource>, StreamBufferHandle)> {
+    if let Some(params) = resolved.sabr {
+        let stream = SabrAudioStream::open_with_cancel(
+            track_id,
+            *params,
+            resolved.content_length,
+            resolved.mime_type,
+            http_client,
+            runtime,
+            stream_config,
+            cancel_token,
+        )?;
+        let handle = stream.buffer_handle();
+        Ok((Box::new(stream), handle))
+    } else {
+        let stream = HttpRangeStream::open_with_cancel(
+            track_id,
+            resolved,
+            http_client,
+            runtime,
+            stream_config,
+            resolver,
+            cancel_token,
+        )?;
+        let handle = stream.buffer_handle();
+        Ok((Box::new(stream), handle))
+    }
+}
+
 fn open_track_blocking(
     source: AudioSource,
     track_id: Option<TrackId>,
@@ -758,7 +798,7 @@ fn open_track_blocking(
             mut hint,
             resolver,
         } => {
-            let stream = HttpRangeStream::open_with_cancel(
+            let (media_source, handle) = open_network_stream(
                 stream_track_id.clone(),
                 resolved,
                 http_client.clone(),
@@ -767,11 +807,10 @@ fn open_track_blocking(
                 resolver.clone(),
                 cancel_token.clone(),
             )?;
-            let handle = stream.buffer_handle();
             if hint.mime_type.is_none() {
                 hint.mime_type = handle.mime_type();
             }
-            let dec = SymphoniaDecoder::open(Box::new(stream), &hint)?;
+            let dec = SymphoniaDecoder::open(media_source, &hint)?;
             let reopen_info = ReopenableSource {
                 track_id: stream_track_id.clone(),
                 resolver,
@@ -1167,7 +1206,7 @@ impl EngineWorker {
             extension: None,
             mime_type: fresh.mime_type.clone(),
         };
-        let stream = match HttpRangeStream::open_with_cancel(
+        let (media_source, handle) = match open_network_stream(
             stream_track_id.clone(),
             fresh,
             self.http_client.clone(),
@@ -1176,7 +1215,7 @@ impl EngineWorker {
             resolver.clone(),
             cancel_token.clone(),
         ) {
-            Ok(s) => s,
+            Ok(pair) => pair,
             Err(AudioError::Cancelled) => {
                 debug!("stream reopen cancelled");
                 return;
@@ -1186,11 +1225,10 @@ impl EngineWorker {
                 return;
             }
         };
-        let handle = stream.buffer_handle();
         if hint.mime_type.is_none() {
             hint.mime_type = handle.mime_type();
         }
-        let mut decoder = match SymphoniaDecoder::open(Box::new(stream), &hint) {
+        let mut decoder = match SymphoniaDecoder::open(media_source, &hint) {
             Ok(d) => d,
             Err(AudioError::Cancelled) => {
                 debug!("decoder reopen cancelled");
@@ -2182,6 +2220,7 @@ mod tests {
             url: format!("http://{addr}/fresh.wav"),
             content_length: Some(wav.len() as u64),
             mime_type: Some("audio/wav".to_owned()),
+            sabr: None,
         };
         worker.reopen_primary_with_fresh(fresh.clone(), 500, true);
 

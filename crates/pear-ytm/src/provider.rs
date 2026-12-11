@@ -188,6 +188,7 @@ mod tests {
                     bitrate_bps: 160_000,
                     content_length: Some(4_096_000),
                     is_opus: true,
+                    sabr: None,
                 })
             })
         }

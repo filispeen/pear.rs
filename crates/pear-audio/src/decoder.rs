@@ -651,6 +651,7 @@ mod tests {
                         url,
                         content_length: None,
                         mime_type: Some("audio/mp4; codecs=\"mp4a.40.2\"".to_owned()),
+                        sabr: None,
                     })
                 })
             }
@@ -672,6 +673,7 @@ mod tests {
                 url: format!("http://{addr}/track.wav"),
                 content_length: None,
                 mime_type: Some("audio/wav".to_owned()),
+                sabr: None,
             },
             client,
             rt.handle().clone(),

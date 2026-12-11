@@ -1,4 +1,4 @@
-use pear_audio::ResolvedStreamUrl;
+use pear_audio::{ResolvedStreamUrl, SabrStreamParams};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{YtmError, YtmResult};
@@ -40,6 +40,7 @@ pub struct StreamCandidate {
     pub bitrate_bps: u32,
     pub content_length: Option<u64>,
     pub drm: bool,
+    pub sabr: Option<SabrStreamParams>,
 }
 
 impl StreamCandidate {
@@ -59,7 +60,7 @@ impl StreamCandidate {
 
     #[must_use]
     pub fn is_supported(&self) -> bool {
-        !self.drm && !self.url.trim().is_empty() && (self.is_opus() || self.is_aac())
+        !self.drm && (!self.url.trim().is_empty() || self.sabr.is_some()) && (self.is_opus() || self.is_aac())
     }
 }
 
@@ -72,16 +73,23 @@ pub struct ResolvedAudioStream {
     pub bitrate_bps: u32,
     pub content_length: Option<u64>,
     pub is_opus: bool,
+    #[serde(default)]
+    pub sabr: Option<Box<SabrStreamParams>>,
 }
 
 impl ResolvedAudioStream {
-    /// Converts the result into `pear_audio::ResolvedStreamUrl` for `HttpRangeStream`.
+    /// Converts the result into `pear_audio::ResolvedStreamUrl` for `HttpRangeStream` or `SabrAudioStream`.
     #[must_use]
     pub fn into_audio_resolved(self) -> ResolvedStreamUrl {
-        ResolvedStreamUrl {
-            url: self.url,
-            content_length: self.content_length,
-            mime_type: Some(self.mime_type),
+        if let Some(sabr) = self.sabr {
+            ResolvedStreamUrl::new_sabr(*sabr, self.content_length, Some(self.mime_type))
+        } else {
+            ResolvedStreamUrl {
+                url: self.url,
+                content_length: self.content_length,
+                mime_type: Some(self.mime_type),
+                sabr: None,
+            }
         }
     }
 }
@@ -99,7 +107,7 @@ pub fn select_best_audio_stream(
     let pool: Vec<&StreamCandidate> = if supported.is_empty() {
         candidates
             .iter()
-            .filter(|c| !c.drm && !c.url.trim().is_empty())
+            .filter(|c| !c.drm && (!c.url.trim().is_empty() || c.sabr.is_some()))
             .collect()
     } else {
         supported
@@ -139,6 +147,7 @@ pub fn select_best_audio_stream(
         bitrate_bps: chosen.bitrate_bps,
         content_length: chosen.content_length,
         is_opus: chosen.is_opus(),
+        sabr: chosen.sabr.clone().map(Box::new),
     })
 }
 
@@ -165,6 +174,7 @@ mod tests {
                 bitrate_bps: 52_000,
                 content_length: Some(1_000_000),
                 drm: false,
+                sabr: None,
             },
             StreamCandidate {
                 url: "https://cdn/aac-128".to_owned(),
@@ -173,6 +183,7 @@ mod tests {
                 bitrate_bps: 128_000,
                 content_length: Some(2_500_000),
                 drm: false,
+                sabr: None,
             },
             StreamCandidate {
                 url: "https://cdn/opus-128".to_owned(),
@@ -181,6 +192,7 @@ mod tests {
                 bitrate_bps: 128_000,
                 content_length: Some(2_400_000),
                 drm: false,
+                sabr: None,
             },
             StreamCandidate {
                 url: "https://cdn/opus-160".to_owned(),
@@ -189,6 +201,7 @@ mod tests {
                 bitrate_bps: 160_000,
                 content_length: Some(3_200_000),
                 drm: false,
+                sabr: None,
             },
             StreamCandidate {
                 url: "https://cdn/drm-256".to_owned(),
@@ -197,6 +210,7 @@ mod tests {
                 bitrate_bps: 256_000,
                 content_length: Some(5_000_000),
                 drm: true,
+                sabr: None,
             },
         ]
     }
@@ -232,6 +246,7 @@ mod tests {
             bitrate_bps: 160_000,
             content_length: None,
             drm: true,
+            sabr: None,
         }];
         assert!(matches!(
             select_best_audio_stream(&drm_only, AudioQuality::Best),
@@ -241,5 +256,53 @@ mod tests {
             select_best_audio_stream(&[], AudioQuality::High),
             Err(YtmError::NoAudioStream)
         ));
+    }
+
+    #[test]
+    fn selects_sabr_only_opus_candidate_and_converts_to_sabr_resolved_url() -> YtmResult<()> {
+        let sabr_params = SabrStreamParams {
+            abr_url: "https://rr1.googlevideo.com/videoplayback?sabr=1".to_owned(),
+            ustreamer_config: "AQID".to_owned(),
+            po_token: Some("BAUG".to_owned()),
+            itag: 251,
+            last_modified: 1_700_000_000,
+            xtags: None,
+            duration_ms: Some(180_000),
+            client_name: 1,
+            client_version: "2.20261001.00.00".to_owned(),
+        };
+        let candidates = vec![
+            StreamCandidate {
+                url: String::new(),
+                mime_type: "audio/mp4".to_owned(),
+                codec: "mp4a.40.2".to_owned(),
+                bitrate_bps: 128_000,
+                content_length: Some(2_500_000),
+                drm: false,
+                sabr: Some(SabrStreamParams {
+                    itag: 140,
+                    ..sabr_params.clone()
+                }),
+            },
+            StreamCandidate {
+                url: String::new(),
+                mime_type: "audio/webm".to_owned(),
+                codec: "opus".to_owned(),
+                bitrate_bps: 160_000,
+                content_length: Some(3_200_000),
+                drm: false,
+                sabr: Some(sabr_params.clone()),
+            },
+        ];
+
+        let chosen = select_best_audio_stream(&candidates, AudioQuality::High)?;
+        assert!(chosen.is_opus);
+        assert_eq!(chosen.sabr.as_deref(), Some(&sabr_params));
+        let resolved = chosen.into_audio_resolved();
+        assert_eq!(resolved.url, sabr_params.abr_url);
+        assert_eq!(resolved.sabr.as_deref(), Some(&sabr_params));
+        assert_eq!(resolved.mime_type.as_deref(), Some("audio/webm"));
+        assert_eq!(resolved.content_length, Some(3_200_000));
+        Ok(())
     }
 }
