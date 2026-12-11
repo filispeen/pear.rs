@@ -24,6 +24,7 @@ use crate::stream_select::{
 #[derive(Clone)]
 pub struct RustyPipeYtmProvider {
     client: RustyPipe,
+    http: reqwest::Client,
 }
 
 impl RustyPipeYtmProvider {
@@ -32,6 +33,7 @@ impl RustyPipeYtmProvider {
     pub fn new() -> Self {
         Self {
             client: RustyPipe::new(),
+            http: reqwest::Client::new(),
         }
     }
 
@@ -41,7 +43,10 @@ impl RustyPipeYtmProvider {
             .storage_dir(storage_dir.as_ref())
             .build()
             .map_err(|err| YtmError::Client(err.to_string()))?;
-        Ok(Self { client })
+        Ok(Self {
+            client,
+            http: reqwest::Client::new(),
+        })
     }
 
     /// Returns the inner `RustyPipe` instance for syncing authentication sessions.
@@ -270,6 +275,19 @@ impl YtmProvider for RustyPipeYtmProvider {
                 .music_album(&album_id)
                 .await
                 .map_err(map_rp_error)?;
+            let album_thumbnails = map_thumbnails(album.cover);
+            let tracks = album
+                .tracks
+                .into_iter()
+                .map(|t| {
+                    let has_own_cover = !t.cover.is_empty();
+                    let mut mapped = map_track_item(t);
+                    if !has_own_cover && !album_thumbnails.is_empty() {
+                        mapped.thumbnails.clone_from(&album_thumbnails);
+                    }
+                    mapped
+                })
+                .collect();
             Ok(Album {
                 id: AlbumId::new(album.id),
                 title: album.name,
@@ -277,8 +295,8 @@ impl YtmProvider for RustyPipeYtmProvider {
                 year: album.year,
                 album_type: map_album_type(album.album_type),
                 description: album.description.map(|d| d.to_plaintext()),
-                thumbnails: map_thumbnails(album.cover),
-                tracks: album.tracks.into_iter().map(map_track_item).collect(),
+                thumbnails: album_thumbnails,
+                tracks,
                 audio_playlist_id: album.playlist_id.map(PlaylistId::new),
             })
         })
@@ -516,6 +534,29 @@ impl YtmProvider for RustyPipeYtmProvider {
                 match select_best_audio_stream(&candidates, quality) {
                     Ok(chosen) => {
                         let has_pot = chosen.url.contains("pot=");
+                        let exceeds_unauthenticated_limit =
+                            chosen.content_length.is_none_or(|len| len > 1_000_000);
+                        if !has_pot && exceeds_unauthenticated_limit {
+                            debug!(
+                                track_id = %id,
+                                client = ?player.client_type,
+                                content_length = ?chosen.content_length,
+                                "adaptive stream lacks PO token above 1 MiB limit, trying progressive format 18"
+                            );
+                            if let Some((progressive, prog_client)) =
+                                resolve_progressive_innertube_stream(&self.http, &id).await
+                            {
+                                debug!(
+                                    track_id = %id,
+                                    client = prog_client,
+                                    codec = %progressive.codec,
+                                    bitrate_bps = progressive.bitrate_bps,
+                                    content_length = ?progressive.content_length,
+                                    "selected progressive YouTube audio stream"
+                                );
+                                return Ok(progressive);
+                            }
+                        }
                         debug!(
                             track_id = %id,
                             client = ?player.client_type,
@@ -537,6 +578,19 @@ impl YtmProvider for RustyPipeYtmProvider {
                         last_err = Some(err);
                     }
                 }
+            }
+            if let Some((progressive, prog_client)) =
+                resolve_progressive_innertube_stream(&self.http, &id).await
+            {
+                debug!(
+                    track_id = %id,
+                    client = prog_client,
+                    codec = %progressive.codec,
+                    bitrate_bps = progressive.bitrate_bps,
+                    content_length = ?progressive.content_length,
+                    "selected progressive YouTube audio stream after rustypipe fallback"
+                );
+                return Ok(progressive);
             }
             Err(last_err.unwrap_or_else(|| {
                 YtmError::Client("no InnerTube client returned playable audio streams".to_owned())
@@ -570,13 +624,21 @@ fn map_album_type(kind: rp::AlbumType) -> AlbumType {
 }
 
 fn map_track_item(item: rp::TrackItem) -> Track {
+    let mut thumbnails = map_thumbnails(item.cover);
+    if thumbnails.is_empty() && !item.id.trim().is_empty() {
+        thumbnails.push(Thumbnail::new(
+            format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", item.id),
+            Some(480),
+            Some(360),
+        ));
+    }
     Track {
         id: TrackId::new(item.id),
         title: item.name,
         artists: item.artists.into_iter().map(map_artist_ref).collect(),
         album: item.album.map(|a| AlbumRef::new(Some(AlbumId::new(a.id)), a.name)),
         duration_ms: item.duration.map(|s| u64::from(s).saturating_mul(1_000)),
-        thumbnails: map_thumbnails(item.cover),
+        thumbnails,
         is_explicit: false,
         is_available: true,
         like_status: LikeStatus::Indifferent,
@@ -677,5 +739,241 @@ fn format_subscribers(count: u64) -> String {
         format!("{:.1}K subscribers", (count as f64) / 1_000.0)
     } else {
         format!("{count} subscribers")
+    }
+}
+
+const INNERTUBE_PLAYER_URL: &str = "https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false";
+
+async fn resolve_progressive_innertube_stream(
+    http: &reqwest::Client,
+    video_id: &str,
+) -> Option<(ResolvedAudioStream, &'static str)> {
+    let clients: [(&'static str, &'static str, serde_json::Value); 4] = [
+        (
+            "ANDROID",
+            "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip",
+            serde_json::json!({
+                "videoId": video_id,
+                "context": {
+                    "client": {
+                        "clientName": "ANDROID",
+                        "clientVersion": "20.10.38",
+                        "osName": "Android",
+                        "osVersion": "14",
+                        "androidSdkVersion": 30,
+                        "hl": "en",
+                        "gl": "US"
+                    }
+                },
+                "racyCheckOk": true,
+                "contentCheckOk": true
+            }),
+        ),
+        (
+            "ANDROID_21",
+            "com.google.android.youtube/21.26.364 (Linux; U; Android 15) gzip",
+            serde_json::json!({
+                "videoId": video_id,
+                "context": {
+                    "client": {
+                        "clientName": "ANDROID",
+                        "clientVersion": "21.26.364",
+                        "osName": "Android",
+                        "osVersion": "15",
+                        "androidSdkVersion": 35,
+                        "hl": "en",
+                        "gl": "US"
+                    }
+                },
+                "racyCheckOk": true,
+                "contentCheckOk": true
+            }),
+        ),
+        (
+            "ANDROID_VR",
+            "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+            serde_json::json!({
+                "videoId": video_id,
+                "context": {
+                    "client": {
+                        "clientName": "ANDROID_VR",
+                        "clientVersion": "1.65.10",
+                        "deviceMake": "Oculus",
+                        "deviceModel": "Quest 3",
+                        "osName": "Android",
+                        "osVersion": "12L",
+                        "androidSdkVersion": 32,
+                        "hl": "en",
+                        "gl": "US"
+                    }
+                },
+                "racyCheckOk": true,
+                "contentCheckOk": true
+            }),
+        ),
+        (
+            "IOS",
+            "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+            serde_json::json!({
+                "videoId": video_id,
+                "context": {
+                    "client": {
+                        "clientName": "IOS",
+                        "clientVersion": "20.10.4",
+                        "hl": "en",
+                        "gl": "US"
+                    }
+                },
+                "racyCheckOk": true,
+                "contentCheckOk": true
+            }),
+        ),
+    ];
+
+    for (client_name, user_agent, payload) in clients {
+        let resp = match http
+            .post(INNERTUBE_PLAYER_URL)
+            .header(reqwest::header::USER_AGENT, user_agent)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .json(&payload)
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => resp,
+            Ok(resp) => {
+                debug!(
+                    track_id = video_id,
+                    client = client_name,
+                    status = %resp.status(),
+                    "progressive InnerTube player request returned non-success status"
+                );
+                continue;
+            }
+            Err(err) => {
+                debug!(
+                    track_id = video_id,
+                    client = client_name,
+                    %err,
+                    "progressive InnerTube player request failed"
+                );
+                continue;
+            }
+        };
+
+        let body: serde_json::Value = match resp.json().await {
+            Ok(v) => v,
+            Err(err) => {
+                debug!(
+                    track_id = video_id,
+                    client = client_name,
+                    %err,
+                    "failed to parse progressive InnerTube player JSON"
+                );
+                continue;
+            }
+        };
+
+        if let Some(stream) = extract_progressive_audio_stream(&body) {
+            return Some((stream, client_name));
+        }
+        let playability = body
+            .pointer("/playabilityStatus/status")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("unknown");
+        let formats_count = body
+            .pointer("/streamingData/formats")
+            .and_then(serde_json::Value::as_array)
+            .map_or(0, Vec::len);
+        let adaptive_count = body
+            .pointer("/streamingData/adaptiveFormats")
+            .and_then(serde_json::Value::as_array)
+            .map_or(0, Vec::len);
+        debug!(
+            track_id = video_id,
+            client = client_name,
+            playability,
+            formats_count,
+            adaptive_count,
+            "progressive InnerTube player returned no direct format 18 stream"
+        );
+    }
+
+    None
+}
+
+fn extract_progressive_audio_stream(body: &serde_json::Value) -> Option<ResolvedAudioStream> {
+    let formats = body.pointer("/streamingData/formats")?.as_array()?;
+    let chosen = formats
+        .iter()
+        .find(|f| {
+            f.get("itag").and_then(serde_json::Value::as_u64) == Some(18)
+                && f.get("url").and_then(serde_json::Value::as_str).is_some()
+        })
+        .or_else(|| {
+            formats.iter().find(|f| {
+                let has_url = f.get("url").and_then(serde_json::Value::as_str).is_some();
+                let is_mp4 = f
+                    .get("mimeType")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|m| m.starts_with("video/mp4") || m.starts_with("audio/mp4"));
+                has_url && is_mp4
+            })
+        })?;
+
+    let url = chosen.get("url")?.as_str()?.to_owned();
+    let content_length = chosen
+        .get("contentLength")
+        .and_then(|v| {
+            v.as_str()
+                .and_then(|s| s.parse::<u64>().ok())
+                .or_else(|| v.as_u64())
+        })
+        .filter(|&n| n > 0);
+    let bitrate_bps = chosen
+        .get("averageBitrate")
+        .or_else(|| chosen.get("bitrate"))
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|b| u32::try_from(b).ok())
+        .unwrap_or(128_000);
+
+    Some(ResolvedAudioStream {
+        url,
+        mime_type: "audio/mp4".to_owned(),
+        codec: "Aac".to_owned(),
+        bitrate_bps,
+        content_length,
+        is_opus: false,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_progressive_audio_stream_picks_itag_18_direct_url() {
+        let payload = serde_json::json!({
+            "playabilityStatus": { "status": "OK" },
+            "streamingData": {
+                "formats": [
+                    {
+                        "itag": 18,
+                        "url": "https://rr5---sn-test.googlevideo.com/videoplayback?itag=18&c=ANDROID_VR",
+                        "mimeType": "video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"",
+                        "bitrate": 524288,
+                        "contentLength": "12345678"
+                    }
+                ]
+            }
+        });
+        let stream = extract_progressive_audio_stream(&payload);
+        assert!(stream.is_some());
+        if let Some(s) = stream {
+            assert_eq!(s.mime_type, "audio/mp4");
+            assert_eq!(s.codec, "Aac");
+            assert_eq!(s.content_length, Some(12_345_678));
+            assert!(!s.is_opus);
+            assert!(s.url.contains("itag=18"));
+        }
     }
 }

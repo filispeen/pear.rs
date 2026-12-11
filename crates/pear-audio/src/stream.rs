@@ -14,11 +14,24 @@ use tracing::{debug, trace, warn};
 
 use crate::error::{AudioError, AudioResult};
 
+fn format_error_chain(err: &dyn std::error::Error) -> String {
+    let mut out = err.to_string();
+    let mut source = err.source();
+    while let Some(cause) = source {
+        out.push_str(": ");
+        out.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    out
+}
+
 fn effective_stream_user_agent<'a>(url: &str, default_ua: &'a str) -> &'a str {
-    if url.contains("c=IOS") {
-        "com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X;)"
+    if url.contains("c=ANDROID_VR") {
+        "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
+    } else if url.contains("c=IOS") {
+        "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
     } else if url.contains("c=ANDROID") {
-        "com.google.android.youtube/19.29.37 (Linux; U; Android 14) gzip"
+        "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip"
     } else {
         default_ua
     }
@@ -431,7 +444,7 @@ impl HttpRangeStream {
             .timeout(self.config.request_timeout)
             .send()
             .await
-            .map_err(|err| AudioError::Network(err.to_string()))?;
+            .map_err(|err| AudioError::Network(format_error_chain(&err)))?;
 
         let status = response.status();
         if matches!(status, StatusCode::FORBIDDEN | StatusCode::GONE) {
