@@ -74,6 +74,7 @@ pub fn bootstrap_production(bus: &EventBus, handle: &Handle) -> anyhow::Result<A
         .context("failed to build HTTP client")?;
 
     let rp_cache_dir = paths.cache_dir.join("rustypipe");
+    let _ = std::fs::create_dir_all(&rp_cache_dir);
     let provider_impl = match RustyPipeYtmProvider::with_storage_dir(&rp_cache_dir) {
         Ok(client) => client,
         Err(err) => {

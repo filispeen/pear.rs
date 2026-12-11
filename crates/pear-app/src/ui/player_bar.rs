@@ -4,7 +4,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, IconName, Selectable as _, Sizable as _, h_flex, v_flex,
 };
-use gpui_kit::{Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Role, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, div, px};
+use gpui_kit::{AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Role, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, div, px};
 use pear_core::{AppCommand, LikeStatus, PlaybackStatus, RepeatMode, format_duration};
 use pear_plugins::{format_playback_speed, next_playback_speed, step_volume};
 use serde_json::json;
@@ -13,7 +13,8 @@ use crate::app::{AppShell, RightPanelTab};
 use crate::ui::{seek_bar, track_list};
 
 /// Bottom player bar with metadata, transport controls, timeline, volume, and right-panel toggles.
-pub fn render_player_bar(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoElement {
+#[inline(never)]
+pub fn render_player_bar(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElement {
     let snap = &shell.snapshot;
     let has_track = snap.current_track.is_some();
     let title = snap
@@ -470,4 +471,5 @@ pub fn render_player_bar(shell: &AppShell, cx: &mut Context<AppShell>) -> impl I
                         })),
                 )
         })
+        .into_any_element()
 }

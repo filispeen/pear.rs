@@ -5,7 +5,7 @@ use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, h_flex, v_flex,
 };
 use gpui_kit::{
-    Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
+    AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, div, px, uniform_list,
 };
 use pear_core::AppCommand;
@@ -15,7 +15,8 @@ use crate::app::{AppShell, RightPanelTab};
 use crate::ui::track_list;
 
 /// Right drawer panel with Queue, Lyrics, and Related tabs.
-pub fn render_right_panel(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoElement {
+#[inline(never)]
+pub fn render_right_panel(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElement {
     let active_tab = shell.right_panel_tab;
 
     v_flex()
@@ -76,6 +77,7 @@ pub fn render_right_panel(shell: &AppShell, cx: &mut Context<AppShell>) -> impl 
             RightPanelTab::Lyrics => render_lyrics_tab(shell, cx).into_any_element(),
             RightPanelTab::Related => render_related_tab(cx).into_any_element(),
         })
+        .into_any_element()
 }
 
 fn render_queue_tab(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoElement {

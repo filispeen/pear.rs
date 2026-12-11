@@ -1,6 +1,6 @@
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme as _, IconName, Selectable as _, Sizable as _, v_flex};
-use gpui_kit::{Context, InteractiveElement as _, IntoElement, ParentElement as _, Role, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, div, px};
+use gpui_kit::{AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _, Role, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, div, px};
 
 use crate::app::AppShell;
 use crate::router::Route;
@@ -85,7 +85,8 @@ fn render_nav_button(
 }
 
 /// Navigation sidebar supporting Compact Sidebar mode.
-pub fn render_sidebar(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoElement {
+#[inline(never)]
+pub fn render_sidebar(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElement {
     let compact = shell.compact_sidebar;
     let current = shell.history.current();
     let width = if compact { px(64.0) } else { px(220.0) };
@@ -120,4 +121,5 @@ pub fn render_sidebar(shell: &AppShell, cx: &mut Context<AppShell>) -> impl Into
                     render_nav_button(item, active, compact, cx)
                 })),
         )
+        .into_any_element()
 }

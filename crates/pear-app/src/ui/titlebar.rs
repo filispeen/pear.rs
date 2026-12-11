@@ -3,7 +3,7 @@ use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, TitleBar, h_flex,
 };
 use gpui_kit::{
-    Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
+    AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
     Role, StatefulInteractiveElement as _, Styled as _, div, px,
 };
 
@@ -11,7 +11,8 @@ use crate::app::AppShell;
 use crate::theme;
 
 /// Custom titlebar with browser-style Back/Forward navigation, Command Palette trigger, and theme toggle.
-pub fn render_titlebar(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoElement {
+#[inline(never)]
+pub fn render_titlebar(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElement {
     let can_back = shell.history.can_go_back();
     let can_forward = shell.history.can_go_forward();
     let is_dark = cx.theme().mode.is_dark();
@@ -146,4 +147,5 @@ pub fn render_titlebar(shell: &AppShell, cx: &mut Context<AppShell>) -> impl Int
                 ),
             ),
     )
+    .into_any_element()
 }
