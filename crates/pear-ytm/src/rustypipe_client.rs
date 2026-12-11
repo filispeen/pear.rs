@@ -6,7 +6,7 @@ use pear_core::{
     BrowseItem, BrowseSection, LikeStatus, Playlist, PlaylistId, PlaylistSummary, SearchFilter,
     SearchResults, Thumbnail, Track, TrackId,
 };
-use rustypipe::client::RustyPipe;
+use rustypipe::client::{ClientType, RustyPipe};
 use rustypipe::model as rp;
 use rustypipe::model::richtext::ToPlaintext as _;
 use rustypipe::param::Country;
@@ -474,12 +474,19 @@ impl YtmProvider for RustyPipeYtmProvider {
     ) -> YtmFuture<'a, ResolvedAudioStream> {
         let id = track_id.as_str().to_owned();
         Box::pin(async move {
+            const STREAM_CLIENTS: &[ClientType] = &[
+                ClientType::Tv,
+                ClientType::Ios,
+                ClientType::Android,
+                ClientType::Desktop,
+            ];
             let player = self
                 .client
                 .query()
-                .player(&id)
+                .player_from_clients(&id, STREAM_CLIENTS)
                 .await
                 .map_err(map_rp_error)?;
+            let client_type = player.client_type;
             let candidates: Vec<StreamCandidate> = player
                 .audio_streams
                 .into_iter()
@@ -495,8 +502,10 @@ impl YtmProvider for RustyPipeYtmProvider {
             let chosen = select_best_audio_stream(&candidates, quality)?;
             debug!(
                 track_id = %id,
+                client = ?client_type,
                 codec = %chosen.codec,
                 bitrate_bps = chosen.bitrate_bps,
+                content_length = ?chosen.content_length,
                 "selected YouTube Music audio stream"
             );
             Ok(chosen)

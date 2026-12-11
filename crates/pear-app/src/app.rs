@@ -1100,7 +1100,7 @@ impl Focusable for AppShell {
 }
 
 impl Render for AppShell {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         v_flex()
             .relative()
             .size_full()
@@ -1157,7 +1157,7 @@ impl Render for AppShell {
             }))
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
-            .child(ui::titlebar::render_titlebar(self, cx))
+            .child(ui::titlebar::render_titlebar(self, window, cx))
             .when(self.mini_player_mode, |root| {
                 root.child(ui::mini_player::render_compact_mini_player(self, cx))
             })
