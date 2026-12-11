@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -14,6 +14,7 @@ use tokio::runtime::Handle;
 use tracing::debug;
 
 const LOCAL_HISTORY_LIMIT: usize = 200;
+const DEFAULT_COVER_INDEX_CAPACITY: usize = 512;
 
 /// Combined Explore feed sections and mood/genre categories.
 pub type ExploreData = (Vec<BrowseSection>, Vec<MoodCategory>);
@@ -336,16 +337,33 @@ enum CoverState {
     Failed,
 }
 
-/// Deduplicated in-memory index of cached cover-art file paths for GPUI rendering.
-#[derive(Debug, Default)]
+/// Bounded, deduplicated in-memory index of cached cover-art file paths for GPUI rendering.
+#[derive(Debug)]
 pub struct CoverArtCache {
     entries: HashMap<String, CoverState>,
+    order: VecDeque<String>,
+    max_entries: usize,
+}
+
+impl Default for CoverArtCache {
+    fn default() -> Self {
+        Self::with_capacity(DEFAULT_COVER_INDEX_CAPACITY)
+    }
 }
 
 impl CoverArtCache {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    #[must_use]
+    pub fn with_capacity(max_entries: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            max_entries: max_entries.max(1),
+        }
     }
 
     /// Returns the local PNG path if the cover art has already been loaded.
@@ -364,7 +382,10 @@ impl CoverArtCache {
         if url.trim().is_empty() || self.entries.contains_key(url) {
             return false;
         }
-        self.entries.insert(url.to_owned(), CoverState::Loading);
+        let owned = url.to_owned();
+        self.entries.insert(owned.clone(), CoverState::Loading);
+        self.order.push_back(owned);
+        self.evict_if_needed();
         true
     }
 
@@ -374,7 +395,20 @@ impl CoverArtCache {
             Some(local_path) => CoverState::Ready(local_path),
             None => CoverState::Failed,
         };
+        if !self.entries.contains_key(&url) {
+            self.order.push_back(url.clone());
+        }
         self.entries.insert(url, state);
+        self.evict_if_needed();
+    }
+
+    fn evict_if_needed(&mut self) {
+        while self.entries.len() > self.max_entries {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
     }
 }
 
@@ -402,5 +436,26 @@ mod tests {
         cache.finish_load(bad_url.to_owned(), None);
         assert_eq!(cache.get_ready(bad_url), None);
         assert!(!cache.begin_load(bad_url));
+    }
+
+    #[test]
+    fn cover_art_cache_evicts_oldest_when_capacity_exceeded() {
+        let mut cache = CoverArtCache::with_capacity(2);
+        assert!(cache.begin_load("https://example/1"));
+        cache.finish_load("https://example/1".to_owned(), Some(PathBuf::from("1.png")));
+        assert!(cache.begin_load("https://example/2"));
+        cache.finish_load("https://example/2".to_owned(), Some(PathBuf::from("2.png")));
+        assert!(cache.begin_load("https://example/3"));
+        cache.finish_load("https://example/3".to_owned(), Some(PathBuf::from("3.png")));
+
+        assert_eq!(cache.get_ready("https://example/1"), None);
+        assert_eq!(
+            cache.get_ready("https://example/2"),
+            Some(&PathBuf::from("2.png"))
+        );
+        assert_eq!(
+            cache.get_ready("https://example/3"),
+            Some(&PathBuf::from("3.png"))
+        );
     }
 }

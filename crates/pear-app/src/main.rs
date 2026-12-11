@@ -91,6 +91,7 @@ fn main() -> anyhow::Result<()> {
         bootstrap.deps,
     );
 
+    let shutdown_bus = bus.clone();
     let _bg_guard = Arc::clone(&runtime);
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
@@ -131,5 +132,6 @@ fn main() -> anyhow::Result<()> {
             }
         });
 
+    let _ = shutdown_bus.send_command(pear_core::AppCommand::Stop);
     Ok(())
 }

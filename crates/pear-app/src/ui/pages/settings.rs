@@ -242,6 +242,70 @@ pub fn render_settings(shell: &AppShell, cx: &mut Context<AppShell>) -> impl Int
                         ),
                 )
                 .child(
+                    v_flex()
+                        .gap_2()
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    v_flex()
+                                        .child(div().text_sm().child("Output Device"))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child("Hot-swap CPAL audio output without restarting playback"),
+                                        ),
+                                )
+                                .child(
+                                    Button::new("set-refresh-audio-devices")
+                                        .outline()
+                                        .xsmall()
+                                        .label("Refresh")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.refresh_audio_devices(cx);
+                                        })),
+                                ),
+                        )
+                        .child({
+                            let preferred = shell.config.audio.preferred_device.clone();
+                            let default_selected = preferred.is_none();
+                            let mut row = h_flex().flex_wrap().gap_2().child(
+                                Button::new("set-device-default")
+                                    .outline()
+                                    .xsmall()
+                                    .label("System Default")
+                                    .selected(default_selected)
+                                    .toggled(default_selected)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.select_audio_device(None, cx);
+                                    })),
+                            );
+                            for (idx, dev) in shell.audio_devices.iter().enumerate() {
+                                let dev_id = dev.id.clone();
+                                let selected = preferred.as_deref() == Some(dev.id.as_str());
+                                let label = if dev.is_default {
+                                    format!("{} (Default)", dev.name)
+                                } else {
+                                    dev.name.clone()
+                                };
+                                row = row.child(
+                                    Button::new(("set-device", idx))
+                                        .outline()
+                                        .xsmall()
+                                        .label(label)
+                                        .selected(selected)
+                                        .toggled(selected)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.select_audio_device(Some(dev_id.clone()), cx);
+                                        })),
+                                );
+                            }
+                            row
+                        }),
+                )
+                .child(
                     h_flex()
                         .items_center()
                         .justify_between()

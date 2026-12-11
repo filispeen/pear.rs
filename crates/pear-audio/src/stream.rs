@@ -344,7 +344,9 @@ impl HttpRangeStream {
             end_byte = end_byte.min(total.saturating_sub(1));
         }
 
+        const MAX_NETWORK_RETRIES: u8 = 2;
         let mut refreshes_used: u8 = 0;
+        let mut network_retries: u8 = 0;
         loop {
             let url = self.shared.lock().url.clone();
             match self.fetch_range_once(&url, start_chunk, start_byte, end_byte).await {
@@ -380,6 +382,18 @@ impl HttpRangeStream {
                     }
                     self.shared.lock().last_expired_status = Some(status);
                     return Err(AudioError::StreamExpired { status });
+                }
+                Err(AudioError::Network(reason)) if network_retries < MAX_NETWORK_RETRIES => {
+                    network_retries = network_retries.saturating_add(1);
+                    let backoff_ms = 150u64.saturating_mul(1u64 << (network_retries - 1)).min(1_000);
+                    warn!(
+                        track_id = %self.track_id,
+                        attempt = network_retries,
+                        backoff_ms,
+                        %reason,
+                        "transient audio stream network error, retrying"
+                    );
+                    tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
                 }
                 Err(err) => return Err(err),
             }
@@ -1062,6 +1076,83 @@ mod tests {
         stream.read_to_end(&mut out)?;
         assert_eq!(out, payload);
         assert!(handle.cached_bytes() <= 8192);
+        Ok(())
+    }
+
+    #[test]
+    fn range_stream_recovers_from_transient_network_error() -> AudioResult<()> {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()?;
+
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let payload: Vec<u8> = (0..12_288u32).map(|i| (i % 251) as u8).collect();
+        let payload_srv = payload.clone();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_srv = Arc::clone(&attempts);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_srv = Arc::clone(&shutdown);
+
+        listener.set_nonblocking(true)?;
+
+        let join = thread::spawn(move || {
+            while !shutdown_srv.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let mut buf = [0u8; 2048];
+                        let _ = stream.read(&mut buf);
+                        let n = attempts_srv.fetch_add(1, Ordering::SeqCst);
+                        if n == 0 {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                        } else {
+                            let total = payload_srv.len();
+                            let end = total.saturating_sub(1);
+                            let header = format!(
+                                "HTTP/1.1 206 Partial Content\r\nContent-Type: audio/webm\r\nContent-Range: bytes 0-{end}/{total}\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                            );
+                            let _ = stream.write_all(header.as_bytes());
+                            let _ = stream.write_all(&payload_srv);
+                        }
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let client = Client::new();
+        let mut stream = HttpRangeStream::open(
+            TrackId::new("net-retry"),
+            ResolvedStreamUrl {
+                url: format!("http://{addr}/flaky"),
+                content_length: Some(payload.len() as u64),
+                mime_type: Some("audio/webm".to_owned()),
+            },
+            client,
+            rt.handle().clone(),
+            StreamConfig {
+                chunk_size: MIN_CHUNK_SIZE,
+                min_fetch_chunks: 1,
+                max_fetch_chunks: 2,
+                max_cached_bytes: 64 * 1024,
+                ..StreamConfig::default()
+            },
+            None,
+        )?;
+
+        let mut out = vec![0u8; 1024];
+        stream.read_exact(&mut out)?;
+        assert_eq!(&out[..], &payload[..1024]);
+        assert!(attempts.load(Ordering::SeqCst) >= 2);
+
+        shutdown.store(true, Ordering::Relaxed);
+        let _ = join.join();
         Ok(())
     }
 }

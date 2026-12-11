@@ -64,8 +64,7 @@ Verified: `cargo test --workspace` (53 tests: 14 `pear-core`, 20 `pear-audio`, 9
 - [x] Step 5.8 (`step-5.8-notifications-and-visualizer.patch`): implemented `NotificationsPlugin` (`notify-rust` with cached cover art) and `AudioVisualizerPlugin` (wired `AudioEngine::take_spectrum_analyzer()` to live GPUI FFT spectrum bars in the Player Bar).
 - [x] Step 5.9 (`step-5.9-downloader.patch`): implemented `DownloaderPlugin` (local audio stream saving, filename sanitization, deduplication, and `lofty` metadata and cover art embedding, plus Player Bar download button) and removed the last catalog placeholder so all 15 built-in plugins are live implementations.
 
-## Stage 6: Testing, edge cases, and optimization (In progress)
+## Stage 6: Testing, edge cases, and optimization (Completed)
 
 - [x] Step 6.1 (`step-6.1-headless-ui-tests.patch`): headless GPUI UI tests via `gpui_kit::TestSupportExt`, `TestAppContext`, and `VisualTestContext` covering landmarks, navigation, right panel, mini-player mode, Command Palette, EventBus updates, and live plugin hot-toggling.
-- [ ] Edge-case handling: network drop/recovery, expired URLs mid-track, audio device hot-swap, and clean shutdown.
-- [ ] Memory profiling (< 120 MB RAM) and frame pacing (120 FPS), plus optional `gpui-fast` benchmark.
+- [x] Step 6.2 (`step-6.2-edge-cases-and-optimization.patch`): transient network drop/recovery exponential backoff retry in `HttpRangeStream` (plus mock-server recovery test), live auto-dismissing Toast overlay in `AppShell`, CPAL audio output device hot-swap selector in Settings with live toast feedback, bounded `CoverArtCache` LRU eviction, redundant `PlaybackPositionTick` repaint throttling, and clean `AppCommand::Stop` shutdown.

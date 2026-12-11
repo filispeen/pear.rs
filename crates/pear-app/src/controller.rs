@@ -690,13 +690,26 @@ impl AppController {
                     .deps
                     .audio
                     .set_playback_speed(self.config.audio.playback_speed);
-                if device_changed
-                    && let Err(err) = self
+                if device_changed {
+                    match self
                         .deps
                         .audio
                         .switch_output_device(self.config.audio.preferred_device.clone())
-                {
-                    warn!(%err, "failed to switch audio output device");
+                    {
+                        Ok(()) => {
+                            self.bus.publish_event(AppEvent::Toast {
+                                level: ToastLevel::Success,
+                                message: "Switched audio output device.".to_owned(),
+                            });
+                        }
+                        Err(err) => {
+                            warn!(%err, "failed to switch audio output device");
+                            self.bus.publish_event(AppEvent::Toast {
+                                level: ToastLevel::Error,
+                                message: format!("Audio device switch failed: {err}"),
+                            });
+                        }
+                    }
                 }
                 self.persist_config_async();
                 self.bus

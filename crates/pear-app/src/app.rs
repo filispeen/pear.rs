@@ -3,16 +3,18 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use gpui_kit::component::input::{InputEvent, InputState};
-use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext as _, Bounds, Context, Entity, FocusHandle, Focusable, InteractiveElement as _,
-    IntoElement, ParentElement as _, Pixels, Render, Styled as _, Subscription, Window, actions,
+    IntoElement, ParentElement as _, Pixels, Render, StatefulInteractiveElement as _, Styled as _,
+    Subscription, TestSupportExt as _, Window, actions, div, px,
 };
 use pear_core::{
     Album, AlbumId, AppCommand, AppConfig, AppEvent, Artist, ArtistId, BrowseItem, BrowseSection,
     EventBus, PlayerSnapshot, Playlist, PlaylistId, PlaylistSummary, QueueEntry, SearchFilter,
-    SearchResults,
+    SearchResults, ToastLevel,
 };
 use pear_plugins::{PluginContext, PluginManager, SharedLyricsStore, new_shared_lyrics_store};
 use pear_storage::HistoryEntry;
@@ -148,6 +150,9 @@ pub struct AppShell {
     pub visualizer_bars: Vec<f32>,
     spectrum_analyzer: Option<pear_audio::SpectrumAnalyzer>,
     pub expanded_plugin_id: Option<String>,
+    pub audio_devices: Vec<pear_audio::AudioOutputDevice>,
+    pub active_toast: Option<(u64, ToastLevel, String)>,
+    toast_seq: u64,
     os_integration: OsIntegration,
     search_gen: u64,
     suggest_gen: u64,
@@ -220,8 +225,9 @@ impl AppShell {
             while let Ok(event) = event_rx.recv_async().await {
                 let alive = this
                     .update(cx, |shell, cx| {
-                        shell.handle_event(event, cx);
-                        cx.notify();
+                        if shell.handle_event(event, cx) {
+                            cx.notify();
+                        }
                     })
                     .is_ok();
                 if !alive {
@@ -352,6 +358,13 @@ impl AppShell {
             visualizer_bars: Vec::new(),
             spectrum_analyzer,
             expanded_plugin_id: None,
+            audio_devices: if enable_os {
+                pear_audio::list_output_devices().unwrap_or_default()
+            } else {
+                Vec::new()
+            },
+            active_toast: None,
+            toast_seq: 0,
             os_integration,
             search_gen: 0,
             suggest_gen: 0,
@@ -895,6 +908,26 @@ impl AppShell {
         }
     }
 
+    pub fn refresh_audio_devices(&mut self, cx: &mut Context<Self>) {
+        self.audio_devices = pear_audio::list_output_devices().unwrap_or_default();
+        cx.notify();
+    }
+
+    pub fn select_audio_device(&mut self, device_id: Option<String>, cx: &mut Context<Self>) {
+        if self.config.audio.preferred_device == device_id {
+            return;
+        }
+        self.config.audio.preferred_device = device_id;
+        self.dispatch(AppCommand::UpdateConfig(Box::new(self.config.clone())));
+        cx.notify();
+    }
+
+    pub fn dismiss_toast(&mut self, cx: &mut Context<Self>) {
+        if self.active_toast.take().is_some() {
+            cx.notify();
+        }
+    }
+
     pub fn toggle_dynamic_accent(&mut self, cx: &mut Context<Self>) {
         self.config.theme.dynamic_accent = !self.config.theme.dynamic_accent;
         if self.config.theme.dynamic_accent {
@@ -925,8 +958,10 @@ impl AppShell {
         }
     }
 
-    fn handle_event(&mut self, event: AppEvent, cx: &mut Context<Self>) {
+    /// Handles an incoming [`AppEvent`] and returns `true` when the UI should repaint.
+    fn handle_event(&mut self, event: AppEvent, cx: &mut Context<Self>) -> bool {
         self.plugin_manager.dispatch_event(&event, &self.plugin_ctx);
+        let mut should_notify = true;
         match event {
             AppEvent::PlayerStateChanged(snapshot) => {
                 if let Some(url) = snapshot
@@ -944,9 +979,12 @@ impl AppShell {
                 position_ms,
                 duration_ms,
             } => {
+                let prev_sec = self.snapshot.position_ms / 1_000;
+                let prev_dur = self.snapshot.duration_ms;
                 self.snapshot.position_ms = position_ms;
                 self.snapshot.duration_ms = duration_ms;
-                if self.plugin_manager.is_enabled("audio-visualizer") {
+                let viz_enabled = self.plugin_manager.is_enabled("audio-visualizer");
+                if viz_enabled {
                     let target_bars = self
                         .plugin_manager
                         .settings("audio-visualizer")
@@ -957,6 +995,8 @@ impl AppShell {
                     }
                 } else if !self.visualizer_bars.is_empty() {
                     self.visualizer_bars.clear();
+                } else if (position_ms / 1_000) == prev_sec && duration_ms == prev_dur {
+                    should_notify = false;
                 }
                 self.os_integration.sync_snapshot(&self.snapshot);
             }
@@ -1028,8 +1068,28 @@ impl AppShell {
                     }
                 }
             }
-            AppEvent::DownloadTrackRequested(_) | AppEvent::Toast { .. } => {}
+            AppEvent::DownloadTrackRequested(_) => {
+                should_notify = false;
+            }
+            AppEvent::Toast { level, message } => {
+                self.toast_seq = self.toast_seq.saturating_add(1);
+                let seq = self.toast_seq;
+                self.active_toast = Some((seq, level, message));
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_secs(4))
+                        .await;
+                    let _ = this.update(cx, |shell, cx| {
+                        if shell.active_toast.as_ref().is_some_and(|(id, _, _)| *id == seq) {
+                            shell.active_toast = None;
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            }
         }
+        should_notify
     }
 }
 
@@ -1121,6 +1181,53 @@ impl Render for AppShell {
                         }),
                 )
                 .child(ui::player_bar::render_player_bar(self, cx))
+            })
+            .when_some(self.active_toast.clone(), |root, (_seq, level, message)| {
+                let tag = match level {
+                    ToastLevel::Info => "INFO",
+                    ToastLevel::Success => "OK",
+                    ToastLevel::Warning => "WARN",
+                    ToastLevel::Error => "ERR",
+                };
+                root.child(
+                    h_flex()
+                        .id("active-toast")
+                        .test_support()
+                        .absolute()
+                        .right(px(16.0))
+                        .bottom(px(96.0))
+                        .max_w(px(420.0))
+                        .items_center()
+                        .gap_2()
+                        .px_3()
+                        .py_2()
+                        .rounded_md()
+                        .bg(cx.theme().secondary)
+                        .border_1()
+                        .border_color(cx.theme().primary)
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().primary)
+                                .child(tag),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_xs()
+                                .text_color(cx.theme().foreground)
+                                .child(message),
+                        )
+                        .child(
+                            Button::new("toast-dismiss")
+                                .ghost()
+                                .xsmall()
+                                .label("Dismiss")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.dismiss_toast(cx);
+                                })),
+                        ),
+                )
             })
             .when(self.palette_open, |root| {
                 root.child(ui::command_palette::render_command_palette(self, cx))
@@ -1299,7 +1406,7 @@ mod tests {
         let Some(shell) = shell_slot else {
             panic!("headless window did not construct AppShell");
         };
-        let mut visual_cx = VisualTestContext::from_window(window_handle.into(), cx);
+        let visual_cx = VisualTestContext::from_window(window_handle.into(), cx);
         visual_cx.run_until_parked();
 
         HeadlessHarness {
@@ -1445,5 +1552,24 @@ mod tests {
             saw_config_update,
             "toggling a plugin should dispatch AppCommand::UpdateConfig"
         );
+
+        h.bus.publish_event(AppEvent::Toast {
+            level: pear_core::ToastLevel::Success,
+            message: "Download complete".to_owned(),
+        });
+        h.visual_cx.run_until_parked();
+
+        h.visual_cx.update(|window, cx| {
+            assert!(
+                window
+                    .try_find("active-toast")
+                    .is_some_and(|snapshot| snapshot.visible()),
+                "active-toast should render when AppEvent::Toast is published"
+            );
+            h.shell.update(cx, |shell, cx| {
+                shell.dismiss_toast(cx);
+                assert!(shell.active_toast.is_none());
+            });
+        });
     }
 }
