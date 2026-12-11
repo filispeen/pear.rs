@@ -23,8 +23,9 @@ const MAX_SABR_REQUESTS: usize = 64;
 const MAX_SABR_BYTES: usize = 64 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 5;
 const MAX_EMPTY_RESPONSES: usize = 3;
+const MAX_BACKOFF_ONLY_RESPONSES: usize = 6;
 const MAX_NETWORK_RETRIES: u8 = 2;
-const MAX_BACKOFF_MS: u64 = 5_000;
+const MAX_BACKOFF_MS: u64 = 15_000;
 
 const UMP_PART_MEDIA_HEADER: u32 = 20;
 const UMP_PART_MEDIA: u32 = 21;
@@ -503,6 +504,7 @@ async fn run_sabr_fetch_loop(
     let mut end_segment_number: Option<u64> = None;
     let mut redirects_used: usize = 0;
     let mut empty_responses: usize = 0;
+    let mut backoff_only_responses: usize = 0;
     let mut network_retries: u8 = 0;
 
     for request_num in 0..MAX_SABR_REQUESTS {
@@ -523,6 +525,21 @@ async fn run_sabr_fetch_loop(
         );
         let request_url = append_request_number(&current_url, request_num);
         let user_agent = effective_stream_user_agent(&current_url, &config.user_agent);
+
+        if request_num == 0 {
+            debug!(
+                track_id = %track_id,
+                itag = params.itag,
+                last_modified = params.last_modified,
+                xtags = ?params.xtags,
+                client_name = params.client_name,
+                client_version = %params.client_version,
+                ustreamer_config_len = ustreamer_config.len(),
+                po_token_len = po_token.as_ref().map_or(0, Vec::len),
+                request_body_len = request_body.len(),
+                "sending initial SABR UMP request"
+            );
+        }
 
         trace!(
             track_id = %track_id,
@@ -648,6 +665,7 @@ async fn run_sabr_fetch_loop(
 
         let parsed = parse_ump_response(&body_bytes);
         let ump_part_ids = parsed.ump_part_ids;
+        let control_part_hex = parsed.control_part_hex;
 
         if let Some(protection_status) = parsed.stream_protection_status
             && protection_status == 3
@@ -665,6 +683,7 @@ async fn run_sabr_fetch_loop(
                 request_num,
                 body_len = body_bytes.len(),
                 ?ump_part_ids,
+                ?control_part_hex,
                 media_bytes = 0usize,
                 "processed SABR UMP response"
             );
@@ -682,27 +701,21 @@ async fn run_sabr_fetch_loop(
                 request_num,
                 body_len = body_bytes.len(),
                 ?ump_part_ids,
+                ?control_part_hex,
                 media_bytes = 0usize,
                 "processed SABR UMP response"
             );
             break;
         }
 
+        let mut next_backoff_ms: u64 = 0;
         if let Some(policy) = parsed.next_request_policy {
             if let Some(cookie) = policy.playback_cookie
                 && !cookie.is_empty()
             {
                 playback_cookie = cookie;
             }
-            if policy.backoff_time_ms > 0 {
-                let sleep_ms = policy.backoff_time_ms.min(MAX_BACKOFF_MS);
-                if run_cancellable(&cancel, tokio::time::sleep(Duration::from_millis(sleep_ms)))
-                    .await
-                    .is_none()
-                {
-                    break;
-                }
-            }
+            next_backoff_ms = policy.backoff_time_ms;
         }
 
         for meta in parsed.format_init_metadata {
@@ -778,6 +791,7 @@ async fn run_sabr_fetch_loop(
                 request_num,
                 body_len = body_bytes.len(),
                 ?ump_part_ids,
+                ?control_part_hex,
                 media_bytes = 0usize,
                 "processed SABR UMP response"
             );
@@ -855,6 +869,7 @@ async fn run_sabr_fetch_loop(
             request_num,
             body_len = body_bytes.len(),
             ?ump_part_ids,
+            ?control_part_hex,
             media_bytes = response_media_bytes,
             "processed SABR UMP response"
         );
@@ -892,6 +907,18 @@ async fn run_sabr_fetch_loop(
 
         if response_media_bytes > 0 {
             empty_responses = 0;
+            backoff_only_responses = 0;
+        } else if next_backoff_ms > 0 {
+            empty_responses = 0;
+            backoff_only_responses = backoff_only_responses.saturating_add(1);
+            if backoff_only_responses > MAX_BACKOFF_ONLY_RESPONSES {
+                debug!(
+                    track_id = %track_id,
+                    backoff_only_responses,
+                    "stopping SABR fetch loop after consecutive backoff-only responses"
+                );
+                break;
+            }
         } else if !updated_sabr_contexts {
             empty_responses = empty_responses.saturating_add(1);
             if empty_responses >= MAX_EMPTY_RESPONSES {
@@ -900,6 +927,22 @@ async fn run_sabr_fetch_loop(
                     empty_responses,
                     "stopping SABR fetch loop after consecutive empty responses"
                 );
+                break;
+            }
+        }
+
+        if next_backoff_ms > 0 {
+            let sleep_ms = next_backoff_ms.min(MAX_BACKOFF_MS);
+            debug!(
+                track_id = %track_id,
+                request_num,
+                backoff_ms = sleep_ms,
+                "sleeping per SABR NEXT_REQUEST_POLICY backoff"
+            );
+            if run_cancellable(&cancel, tokio::time::sleep(Duration::from_millis(sleep_ms)))
+                .await
+                .is_none()
+            {
                 break;
             }
         }
@@ -919,6 +962,16 @@ async fn run_sabr_fetch_loop(
         }
     }
     shared.ready_cv.notify_all();
+}
+
+fn format_hex_preview(data: &[u8], max_bytes: usize) -> String {
+    use std::fmt::Write;
+    let slice = &data[..data.len().min(max_bytes)];
+    let mut out = String::with_capacity(slice.len().saturating_mul(2));
+    for &b in slice {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
 }
 
 /// Decodes standard (`+/`) or URL-safe (`-_`) base64, padded or unpadded.
@@ -1082,6 +1135,7 @@ struct CompletedMediaSegment {
 #[derive(Debug, Default)]
 struct ParsedUmpResponse {
     ump_part_ids: Vec<u32>,
+    control_part_hex: Vec<(u32, usize, String)>,
     segments: Vec<CompletedMediaSegment>,
     next_request_policy: Option<NextRequestPolicy>,
     format_init_metadata: Vec<FormatInitializationMetadata>,
@@ -1113,6 +1167,16 @@ fn parse_ump_response(buf: &[u8]) -> ParsedUmpResponse {
         };
         offset = part_end;
         parsed.ump_part_ids.push(part_type);
+        if !matches!(
+            part_type,
+            UMP_PART_MEDIA_HEADER | UMP_PART_MEDIA | UMP_PART_MEDIA_END
+        ) {
+            parsed.control_part_hex.push((
+                part_type,
+                payload.len(),
+                format_hex_preview(payload, 32),
+            ));
+        }
 
         match part_type {
             UMP_PART_MEDIA_HEADER => {
@@ -1515,7 +1579,7 @@ fn decode_next_request_policy(buf: &[u8]) -> NextRequestPolicy {
         let field = (tag >> 3) as u32;
         let wire = (tag & 0x07) as u8;
         match (field, wire) {
-            (3, 0) => {
+            (4, 0) => {
                 if let Some(v) = pb_read_varint(buf, &mut offset) {
                     policy.backoff_time_ms = v;
                 }
@@ -2006,9 +2070,9 @@ mod tests {
         write_ump_varint(&mut mend, header_id);
         write_ump_part(&mut ump, UMP_PART_MEDIA_END, &mend);
 
-        // Part 35: NextRequestPolicy
+        // Part 35: NextRequestPolicy (field 4 = backoff_time_ms, field 7 = playback_cookie)
         let mut nrp = Vec::new();
-        pb_write_varint_field(&mut nrp, 3, 250);
+        pb_write_varint_field(&mut nrp, 4, 250);
         pb_write_bytes_field(&mut nrp, 7, b"cookie-abc");
         write_ump_part(&mut ump, UMP_PART_NEXT_REQUEST_POLICY, &nrp);
 
@@ -2040,6 +2104,11 @@ mod tests {
         assert_eq!(parsed.format_init_metadata[0].itag, 251);
         assert_eq!(parsed.format_init_metadata[0].end_time_ms, Some(180_000));
         assert_eq!(parsed.format_init_metadata[0].end_segment_number, Some(18));
+
+        // Verify live YouTube NextRequestPolicy payload: field 4 = 4800ms, field 7 = empty.
+        let live_nrp = decode_next_request_policy(&[0x20, 0xc0, 0x25, 0x3a, 0x00]);
+        assert_eq!(live_nrp.backoff_time_ms, 4800);
+        assert_eq!(live_nrp.playback_cookie, Some(Vec::new()));
     }
 
     #[test]
