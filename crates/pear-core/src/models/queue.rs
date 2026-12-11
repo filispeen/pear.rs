@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::error::{CoreError, CoreResult};
-use crate::models::track::Track;
+use crate::models::track::{LikeStatus, Track, TrackId};
 
 /// Unique identifier for an entry in the playback queue.
 ///
@@ -331,6 +331,30 @@ impl PlaybackQueue {
         next
     }
 
+    /// Updates `like_status` for all queue entries matching `track_id`.
+    ///
+    /// Returns `true` if at least one entry changed its rating.
+    pub fn set_track_like_status(&mut self, track_id: &TrackId, status: LikeStatus) -> bool {
+        let mut updated = false;
+        for entry in &mut self.entries {
+            if entry.track.id == *track_id && entry.track.like_status != status {
+                entry.track.like_status = status;
+                updated = true;
+            }
+        }
+        updated
+    }
+
+    /// Hydrates `like_status` for every entry in the queue from a rating lookup map.
+    pub fn hydrate_ratings(&mut self, ratings: &HashMap<TrackId, LikeStatus>) {
+        for entry in &mut self.entries {
+            entry.track.like_status = ratings
+                .get(&entry.track.id)
+                .copied()
+                .unwrap_or(LikeStatus::Indifferent);
+        }
+    }
+
     fn next_index(&self, manual: bool) -> Option<usize> {
         if self.entries.is_empty() {
             return None;
@@ -443,7 +467,6 @@ impl XorShift64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::track::TrackId;
 
     fn sample_tracks(count: usize) -> Vec<Track> {
         (0..count)
@@ -538,6 +561,33 @@ mod tests {
         queue.remove_at(0)?;
         assert_eq!(queue.current_index(), Some(2));
         assert_eq!(queue.current_track().map(|t| t.id.as_str()), Some("track_1"));
+
+        Ok(())
+    }
+
+    #[test]
+    fn set_track_like_status_and_hydrate_ratings_update_all_matching_entries() -> CoreResult<()> {
+        let mut queue = PlaybackQueue::new();
+        let mut tracks = sample_tracks(3);
+        tracks.push(Track::new(TrackId::new("track_1"), "Track 1 Duplicate"));
+        queue.replace_with(tracks, 0)?;
+
+        assert!(queue.set_track_like_status(&TrackId::new("track_1"), LikeStatus::Like));
+        assert!(!queue.set_track_like_status(&TrackId::new("track_1"), LikeStatus::Like));
+        assert!(!queue.set_track_like_status(&TrackId::new("missing"), LikeStatus::Dislike));
+
+        assert_eq!(queue.entries()[1].track.like_status, LikeStatus::Like);
+        assert_eq!(queue.entries()[3].track.like_status, LikeStatus::Like);
+
+        let mut ratings = HashMap::new();
+        ratings.insert(TrackId::new("track_0"), LikeStatus::Dislike);
+        ratings.insert(TrackId::new("track_2"), LikeStatus::Like);
+        queue.hydrate_ratings(&ratings);
+
+        assert_eq!(queue.entries()[0].track.like_status, LikeStatus::Dislike);
+        assert_eq!(queue.entries()[1].track.like_status, LikeStatus::Indifferent);
+        assert_eq!(queue.entries()[2].track.like_status, LikeStatus::Like);
+        assert_eq!(queue.entries()[3].track.like_status, LikeStatus::Indifferent);
 
         Ok(())
     }

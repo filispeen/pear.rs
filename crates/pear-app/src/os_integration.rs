@@ -1,4 +1,6 @@
 use std::ffi::c_void;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use flume::{Receiver, Sender};
@@ -30,6 +32,7 @@ pub struct OsIntegration {
     media_controls: Option<MediaControls>,
     _tray_icon: Option<TrayIcon>,
     _hotkey_manager: Option<GlobalHotKeyManager>,
+    shutdown_flag: Arc<AtomicBool>,
     last_track_id: Option<TrackId>,
     last_status: Option<PlaybackStatus>,
     last_reported_pos_ms: u64,
@@ -41,14 +44,16 @@ impl OsIntegration {
     /// Returns the integration handle alongside a receiver for shell-level signals (e.g. Quit).
     pub fn initialize(window: &Window, bus: EventBus) -> (Self, Receiver<OsShellSignal>) {
         let (signal_tx, signal_rx) = flume::bounded(8);
+        let shutdown_flag = Arc::new(AtomicBool::new(false));
         let media_controls = init_media_controls(window, bus.clone());
-        let tray_icon = init_system_tray(bus.clone(), signal_tx);
-        let hotkey_manager = init_global_hotkeys(bus);
+        let tray_icon = init_system_tray(bus.clone(), signal_tx, Arc::clone(&shutdown_flag));
+        let hotkey_manager = init_global_hotkeys(bus, Arc::clone(&shutdown_flag));
 
         let integration = Self {
             media_controls,
             _tray_icon: tray_icon,
             _hotkey_manager: hotkey_manager,
+            shutdown_flag,
             last_track_id: None,
             last_status: None,
             last_reported_pos_ms: 0,
@@ -64,10 +69,19 @@ impl OsIntegration {
             media_controls: None,
             _tray_icon: None,
             _hotkey_manager: None,
+            shutdown_flag: Arc::new(AtomicBool::new(false)),
             last_track_id: None,
             last_status: None,
             last_reported_pos_ms: 0,
         }
+    }
+
+    /// Signals background OS listeners to exit and drops native handles without blocking the UI thread.
+    pub fn shutdown(&mut self) {
+        self.shutdown_flag.store(true, Ordering::Release);
+        let _ = self.media_controls.take();
+        let _ = self._tray_icon.take();
+        let _ = self._hotkey_manager.take();
     }
 
     /// Synchronizes current track metadata and playback state to OS media controls.
@@ -181,7 +195,11 @@ pub fn map_media_control_event(event: &MediaControlEvent) -> Option<AppCommand> 
     }
 }
 
-fn init_system_tray(bus: EventBus, signal_tx: Sender<OsShellSignal>) -> Option<TrayIcon> {
+fn init_system_tray(
+    bus: EventBus,
+    signal_tx: Sender<OsShellSignal>,
+    shutdown_flag: Arc<AtomicBool>,
+) -> Option<TrayIcon> {
     let rgba = generate_tray_icon_rgba(TRAY_ICON_SIZE);
     let icon = match TrayIconImage::from_rgba(rgba, TRAY_ICON_SIZE, TRAY_ICON_SIZE) {
         Ok(icon) => icon,
@@ -228,7 +246,18 @@ fn init_system_tray(bus: EventBus, signal_tx: Sender<OsShellSignal>) -> Option<T
         .name("pear-tray-events".to_owned())
         .spawn(move || {
             let rx = MenuEvent::receiver();
-            while let Ok(event) = rx.recv() {
+            loop {
+                if shutdown_flag.load(Ordering::Acquire) {
+                    break;
+                }
+                let event = match rx.recv_timeout(Duration::from_millis(100)) {
+                    Ok(event) => event,
+                    Err(err) if err.is_timeout() => continue,
+                    Err(_) => break,
+                };
+                if shutdown_flag.load(Ordering::Acquire) {
+                    break;
+                }
                 match event.id().as_ref() {
                     MENU_PLAY_PAUSE => {
                         let _ = bus.send_command(AppCommand::TogglePlayPause);
@@ -255,7 +284,10 @@ fn init_system_tray(bus: EventBus, signal_tx: Sender<OsShellSignal>) -> Option<T
     Some(tray)
 }
 
-fn init_global_hotkeys(bus: EventBus) -> Option<GlobalHotKeyManager> {
+fn init_global_hotkeys(
+    bus: EventBus,
+    shutdown_flag: Arc<AtomicBool>,
+) -> Option<GlobalHotKeyManager> {
     let manager = match GlobalHotKeyManager::new() {
         Ok(m) => m,
         Err(err) => {
@@ -289,7 +321,18 @@ fn init_global_hotkeys(bus: EventBus) -> Option<GlobalHotKeyManager> {
         .name("pear-global-hotkeys".to_owned())
         .spawn(move || {
             let rx = GlobalHotKeyEvent::receiver();
-            while let Ok(event) = rx.recv() {
+            loop {
+                if shutdown_flag.load(Ordering::Acquire) {
+                    break;
+                }
+                let event = match rx.recv_timeout(Duration::from_millis(100)) {
+                    Ok(event) => event,
+                    Err(err) if err.is_timeout() => continue,
+                    Err(_) => break,
+                };
+                if shutdown_flag.load(Ordering::Acquire) {
+                    break;
+                }
                 if event.state != HotKeyState::Pressed {
                     continue;
                 }
@@ -376,5 +419,20 @@ mod tests {
             ))),
             Some(AppCommand::SeekTo { position_ms: 42_500 })
         ));
+    }
+
+    #[test]
+    fn shutdown_is_idempotent_and_sets_flag() {
+        let mut integration = OsIntegration::disabled();
+        assert!(!integration.shutdown_flag.load(Ordering::Acquire));
+
+        integration.shutdown();
+        assert!(integration.shutdown_flag.load(Ordering::Acquire));
+        assert!(integration.media_controls.is_none());
+        assert!(integration._tray_icon.is_none());
+        assert!(integration._hotkey_manager.is_none());
+
+        integration.shutdown();
+        assert!(integration.shutdown_flag.load(Ordering::Acquire));
     }
 }

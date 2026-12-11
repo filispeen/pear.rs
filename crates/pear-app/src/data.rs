@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use flume::Receiver;
 use pear_core::{
-    Album, AlbumId, Artist, ArtistId, BrowseSection, Playlist, PlaylistId, PlaylistSummary,
-    SearchFilter, SearchResults,
+    Album, AlbumId, Artist, ArtistId, BrowseSection, LikeStatus, Playlist, PlaylistId,
+    PlaylistSummary, SearchFilter, SearchResults, Track,
 };
 use pear_storage::{CoverCache, HistoryEntry, StorageDb};
 use pear_ytm::{MoodCategory, YtmProvider};
@@ -315,9 +315,11 @@ impl UiDataClient {
         rx
     }
 
-    /// Loads local playlists and recent playback history from SQLite.
+    /// Loads local playlists, recent playback history, and liked tracks from SQLite.
     #[must_use]
-    pub fn fetch_library_local(&self) -> Receiver<(Vec<PlaylistSummary>, Vec<HistoryEntry>)> {
+    pub fn fetch_library_local(
+        &self,
+    ) -> Receiver<(Vec<PlaylistSummary>, Vec<HistoryEntry>, Vec<Track>)> {
         let (tx, rx) = flume::bounded(1);
         let db = self.db.clone();
         self.handle.spawn(async move {
@@ -326,11 +328,29 @@ impl UiDataClient {
                 let history = db
                     .recent_history(LOCAL_HISTORY_LIMIT)
                     .unwrap_or_default();
-                (playlists, history)
+                let liked = db
+                    .list_tracks_by_rating(LikeStatus::Like)
+                    .unwrap_or_default();
+                (playlists, history, liked)
             })
             .await
             .unwrap_or_default();
             let _ = tx.send(result);
+        });
+        rx
+    }
+
+    /// Enumerates available audio output devices on a blocking Tokio worker thread.
+    #[must_use]
+    pub fn fetch_output_devices(&self) -> Receiver<Vec<pear_audio::AudioOutputDevice>> {
+        let (tx, rx) = flume::bounded(1);
+        self.handle.spawn(async move {
+            let devices = tokio::task::spawn_blocking(|| {
+                pear_audio::list_output_devices().unwrap_or_default()
+            })
+            .await
+            .unwrap_or_default();
+            let _ = tx.send(devices);
         });
         rx
     }

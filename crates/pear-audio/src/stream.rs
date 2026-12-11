@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -10,6 +11,8 @@ use pear_core::{BufferedRange, TrackId};
 use reqwest::{Client, StatusCode, header};
 use symphonia::core::io::MediaSource;
 use tokio::runtime::Handle;
+use tokio::sync::Notify;
+use tokio::sync::futures::Notified;
 use tracing::{debug, trace, warn};
 
 use crate::error::{AudioError, AudioResult};
@@ -25,7 +28,9 @@ fn format_error_chain(err: &dyn std::error::Error) -> String {
     out
 }
 
-fn effective_stream_user_agent<'a>(url: &str, default_ua: &'a str) -> &'a str {
+/// Selects the matching YouTube client `User-Agent` for a resolved stream URL.
+#[must_use]
+pub fn effective_stream_user_agent<'a>(url: &str, default_ua: &'a str) -> &'a str {
     if url.contains("c=ANDROID_VR") {
         "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
     } else if url.contains("c=IOS") {
@@ -37,8 +42,59 @@ fn effective_stream_user_agent<'a>(url: &str, default_ua: &'a str) -> &'a str {
     }
 }
 
+fn base_mime(mime: Option<&str>) -> Option<&str> {
+    mime.and_then(|s| s.split(';').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
 /// Minimum allowed cache chunk size (4 KiB).
 const MIN_CHUNK_SIZE: usize = 4 * 1024;
+
+/// Cooperative cancellation token for in-flight HTTP Range stream operations.
+#[derive(Debug, Clone)]
+pub struct StreamCancelToken {
+    id: u64,
+    cancelled: Arc<AtomicBool>,
+    engine_shutdown: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+}
+
+impl StreamCancelToken {
+    /// Creates a new cancellation token bound to the shared engine shutdown flag.
+    #[must_use]
+    pub fn new(id: u64, engine_shutdown: Arc<AtomicBool>) -> Self {
+        Self {
+            id,
+            cancelled: Arc::new(AtomicBool::new(false)),
+            engine_shutdown,
+            notify: Arc::new(Notify::new()),
+        }
+    }
+
+    /// Returns the unique token identifier within the owning engine.
+    #[must_use]
+    pub const fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Marks this token as cancelled and wakes all awaiting stream futures.
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    /// Returns `true` if either this token was cancelled or the engine is shutting down.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire) || self.engine_shutdown.load(Ordering::Acquire)
+    }
+
+    /// Returns a future that resolves when [`Self::cancel`] is called.
+    pub fn notified(&self) -> Notified<'_> {
+        self.notify.notified()
+    }
+}
 
 /// Configuration for HTTP Range streaming and the adaptive chunk cache.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -288,6 +344,7 @@ pub struct HttpRangeStream {
     runtime: Handle,
     config: StreamConfig,
     resolver: Option<Arc<dyn StreamUrlResolver>>,
+    cancel: StreamCancelToken,
     shared: Arc<StreamSharedState>,
     position: u64,
     adaptive_fetch_chunks: usize,
@@ -305,6 +362,23 @@ impl HttpRangeStream {
         config: StreamConfig,
         resolver: Option<Arc<dyn StreamUrlResolver>>,
     ) -> AudioResult<Self> {
+        let cancel = StreamCancelToken::new(0, Arc::new(AtomicBool::new(false)));
+        Self::open_with_cancel(track_id, initial, client, runtime, config, resolver, cancel)
+    }
+
+    /// Opens an HTTP Range stream with cooperative cancellation support.
+    pub fn open_with_cancel(
+        track_id: TrackId,
+        initial: ResolvedStreamUrl,
+        client: Client,
+        runtime: Handle,
+        config: StreamConfig,
+        resolver: Option<Arc<dyn StreamUrlResolver>>,
+        cancel: StreamCancelToken,
+    ) -> AudioResult<Self> {
+        if cancel.is_cancelled() {
+            return Err(AudioError::Cancelled);
+        }
         let config = config.sanitized();
         let is_known_empty = initial.content_length == Some(0);
         let shared = Arc::new(StreamSharedState {
@@ -317,6 +391,7 @@ impl HttpRangeStream {
             runtime,
             config,
             resolver,
+            cancel,
             shared,
             position: 0,
             adaptive_fetch_chunks: 1,
@@ -372,7 +447,21 @@ impl HttpRangeStream {
         let mut network_retries: u8 = 0;
         loop {
             let url = self.shared.lock().url.clone();
-            match self.fetch_range_once(&url, start_chunk, start_byte, end_byte).await {
+            let fetch_result = {
+                let notified = self.cancel.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.cancel.is_cancelled() {
+                    return Err(AudioError::Cancelled);
+                }
+                tokio::select! {
+                    biased;
+                    () = notified => return Err(AudioError::Cancelled),
+                    res = self.fetch_range_once(&url, start_chunk, start_byte, end_byte) => res,
+                }
+            };
+
+            match fetch_result {
                 Ok(fetched_chunks) => {
                     if fetched_chunks > 0 {
                         self.last_fetched_end_chunk =
@@ -393,8 +482,34 @@ impl HttpRangeStream {
                             attempt = refreshes_used,
                             "audio stream URL expired, refreshing automatically"
                         );
-                        let fresh = resolver.resolve_stream_url(&self.track_id).await?;
+                        let fresh = {
+                            let notified = self.cancel.notified();
+                            tokio::pin!(notified);
+                            notified.as_mut().enable();
+                            if self.cancel.is_cancelled() {
+                                return Err(AudioError::Cancelled);
+                            }
+                            tokio::select! {
+                                biased;
+                                () = notified => return Err(AudioError::Cancelled),
+                                res = resolver.resolve_stream_url(&self.track_id) => res?,
+                            }
+                        };
                         let mut state = self.shared.lock();
+                        let length_changed = matches!(
+                            (state.total_len, fresh.content_length),
+                            (Some(old), Some(new)) if old != new
+                        );
+                        let mime_changed = matches!(
+                            (base_mime(state.mime_type.as_deref()), base_mime(fresh.mime_type.as_deref())),
+                            (Some(old), Some(new)) if !old.eq_ignore_ascii_case(new)
+                        );
+                        if length_changed || mime_changed {
+                            return Err(AudioError::StreamFormatChanged {
+                                old_mime: state.mime_type.clone(),
+                                fresh: Box::new(fresh),
+                            });
+                        }
                         state.url = fresh.url;
                         if state.total_len.is_none() {
                             state.total_len = fresh.content_length;
@@ -418,7 +533,17 @@ impl HttpRangeStream {
                         %reason,
                         "transient audio stream network error, retrying"
                     );
-                    tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                    let notified = self.cancel.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if self.cancel.is_cancelled() {
+                        return Err(AudioError::Cancelled);
+                    }
+                    tokio::select! {
+                        biased;
+                        () = notified => return Err(AudioError::Cancelled),
+                        () = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                    }
                 }
                 Err(err) => return Err(err),
             }
@@ -502,7 +627,11 @@ impl HttpRangeStream {
 
         let effective_start = content_range.and_then(|cr| cr.start).unwrap_or(start_byte);
         let discovered_total = content_range.and_then(|cr| cr.total);
-        let expected_cap = usize::try_from(end_byte.saturating_sub(effective_start).saturating_add(1))
+        let expected_len = content_range
+            .and_then(|cr| Some(cr.end?.checked_sub(cr.start?)?.saturating_add(1)))
+            .or(content_length);
+        let expected_cap = expected_len
+            .and_then(|len| usize::try_from(len).ok())
             .unwrap_or(self.config.chunk_size)
             .min(self.config.max_cached_bytes);
         let mut body = BytesMut::with_capacity(expected_cap);
@@ -515,6 +644,14 @@ impl HttpRangeStream {
         }
 
         let data = body.freeze();
+        if let Some(expected) = expected_len
+            && (data.len() as u64) < expected
+        {
+            return Err(AudioError::Network(
+                "truncated HTTP audio response".to_owned(),
+            ));
+        }
+
         let chunks = slice_into_chunks(effective_start, data, self.config.chunk_size);
         let count = chunks.len();
         let mut state = self.shared.lock();
@@ -590,6 +727,9 @@ impl HttpRangeStream {
 
 impl Read for HttpRangeStream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.cancel.is_cancelled() {
+            return Err(io::Error::other(AudioError::Cancelled));
+        }
         if buf.is_empty() {
             return Ok(0);
         }
@@ -674,6 +814,7 @@ impl MediaSource for HttpRangeStream {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ContentRange {
     start: Option<u64>,
+    end: Option<u64>,
     total: Option<u64>,
 }
 
@@ -688,7 +829,11 @@ fn parse_content_range(value: &str) -> Option<ContentRange> {
     };
 
     if range_part.trim() == "*" {
-        return Some(ContentRange { start: None, total });
+        return Some(ContentRange {
+            start: None,
+            end: None,
+            total,
+        });
     }
 
     let (start_str, end_str) = range_part.split_once('-')?;
@@ -699,6 +844,7 @@ fn parse_content_range(value: &str) -> Option<ContentRange> {
     }
     Some(ContentRange {
         start: Some(start),
+        end: Some(end),
         total,
     })
 }
@@ -776,8 +922,9 @@ fn byte_ranges_to_ms(ranges: &[(u64, u64)], total_len: u64, duration_ms: u64) ->
 mod tests {
     use std::io::Write;
     use std::net::{SocketAddr, TcpListener, TcpStream};
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
     use std::thread;
+    use std::time::Instant;
 
     use super::*;
 
@@ -926,17 +1073,17 @@ mod tests {
     }
 
     struct StaticResolver {
-        fresh_url: String,
+        fresh: ResolvedStreamUrl,
         calls: Arc<AtomicUsize>,
     }
 
     impl StreamUrlResolver for StaticResolver {
         fn resolve_stream_url<'a>(&'a self, _track_id: &'a TrackId) -> ResolveUrlFuture<'a> {
-            let fresh_url = self.fresh_url.clone();
+            let fresh = self.fresh.clone();
             let calls = Arc::clone(&self.calls);
             Box::pin(async move {
                 calls.fetch_add(1, Ordering::AcqRel);
-                Ok(ResolvedStreamUrl::new(fresh_url))
+                Ok(fresh)
             })
         }
     }
@@ -962,6 +1109,7 @@ mod tests {
             parse_content_range("bytes 0-1023/4096"),
             Some(ContentRange {
                 start: Some(0),
+                end: Some(1023),
                 total: Some(4096),
             })
         );
@@ -969,6 +1117,7 @@ mod tests {
             parse_content_range("bytes */2048"),
             Some(ContentRange {
                 start: None,
+                end: None,
                 total: Some(2048),
             })
         );
@@ -1031,7 +1180,7 @@ mod tests {
         let rt = test_runtime()?;
         let calls = Arc::new(AtomicUsize::new(0));
         let resolver: Arc<dyn StreamUrlResolver> = Arc::new(StaticResolver {
-            fresh_url: server.url("/fresh"),
+            fresh: ResolvedStreamUrl::new(server.url("/fresh")),
             calls: Arc::clone(&calls),
         });
         let config = StreamConfig {
@@ -1053,6 +1202,195 @@ mod tests {
         let mut out = Vec::new();
         stream.read_to_end(&mut out)?;
         assert_eq!(out, payload);
+        Ok(())
+    }
+
+    #[test]
+    fn range_stream_refresh_checks_base_mime_and_optional_content_length() -> AudioResult<()> {
+        let payload: Vec<u8> = (0..(8 * 1024)).map(|i| (i % 173) as u8).collect();
+        let server = MockRangeServer::start(payload.clone(), Some("/expired".to_owned()), 403)?;
+        let rt = test_runtime()?;
+
+        // Same base MIME (with codec parameter difference) and None content_length should refresh in place.
+        let calls_same = Arc::new(AtomicUsize::new(0));
+        let resolver_same: Arc<dyn StreamUrlResolver> = Arc::new(StaticResolver {
+            fresh: ResolvedStreamUrl {
+                url: server.url("/fresh"),
+                content_length: None,
+                mime_type: Some("AUDIO/WEBM; codecs=\"opus\"".to_owned()),
+            },
+            calls: Arc::clone(&calls_same),
+        });
+        let initial_same = ResolvedStreamUrl {
+            url: server.url("/expired"),
+            content_length: Some(payload.len() as u64),
+            mime_type: Some("audio/webm".to_owned()),
+        };
+        let stream_same = HttpRangeStream::open(
+            TrackId::new("track-same-base-mime"),
+            initial_same,
+            test_client()?,
+            rt.handle().clone(),
+            StreamConfig {
+                chunk_size: 4096,
+                ..StreamConfig::default()
+            },
+            Some(resolver_same),
+        )?;
+        assert_eq!(calls_same.load(Ordering::Acquire), 1);
+        assert_eq!(stream_same.current_url(), server.url("/fresh"));
+
+        // Different base MIME must return StreamFormatChanged.
+        let calls_diff = Arc::new(AtomicUsize::new(0));
+        let resolver_diff: Arc<dyn StreamUrlResolver> = Arc::new(StaticResolver {
+            fresh: ResolvedStreamUrl {
+                url: server.url("/fresh-mp4"),
+                content_length: Some(payload.len() as u64),
+                mime_type: Some("audio/mp4; codecs=\"mp4a.40.2\"".to_owned()),
+            },
+            calls: Arc::clone(&calls_diff),
+        });
+        let initial_diff = ResolvedStreamUrl {
+            url: server.url("/expired"),
+            content_length: Some(payload.len() as u64),
+            mime_type: Some("audio/webm; codecs=\"opus\"".to_owned()),
+        };
+        let res_diff = HttpRangeStream::open(
+            TrackId::new("track-diff-mime"),
+            initial_diff,
+            test_client()?,
+            rt.handle().clone(),
+            StreamConfig {
+                chunk_size: 4096,
+                ..StreamConfig::default()
+            },
+            Some(resolver_diff),
+        );
+        assert!(matches!(
+            res_diff,
+            Err(AudioError::StreamFormatChanged {
+                old_mime: Some(ref old),
+                ref fresh,
+            }) if old.starts_with("audio/webm") && fresh.url.ends_with("/fresh-mp4")
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn open_with_cancel_aborts_stalled_request_promptly() -> AudioResult<()> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let accepted = Arc::new(AtomicBool::new(false));
+        let accepted_srv = Arc::clone(&accepted);
+
+        let srv = thread::spawn(move || {
+            if let Ok((mut conn, _)) = listener.accept() {
+                accepted_srv.store(true, Ordering::Release);
+                let mut buf = [0u8; 512];
+                let _ = conn.read(&mut buf);
+                while !stop_srv.load(Ordering::Acquire) {
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+        });
+
+        let rt = test_runtime()?;
+        let shutdown_flag = Arc::new(AtomicBool::new(false));
+        let cancel = StreamCancelToken::new(7, shutdown_flag);
+        let cancel_trigger = cancel.clone();
+        let accepted_wait = Arc::clone(&accepted);
+
+        let killer = thread::spawn(move || {
+            while !accepted_wait.load(Ordering::Acquire) {
+                thread::sleep(Duration::from_millis(5));
+            }
+            thread::sleep(Duration::from_millis(25));
+            cancel_trigger.cancel();
+        });
+
+        let started = Instant::now();
+        let res = HttpRangeStream::open_with_cancel(
+            TrackId::new("track-stalled"),
+            ResolvedStreamUrl::new(format!("http://{addr}/stall")),
+            test_client()?,
+            rt.handle().clone(),
+            StreamConfig {
+                request_timeout: Duration::from_secs(10),
+                ..StreamConfig::default()
+            },
+            None,
+            cancel,
+        );
+        let elapsed = started.elapsed();
+
+        stop.store(true, Ordering::Release);
+        let _ = killer.join();
+        let _ = srv.join();
+
+        assert!(matches!(res, Err(AudioError::Cancelled)));
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "expected fast cancellation, took {elapsed:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn truncated_206_response_returns_network_error_without_caching() -> AudioResult<()> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        listener.set_nonblocking(true)?;
+
+        let srv = thread::spawn(move || {
+            while !stop_srv.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut conn, _)) => {
+                        let mut buf = [0u8; 1024];
+                        let _ = conn.read(&mut buf);
+                        // Claim bytes 0-4095/8192 (4096 bytes) via Content-Range,
+                        // but send chunked encoding with only 512 bytes.
+                        let header = "HTTP/1.1 206 Partial Content\r\n\
+                            Content-Type: audio/webm\r\n\
+                            Content-Range: bytes 0-4095/8192\r\n\
+                            Transfer-Encoding: chunked\r\n\
+                            Connection: close\r\n\r\n\
+                            200\r\n";
+                        let _ = conn.write_all(header.as_bytes());
+                        let _ = conn.write_all(&[0xABu8; 512]);
+                        let _ = conn.write_all(b"\r\n0\r\n\r\n");
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let rt = test_runtime()?;
+        let res = HttpRangeStream::open(
+            TrackId::new("track-truncated"),
+            ResolvedStreamUrl::new(format!("http://{addr}/trunc")),
+            test_client()?,
+            rt.handle().clone(),
+            StreamConfig {
+                chunk_size: MIN_CHUNK_SIZE,
+                ..StreamConfig::default()
+            },
+            None,
+        );
+
+        stop.store(true, Ordering::Release);
+        let _ = srv.join();
+
+        assert!(matches!(
+            res,
+            Err(AudioError::Network(ref msg)) if msg.contains("truncated HTTP audio response")
+        ));
         Ok(())
     }
 

@@ -1,5 +1,7 @@
 use thiserror::Error;
 
+use crate::stream::ResolvedStreamUrl;
+
 /// Errors for the audio streaming, decoding, DSP, and output subsystem.
 #[derive(Debug, Error)]
 pub enum AudioError {
@@ -8,6 +10,15 @@ pub enum AudioError {
 
     #[error("audio stream URL expired or unavailable (HTTP {status})")]
     StreamExpired { status: u16 },
+
+    #[error("audio stream cancelled")]
+    Cancelled,
+
+    #[error("audio stream format changed during URL refresh")]
+    StreamFormatChanged {
+        old_mime: Option<String>,
+        fresh: Box<ResolvedStreamUrl>,
+    },
 
     #[error("audio decoding error: {0}")]
     Decode(String),

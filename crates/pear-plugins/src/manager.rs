@@ -1,9 +1,9 @@
-use pear_core::{AppConfig, AppEvent, PluginsConfig};
+use pear_core::{AppConfig, AppEvent, PluginsConfig, Track};
 use serde_json::Value;
 
 use crate::error::{PluginError, PluginResult};
 use crate::plugin::{PearPlugin, PluginContext, PluginMeta};
-use crate::schema::{PluginSettings, SettingField};
+use crate::schema::{PluginSettings, SettingField, SettingKind};
 
 /// Snapshot of a plugin's metadata, schema, enabled state, and current settings for UI rendering.
 #[derive(Debug, Clone)]
@@ -24,6 +24,7 @@ struct RegisteredPlugin {
 #[derive(Default)]
 pub struct PluginManager {
     entries: Vec<RegisteredPlugin>,
+    last_track: Option<Track>,
 }
 
 impl PluginManager {
@@ -50,8 +51,10 @@ impl PluginManager {
         for entry in &mut self.entries {
             let meta = entry.plugin.meta();
             let schema = entry.plugin.settings_schema();
+            let mut has_settings = false;
             if let Some(raw_settings) = config.plugins.settings.get(meta.id) {
                 entry.settings.merge_json(meta.id, schema, raw_settings);
+                has_settings = true;
             }
             let desired = config.is_plugin_enabled(meta.id, meta.default_enabled);
             if desired && !entry.enabled {
@@ -60,6 +63,8 @@ impl PluginManager {
             } else if !desired && entry.enabled {
                 entry.enabled = false;
                 entry.plugin.on_disable(ctx);
+            } else if desired && entry.enabled && has_settings {
+                entry.plugin.on_settings_changed(ctx, &entry.settings);
             }
         }
     }
@@ -73,6 +78,7 @@ impl PluginManager {
         enabled: bool,
         ctx: &PluginContext,
     ) -> PluginResult<bool> {
+        let last_track = if enabled { self.last_track.clone() } else { None };
         let entry = self
             .entries
             .iter_mut()
@@ -86,6 +92,10 @@ impl PluginManager {
         entry.enabled = enabled;
         if enabled {
             entry.plugin.on_enable(ctx, &entry.settings);
+            if let Some(track) = last_track {
+                let replay = AppEvent::TrackChanged(Some(track));
+                entry.plugin.on_event(ctx, &entry.settings, &replay);
+            }
         } else {
             entry.plugin.on_disable(ctx);
         }
@@ -125,8 +135,23 @@ impl PluginManager {
         Ok(validated)
     }
 
+    /// Notifies an enabled plugin that its settings or keyring-backed secrets changed.
+    pub fn notify_settings_changed(&mut self, plugin_id: &str, ctx: &PluginContext) {
+        if let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|e| e.plugin.meta().id == plugin_id)
+            && entry.enabled
+        {
+            entry.plugin.on_settings_changed(ctx, &entry.settings);
+        }
+    }
+
     /// Dispatches an [`AppEvent`] to all currently enabled plugins.
     pub fn dispatch_event(&mut self, event: &AppEvent, ctx: &PluginContext) {
+        if let AppEvent::TrackChanged(track) = event {
+            self.last_track = track.clone();
+        }
         for entry in &mut self.entries {
             if entry.enabled {
                 entry.plugin.on_event(ctx, &entry.settings, event);
@@ -167,14 +192,26 @@ impl PluginManager {
     }
 
     /// Exports current enabled flags and settings into [`PluginsConfig`] for persistence.
+    ///
+    /// Secret text fields (`SettingKind::Text { secret: true, .. }`) are stripped so
+    /// secrets are never written to `config.toml` or `settings.json`.
     #[must_use]
     pub fn export_config(&self) -> PluginsConfig {
         let mut cfg = PluginsConfig::default();
         for entry in &self.entries {
             let id = entry.plugin.meta().id.to_owned();
             cfg.enabled.insert(id.clone(), entry.enabled);
-            if !entry.plugin.settings_schema().is_empty() {
-                cfg.settings.insert(id, entry.settings.to_json_value());
+            let schema = entry.plugin.settings_schema();
+            if !schema.is_empty() {
+                let mut value = entry.settings.to_json_value();
+                if let Some(map) = value.as_object_mut() {
+                    for field in schema {
+                        if matches!(field.kind, SettingKind::Text { secret: true, .. }) {
+                            map.remove(field.key);
+                        }
+                    }
+                }
+                cfg.settings.insert(id, value);
             }
         }
         cfg

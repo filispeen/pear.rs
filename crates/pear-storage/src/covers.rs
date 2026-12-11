@@ -1,12 +1,12 @@
 use std::fs;
-use std::io::Cursor;
+use std::io::{Cursor, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use image::{DynamicImage, ImageFormat};
 use tracing::{debug, trace};
-use uuid::Uuid;
 
+use crate::config_store::persist_temp_file;
 use crate::error::{StorageError, StorageResult};
 
 /// Result of storing a cover image in the disk cache.
@@ -62,7 +62,12 @@ impl CoverCache {
     #[must_use]
     pub fn get_path(&self, url: &str) -> Option<PathBuf> {
         let path = self.entry_path(url);
-        if path.is_file() { Some(path) } else { None }
+        if path.is_file() {
+            touch_mtime_best_effort(&path);
+            Some(path)
+        } else {
+            None
+        }
     }
 
     /// Reads a cover image from the cache if present on disk.
@@ -72,6 +77,7 @@ impl CoverCache {
             return Ok(None);
         }
         let data = fs::read(&path)?;
+        touch_mtime_best_effort(&path);
         trace!(path = %path.display(), bytes = data.len(), "read cover from cache");
         Ok(Some(data))
     }
@@ -102,12 +108,13 @@ impl CoverCache {
 
         fs::create_dir_all(&self.dir)?;
         let final_path = self.entry_path(url);
-        let tmp_path = self.dir.join(format!(".tmp-{}.png", Uuid::new_v4()));
-        fs::write(&tmp_path, &bytes)?;
-        if final_path.exists() {
-            let _ = fs::remove_file(&final_path);
-        }
-        fs::rename(&tmp_path, &final_path)?;
+        let mut tmp = tempfile::Builder::new()
+            .prefix(".tmp-")
+            .suffix(".tmp")
+            .tempfile_in(&self.dir)?;
+        tmp.write_all(&bytes)?;
+        tmp.flush()?;
+        persist_temp_file(tmp, &final_path)?;
 
         self.evict_if_needed(&final_path)?;
         debug!(
@@ -185,6 +192,10 @@ impl CoverCache {
         let mut entries = Vec::new();
         for item in fs::read_dir(&self.dir)? {
             let item = item?;
+            let file_name = item.file_name();
+            if file_name.to_string_lossy().starts_with(".tmp") {
+                continue;
+            }
             let path = item.path();
             if path.extension().and_then(|e| e.to_str()) != Some("png") {
                 continue;
@@ -201,6 +212,12 @@ impl CoverCache {
             }
         }
         Ok(entries)
+    }
+}
+
+fn touch_mtime_best_effort(path: &Path) {
+    if let Ok(file) = fs::File::options().write(true).open(path) {
+        let _ = file.set_modified(SystemTime::now());
     }
 }
 
@@ -276,7 +293,10 @@ fn compute_accent_rgb(img: &DynamicImage) -> [u8; 3] {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use image::{ImageBuffer, Rgb};
+    use uuid::Uuid;
 
     use super::*;
 
@@ -315,6 +335,67 @@ mod tests {
         let cache = CoverCache::new(dir.clone(), 1024 * 1024, 256)?;
         let res = cache.put("https://example.com/bad.jpg", b"not-an-image");
         assert!(matches!(res, Err(StorageError::Image(_))));
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    fn make_noisy_png(width: u32, height: u32, seed: u64) -> StorageResult<Vec<u8>> {
+        let mut state = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut img = ImageBuffer::new(width, height);
+        for pixel in img.pixels_mut() {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let r = (state >> 56) as u8;
+            let g = (state >> 48) as u8;
+            let b = (state >> 40) as u8;
+            *pixel = Rgb([r, g, b]);
+        }
+        let mut buf = Cursor::new(Vec::new());
+        DynamicImage::ImageRgb8(img).write_to(&mut buf, ImageFormat::Png)?;
+        Ok(buf.into_inner())
+    }
+
+    #[test]
+    fn cover_cache_ignores_tmp_files_and_evicts_lru_entries() -> StorageResult<()> {
+        let dir = std::env::temp_dir().join(format!("pear-covers-lru-{}", Uuid::new_v4()));
+        let cache = CoverCache::new(dir.clone(), 64 * 1024, 256)?;
+
+        // Each 100x100 noisy PNG is ~30 KiB so two fit within 64 KiB, while a third triggers LRU eviction.
+        let img_a = make_noisy_png(100, 100, 1)?;
+        let img_b = make_noisy_png(100, 100, 2)?;
+        let img_c = make_noisy_png(100, 100, 3)?;
+
+        let saved_a = cache.put("https://example.com/a", &img_a)?;
+        let saved_b = cache.put("https://example.com/b", &img_b)?;
+        assert!(saved_a.path.is_file());
+        assert!(saved_b.path.is_file());
+
+        // Make A older than B, then touch A via get() so B becomes the LRU entry.
+        fs::File::options()
+            .write(true)
+            .open(&saved_a.path)?
+            .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_000))?;
+        fs::File::options()
+            .write(true)
+            .open(&saved_b.path)?
+            .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(2_000))?;
+        assert!(cache.get("https://example.com/a")?.is_some());
+
+        // Stray temporary and non-PNG files must be ignored by accounting and clear().
+        let tmp_png = dir.join(".tmp-stray.png");
+        let tmp_ext = dir.join("partial.tmp");
+        fs::write(&tmp_png, vec![0u8; 4_096])?;
+        fs::write(&tmp_ext, vec![0u8; 4_096])?;
+
+        let saved_c = cache.put("https://example.com/c", &img_c)?;
+        assert!(saved_c.path.is_file());
+        assert!(cache.get_path("https://example.com/a").is_some());
+        assert!(cache.get_path("https://example.com/b").is_none());
+        assert!(cache.get_path("https://example.com/c").is_some());
+
+        assert_eq!(cache.clear()?, 2);
+        assert!(tmp_png.is_file());
+        assert!(tmp_ext.is_file());
+
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

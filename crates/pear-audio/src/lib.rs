@@ -13,13 +13,13 @@ pub use dsp::{
     EqualizerBank, EqualizerPreset, FftTapProducer, SilenceConfig, SpectrumAnalyzer,
     create_fft_tap,
 };
-pub use engine::{AudioEngine, AudioEngineConfig, AudioEngineEvent, AudioSource};
+pub use engine::{AudioEngine, AudioEngineConfig, AudioEngineEvent, AudioSource, PreparedTrack};
 pub use error::{AudioError, AudioResult};
 pub use output::{
     AudioOutputDevice, AudioSink, CpalAudioOutput, NullAudioSink, OutputFormat,
     list_output_devices,
 };
 pub use stream::{
-    HttpRangeStream, ResolveUrlFuture, ResolvedStreamUrl, StreamBufferHandle, StreamConfig,
-    StreamUrlResolver,
+    HttpRangeStream, ResolveUrlFuture, ResolvedStreamUrl, StreamBufferHandle, StreamCancelToken,
+    StreamConfig, StreamUrlResolver, effective_stream_user_agent,
 };

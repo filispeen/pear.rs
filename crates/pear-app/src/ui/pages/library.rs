@@ -6,7 +6,7 @@ use gpui_kit::{
     AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, div, uniform_list,
 };
-use pear_core::{AppCommand, LikeStatus, Track};
+use pear_core::{AppCommand, Track};
 
 use crate::app::{AppShell, LibraryTab};
 use crate::router::Route;
@@ -55,7 +55,10 @@ pub fn render_library(shell: &AppShell, cx: &mut Context<AppShell>) -> impl Into
                         .toggled(selected)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.library_tab = tab;
-                            if matches!(tab, LibraryTab::Playlists | LibraryTab::History) {
+                            if matches!(
+                                tab,
+                                LibraryTab::Playlists | LibraryTab::Liked | LibraryTab::History
+                            ) {
                                 this.load_library(cx);
                             }
                             cx.notify();
@@ -154,33 +157,29 @@ fn render_liked_tab(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElement 
         .map(|t| t.id.clone());
 
     let liked_rows: Vec<_> = shell
-        .queue_entries
+        .liked_tracks
         .iter()
         .enumerate()
-        .filter(|(_, entry)| {
-            let status = shell
-                .snapshot
-                .current_track
-                .as_ref()
-                .filter(|curr| curr.id == entry.track.id)
-                .map_or(entry.track.like_status, |curr| curr.like_status);
-            matches!(status, LikeStatus::Like)
-        })
-        .map(|(idx, entry)| {
-            let is_playing = current_id.as_ref() == Some(&entry.track.id);
-            let cover = entry
-                .track
+        .map(|(idx, track)| {
+            let is_playing = current_id.as_ref() == Some(&track.id);
+            let cover = track
                 .best_thumbnail(120)
                 .and_then(|t| shell.covers.get_ready(&t.url))
                 .map(std::path::PathBuf::as_path);
             track_list::render_track_row(
                 "lib-liked-row",
                 idx,
-                &entry.track,
+                track,
                 cover,
                 is_playing,
                 move |this, _| {
-                    this.dispatch(AppCommand::JumpToQueueIndex(idx));
+                    let tracks = this.liked_tracks.clone();
+                    if idx < tracks.len() {
+                        this.dispatch(AppCommand::PlayTracks {
+                            tracks,
+                            start_index: idx,
+                        });
+                    }
                 },
                 cx,
             )

@@ -61,6 +61,64 @@ fn sponsor_category_color(category: SponsorCategory) -> Hsla {
     }
 }
 
+/// Updates the active seek scrub preview while dragging across the seek bar or shell window.
+pub fn handle_seek_scrub_move(
+    this: &mut AppShell,
+    event: &MouseMoveEvent,
+    cx: &mut Context<AppShell>,
+) {
+    let Some(prev_ms) = this.seek_scrub_ms else {
+        return;
+    };
+    let dur = this.snapshot.duration_ms;
+    if this.snapshot.current_track.is_none() || dur == 0 {
+        this.seek_scrub_ms = None;
+        cx.notify();
+        return;
+    }
+    if event.pressed_button != Some(MouseButton::Left) {
+        this.seek_scrub_ms = None;
+        this.snapshot.position_ms = prev_ms;
+        this.dispatch(AppCommand::SeekTo {
+            position_ms: prev_ms,
+        });
+        cx.notify();
+        return;
+    }
+    let bounds = this.seek_bar_bounds.get();
+    if let Some(ratio) = pointer_x_to_ratio(event.position.x, bounds) {
+        let target_ms = ratio_to_position_ms(ratio, dur);
+        if target_ms != prev_ms {
+            this.seek_scrub_ms = Some(target_ms);
+            cx.notify();
+        }
+    }
+}
+
+/// Finalizes an active seek scrub on pointer release inside or outside the seek bar.
+pub fn finish_seek_scrub(
+    this: &mut AppShell,
+    event: &MouseUpEvent,
+    cx: &mut Context<AppShell>,
+) {
+    let Some(scrub_ms) = this.seek_scrub_ms.take() else {
+        return;
+    };
+    let dur = this.snapshot.duration_ms;
+    let final_ms = if dur > 0 {
+        let bounds = this.seek_bar_bounds.get();
+        pointer_x_to_ratio(event.position.x, bounds)
+            .map_or(scrub_ms, |ratio| ratio_to_position_ms(ratio, dur))
+    } else {
+        scrub_ms
+    };
+    this.snapshot.position_ms = final_ms;
+    this.dispatch(AppCommand::SeekTo {
+        position_ms: final_ms,
+    });
+    cx.notify();
+}
+
 /// Pixel-accurate interactive seek bar with buffering overlays and SponsorBlock markers.
 pub fn render_seek_bar(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoElement {
     let snap = &shell.snapshot;
@@ -94,6 +152,12 @@ pub fn render_seek_bar(shell: &AppShell, cx: &mut Context<AppShell>) -> impl Int
     let interactive = has_track && duration_ms > 0;
 
     div()
+        .on_mouse_up_out(
+            MouseButton::Left,
+            cx.listener(|this, event: &MouseUpEvent, _window, cx| {
+                finish_seek_scrub(this, event, cx);
+            }),
+        )
         .id("pb-seek-bar")
         .role(Role::Slider)
         .aria_label("Playback progress")
@@ -119,51 +183,12 @@ pub fn render_seek_bar(shell: &AppShell, cx: &mut Context<AppShell>) -> impl Int
             }),
         )
         .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _window, cx| {
-            let Some(prev_ms) = this.seek_scrub_ms else {
-                return;
-            };
-            let dur = this.snapshot.duration_ms;
-            if this.snapshot.current_track.is_none() || dur == 0 {
-                this.seek_scrub_ms = None;
-                cx.notify();
-                return;
-            }
-            if event.pressed_button != Some(MouseButton::Left) {
-                this.seek_scrub_ms = None;
-                this.dispatch(AppCommand::SeekTo {
-                    position_ms: prev_ms,
-                });
-                cx.notify();
-                return;
-            }
-            let bounds = this.seek_bar_bounds.get();
-            if let Some(ratio) = pointer_x_to_ratio(event.position.x, bounds) {
-                let target_ms = ratio_to_position_ms(ratio, dur);
-                if target_ms != prev_ms {
-                    this.seek_scrub_ms = Some(target_ms);
-                    cx.notify();
-                }
-            }
+            handle_seek_scrub_move(this, event, cx);
         }))
         .on_mouse_up(
             MouseButton::Left,
             cx.listener(|this, event: &MouseUpEvent, _window, cx| {
-                let Some(scrub_ms) = this.seek_scrub_ms.take() else {
-                    return;
-                };
-                let dur = this.snapshot.duration_ms;
-                let final_ms = if dur > 0 {
-                    let bounds = this.seek_bar_bounds.get();
-                    pointer_x_to_ratio(event.position.x, bounds)
-                        .map_or(scrub_ms, |ratio| ratio_to_position_ms(ratio, dur))
-                } else {
-                    scrub_ms
-                };
-                this.snapshot.position_ms = final_ms;
-                this.dispatch(AppCommand::SeekTo {
-                    position_ms: final_ms,
-                });
-                cx.notify();
+                finish_seek_scrub(this, event, cx);
             }),
         )
         // Invisible layout probe capturing the exact screen bounds for pointer-to-time math.

@@ -1,18 +1,21 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context as _;
 use pear_audio::{
-    AudioEngine, AudioEngineConfig, AudioEngineEvent, AudioSource, DecodeHint, NullAudioSink,
-    StreamUrlResolver,
+    AudioEngine, AudioEngineConfig, AudioEngineEvent, AudioError, AudioSource, DecodeHint,
+    NullAudioSink, PreparedTrack, StreamUrlResolver,
 };
 use pear_core::{
-    AppCommand, AppConfig, AppEvent, BrowseItem, EventBus, PlaybackQueue, PlaybackStatus,
-    PlayerSnapshot, ToastLevel, Track, TrackId,
+    AppCommand, AppConfig, AppEvent, BrowseItem, EventBus, LikeStatus, PlaybackQueue,
+    PlaybackStatus, PlayerSnapshot, RepeatMode, ToastLevel, Track, TrackId,
 };
-use pear_storage::{AppPaths, ConfigStore, CoverCache, StorageDb};
+use pear_plugins::{builtin_secret_setting_keys, plugin_secret_key};
+use pear_storage::{AppPaths, ConfigStore, CoverCache, SecretVault, StorageDb};
 use pear_ytm::{
-    AudioQuality, ResolvedAudioStream, RustyPipeYtmProvider, YtmProvider, YtmStreamUrlResolver,
+    AudioQuality, InnerTubeActionsClient, ResolvedAudioStream, RustyPipeYtmProvider, YtmActions,
+    YtmAuthManager, YtmError, YtmProvider, YtmStreamUrlResolver,
 };
 use reqwest::Client;
 use tokio::runtime::Handle;
@@ -25,9 +28,11 @@ const INITIAL_FEED_TRACK_LIMIT: usize = 25;
 /// Runtime dependencies injected into [`spawn_app_controller`].
 pub struct ControllerDeps {
     pub provider: Arc<dyn YtmProvider>,
+    pub ytm_actions: Arc<dyn YtmActions>,
     pub db: StorageDb,
     pub config_store: ConfigStore,
     pub cover_cache: CoverCache,
+    pub secrets: SecretVault,
     pub http_client: Client,
     pub audio: AudioEngine,
 }
@@ -52,13 +57,16 @@ pub fn bootstrap_production(bus: &EventBus, handle: &Handle) -> anyhow::Result<A
         .context("failed to create pear-rs data directories")?;
 
     let config_store = ConfigStore::new(paths.config_file_path());
-    let config = match config_store.load_or_default() {
+    let mut config = match config_store.load_or_default() {
         Ok(loaded) => loaded,
         Err(err) => {
             warn!(%err, "failed to load config.toml, using defaults");
             AppConfig::default()
         }
     };
+
+    let secrets = SecretVault::system();
+    migrate_plaintext_plugin_secrets(&mut config, &secrets, &config_store);
 
     let db = StorageDb::open(paths.db_path()).context("failed to open SQLite database")?;
     let cover_cache = CoverCache::new(
@@ -70,6 +78,8 @@ pub fn bootstrap_production(bus: &EventBus, handle: &Handle) -> anyhow::Result<A
 
     let http_client = Client::builder()
         .user_agent("pear-rs/0.1")
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(20))
         .build()
         .context("failed to build HTTP client")?;
 
@@ -83,6 +93,10 @@ pub fn bootstrap_production(bus: &EventBus, handle: &Handle) -> anyhow::Result<A
         }
     };
     let provider: Arc<dyn YtmProvider> = Arc::new(provider_impl);
+    let ytm_actions: Arc<dyn YtmActions> = Arc::new(InnerTubeActionsClient::new(
+        YtmAuthManager::new(secrets.clone(), http_client.clone()),
+        http_client.clone(),
+    ));
 
     let engine_config = AudioEngineConfig {
         output_device_id: config.audio.preferred_device.clone(),
@@ -122,13 +136,75 @@ pub fn bootstrap_production(bus: &EventBus, handle: &Handle) -> anyhow::Result<A
         config,
         deps: ControllerDeps {
             provider,
+            ytm_actions,
             db,
             config_store,
             cover_cache,
+            secrets,
             http_client,
             audio,
         },
     })
+}
+
+/// Migrates plaintext secret plugin settings from `config.toml` into the system keyring.
+///
+/// Keys are removed from `config.plugins.settings` and written back to disk only when
+/// `secrets.set(...)` succeeds. On keyring failure, the value stays in `config.toml`.
+fn migrate_plaintext_plugin_secrets(
+    config: &mut AppConfig,
+    secrets: &SecretVault,
+    config_store: &ConfigStore,
+) {
+    let mut migrated_any = false;
+    for (plugin_id, key) in builtin_secret_setting_keys() {
+        let plaintext = config
+            .plugins
+            .settings
+            .get(plugin_id)
+            .and_then(serde_json::Value::as_object)
+            .and_then(|obj| obj.get(key))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|val| !val.is_empty())
+            .map(str::to_owned);
+
+        let Some(secret_value) = plaintext else {
+            continue;
+        };
+
+        let secret_key = plugin_secret_key(plugin_id, key);
+        match secrets.set(&secret_key, &secret_value) {
+            Ok(()) => {
+                if let Some(obj) = config
+                    .plugins
+                    .settings
+                    .get_mut(plugin_id)
+                    .and_then(serde_json::Value::as_object_mut)
+                {
+                    obj.remove(key);
+                }
+                migrated_any = true;
+                info!(
+                    plugin_id,
+                    key,
+                    "migrated plaintext plugin secret from config.toml to system keyring"
+                );
+            }
+            Err(err) => {
+                warn!(
+                    plugin_id,
+                    key,
+                    %err,
+                    "failed to migrate plugin secret to system keyring; keeping value in config.toml"
+                );
+            }
+        }
+    }
+
+    if migrated_any && let Err(err) = config_store.save(config) {
+        warn!(%err, "failed to save config.toml after migrating plugin secrets");
+    }
 }
 
 enum InternalMessage {
@@ -137,6 +213,10 @@ enum InternalMessage {
         track_id: TrackId,
         duration_ms: Option<u64>,
         result: Result<ResolvedAudioStream, String>,
+    },
+    CrossfadePrepared {
+        generation: u64,
+        track: Box<PreparedTrack>,
     },
     InitialFeedLoaded(Vec<Track>),
     RadioLoaded {
@@ -156,6 +236,10 @@ enum PersistOp {
         played_ms: u64,
     },
     UpsertTrack(Box<Track>),
+    SetTrackRating {
+        track: Box<Track>,
+        status: LikeStatus,
+    },
 }
 
 struct AppController {
@@ -164,13 +248,16 @@ struct AppController {
     deps: ControllerDeps,
     stream_resolver: Arc<dyn StreamUrlResolver>,
     internal_tx: flume::Sender<InternalMessage>,
-    persist_tx: flume::Sender<PersistOp>,
+    persist_tx: Option<flume::Sender<PersistOp>>,
+    persist_handle: Option<tokio::task::JoinHandle<()>>,
     config: AppConfig,
     queue: PlaybackQueue,
+    ratings_cache: HashMap<TrackId, LikeStatus>,
     snapshot: PlayerSnapshot,
     active_loaded_track: Option<TrackId>,
     pending_load_track: Option<TrackId>,
     load_generation: u64,
+    crossfade_generation: u64,
 }
 
 impl AppController {
@@ -188,7 +275,7 @@ impl AppController {
         let (persist_tx, persist_rx) = flume::unbounded::<PersistOp>();
         let persist_db = deps.db.clone();
         let persist_store = deps.config_store.clone();
-        handle.spawn_blocking(move || {
+        let persist_handle = handle.spawn_blocking(move || {
             while let Ok(op) = persist_rx.recv() {
                 match op {
                     PersistOp::SaveQueue { queue, position_ms } => {
@@ -211,6 +298,11 @@ impl AppController {
                             debug!(%err, "failed to cache track metadata");
                         }
                     }
+                    PersistOp::SetTrackRating { track, status } => {
+                        if let Err(err) = persist_db.set_track_rating(&track, status) {
+                            warn!(%err, track_id = %track.id, "failed to persist track rating");
+                        }
+                    }
                 }
             }
         });
@@ -229,40 +321,70 @@ impl AppController {
             deps,
             stream_resolver,
             internal_tx,
-            persist_tx,
+            persist_tx: Some(persist_tx),
+            persist_handle: Some(persist_handle),
             config: initial_config,
             queue: PlaybackQueue::new(),
+            ratings_cache: HashMap::new(),
             snapshot,
             active_loaded_track: None,
             pending_load_track: None,
             load_generation: 0,
+            crossfade_generation: 0,
         }
+    }
+
+    fn hydrate_track_rating(&self, track: &mut Track) {
+        track.like_status = self
+            .ratings_cache
+            .get(&track.id)
+            .copied()
+            .unwrap_or(LikeStatus::Indifferent);
     }
 
     async fn initialize(&mut self) {
         let db = self.deps.db.clone();
-        let saved = tokio::task::spawn_blocking(move || db.load_queue()).await;
-        match saved {
-            Ok(Ok(Some(state))) if !state.queue.is_empty() => {
-                info!(
-                    tracks = state.queue.len(),
-                    position_ms = state.position_ms,
-                    "restored saved playback queue"
-                );
-                self.queue = state.queue;
-                self.snapshot.position_ms = state.position_ms;
-                self.snapshot.status = PlaybackStatus::Paused;
-                self.sync_snapshot_from_queue();
-            }
-            Ok(Ok(_)) => {
-                self.spawn_initial_feed_fetch();
-            }
-            Ok(Err(err)) => {
-                warn!(%err, "failed to load saved playback queue");
-                self.spawn_initial_feed_fetch();
+        let startup = tokio::task::spawn_blocking(move || {
+            let ratings = db.list_all_track_ratings();
+            let saved_queue = db.load_queue();
+            (ratings, saved_queue)
+        })
+        .await;
+
+        match startup {
+            Ok((ratings_res, queue_res)) => {
+                match ratings_res {
+                    Ok(ratings) => {
+                        self.ratings_cache = ratings;
+                    }
+                    Err(err) => {
+                        warn!(%err, "failed to load track ratings cache");
+                    }
+                }
+                match queue_res {
+                    Ok(Some(state)) if !state.queue.is_empty() => {
+                        info!(
+                            tracks = state.queue.len(),
+                            position_ms = state.position_ms,
+                            "restored saved playback queue"
+                        );
+                        self.queue = state.queue;
+                        self.queue.hydrate_ratings(&self.ratings_cache);
+                        self.snapshot.position_ms = state.position_ms;
+                        self.snapshot.status = PlaybackStatus::Paused;
+                        self.sync_snapshot_from_queue();
+                    }
+                    Ok(_) => {
+                        self.spawn_initial_feed_fetch();
+                    }
+                    Err(err) => {
+                        warn!(%err, "failed to load saved playback queue");
+                        self.spawn_initial_feed_fetch();
+                    }
+                }
             }
             Err(err) => {
-                warn!(%err, "queue restore task failed");
+                warn!(%err, "startup storage restore task failed");
                 self.spawn_initial_feed_fetch();
             }
         }
@@ -270,6 +392,11 @@ impl AppController {
         // Brief delay so the UI entity can register its EventBus subscription before initial sync.
         tokio::time::sleep(Duration::from_millis(60)).await;
         self.publish_queue_and_state();
+    }
+
+    fn invalidate_crossfade(&mut self) {
+        self.crossfade_generation = self.crossfade_generation.wrapping_add(1);
+        self.deps.audio.cancel_crossfade();
     }
 
     fn spawn_initial_feed_fetch(&self) {
@@ -345,29 +472,33 @@ impl AppController {
     }
 
     fn persist_queue_async(&self) {
-        let _ = self.persist_tx.send(PersistOp::SaveQueue {
-            queue: Box::new(self.queue.clone()),
-            position_ms: self.snapshot.position_ms,
-        });
+        if let Some(tx) = &self.persist_tx {
+            let _ = tx.send(PersistOp::SaveQueue {
+                queue: Box::new(self.queue.clone()),
+                position_ms: self.snapshot.position_ms,
+            });
+        }
     }
 
     fn persist_config_async(&self) {
-        let _ = self
-            .persist_tx
-            .send(PersistOp::SaveConfig(Box::new(self.config.clone())));
+        if let Some(tx) = &self.persist_tx {
+            let _ = tx.send(PersistOp::SaveConfig(Box::new(self.config.clone())));
+        }
     }
 
     fn record_history_async(&self, track: Track, played_ms: u64) {
-        let _ = self.persist_tx.send(PersistOp::RecordHistory {
-            track: Box::new(track),
-            played_ms,
-        });
+        if let Some(tx) = &self.persist_tx {
+            let _ = tx.send(PersistOp::RecordHistory {
+                track: Box::new(track),
+                played_ms,
+            });
+        }
     }
 
     fn cache_track_metadata_and_cover(&self, track: &Track) {
-        let _ = self
-            .persist_tx
-            .send(PersistOp::UpsertTrack(Box::new(track.clone())));
+        if let Some(tx) = &self.persist_tx {
+            let _ = tx.send(PersistOp::UpsertTrack(Box::new(track.clone())));
+        }
 
         let Some(url) = track.best_thumbnail(256).map(|thumb| thumb.url.clone()) else {
             return;
@@ -419,6 +550,8 @@ impl AppController {
     }
 
     fn start_loading_current_track(&mut self) {
+        self.invalidate_crossfade();
+
         let Some(track) = self.queue.current_track().cloned() else {
             let _ = self.deps.audio.stop();
             self.active_loaded_track = None;
@@ -518,6 +651,7 @@ impl AppController {
                 }
             }
             AppCommand::Stop => {
+                self.invalidate_crossfade();
                 self.load_generation = self.load_generation.wrapping_add(1);
                 self.active_loaded_track = None;
                 self.pending_load_track = None;
@@ -529,12 +663,14 @@ impl AppController {
                 self.publish_state();
             }
             AppCommand::NextTrack => {
+                self.invalidate_crossfade();
                 if self.queue.advance_next(true).is_some() {
                     self.persist_queue_async();
                     self.start_loading_current_track();
                 }
             }
             AppCommand::PreviousTrack => {
+                self.invalidate_crossfade();
                 self.sync_live_position();
                 if self.snapshot.position_ms > 3_000 && self.active_loaded_track.is_some() {
                     if let Err(err) = self.deps.audio.seek(0) {
@@ -549,6 +685,7 @@ impl AppController {
                 }
             }
             AppCommand::SeekTo { position_ms } => {
+                self.invalidate_crossfade();
                 let target = if self.snapshot.duration_ms > 0 {
                     position_ms.min(self.snapshot.duration_ms)
                 } else {
@@ -597,18 +734,21 @@ impl AppController {
                 }
             }
             AppCommand::SetRepeatMode(mode) => {
+                self.invalidate_crossfade();
                 self.queue.set_repeat_mode(mode);
                 self.sync_snapshot_from_queue();
                 self.persist_queue_async();
                 self.publish_queue_and_state();
             }
             AppCommand::CycleRepeatMode => {
+                self.invalidate_crossfade();
                 self.queue.cycle_repeat_mode();
                 self.sync_snapshot_from_queue();
                 self.persist_queue_async();
                 self.publish_queue_and_state();
             }
             AppCommand::ToggleShuffle => {
+                self.invalidate_crossfade();
                 self.queue.toggle_shuffle();
                 self.sync_snapshot_from_queue();
                 self.persist_queue_async();
@@ -618,43 +758,69 @@ impl AppController {
                 tracks,
                 start_index,
             } => {
+                self.invalidate_crossfade();
                 if self.queue.replace_with(tracks, start_index).is_ok() {
+                    self.queue.hydrate_ratings(&self.ratings_cache);
                     self.persist_queue_async();
                     self.start_loading_current_track();
                 }
             }
-            AppCommand::EnqueueNext(track) => {
+            AppCommand::EnqueueNext(mut track) => {
+                self.invalidate_crossfade();
+                self.hydrate_track_rating(&mut track);
                 self.queue.insert_next(track);
                 self.sync_snapshot_from_queue();
                 self.persist_queue_async();
                 self.publish_queue_and_state();
             }
-            AppCommand::EnqueueBack(track) => {
+            AppCommand::EnqueueBack(mut track) => {
+                self.invalidate_crossfade();
+                self.hydrate_track_rating(&mut track);
                 self.queue.push_back(track);
                 self.sync_snapshot_from_queue();
                 self.persist_queue_async();
                 self.publish_queue_and_state();
             }
             AppCommand::JumpToQueueIndex(idx) => {
+                self.invalidate_crossfade();
                 if self.queue.jump_to(idx).is_ok() {
                     self.persist_queue_async();
                     self.start_loading_current_track();
                 }
             }
             AppCommand::RemoveQueueIndex(idx) => {
+                self.invalidate_crossfade();
                 let removing_current = self.queue.current_index() == Some(idx);
                 let was_playing = self.snapshot.is_playing();
+                let was_buffering = matches!(self.snapshot.status, PlaybackStatus::Buffering);
                 if self.queue.remove_at(idx).is_ok() {
+                    if removing_current {
+                        let _ = self.deps.audio.stop();
+                        self.load_generation = self.load_generation.wrapping_add(1);
+                        self.active_loaded_track = None;
+                        self.pending_load_track = None;
+                        self.snapshot.position_ms = 0;
+                        self.snapshot.buffered.clear();
+                        self.snapshot.sponsor_segments.clear();
+                        self.snapshot.error_message = None;
+                    }
                     self.persist_queue_async();
-                    if self.queue.is_empty() || (removing_current && was_playing) {
+                    if self.queue.is_empty() || (removing_current && (was_playing || was_buffering))
+                    {
                         self.start_loading_current_track();
                     } else {
                         self.sync_snapshot_from_queue();
+                        if removing_current {
+                            self.bus.publish_event(AppEvent::TrackChanged(
+                                self.snapshot.current_track.clone(),
+                            ));
+                        }
                         self.publish_queue_and_state();
                     }
                 }
             }
             AppCommand::MoveQueueEntry { from, to } => {
+                self.invalidate_crossfade();
                 if self.queue.move_entry(from, to).is_ok() {
                     self.sync_snapshot_from_queue();
                     self.persist_queue_async();
@@ -662,18 +828,85 @@ impl AppController {
                 }
             }
             AppCommand::ClearQueue => {
+                self.invalidate_crossfade();
                 self.queue.clear();
                 self.persist_queue_async();
                 self.start_loading_current_track();
             }
             AppCommand::SetLikeStatus { track_id, status } => {
+                match status {
+                    LikeStatus::Indifferent => {
+                        self.ratings_cache.remove(&track_id);
+                    }
+                    LikeStatus::Like | LikeStatus::Dislike => {
+                        self.ratings_cache.insert(track_id.clone(), status);
+                    }
+                }
+
+                let _ = self.queue.set_track_like_status(&track_id, status);
                 if let Some(track) = &mut self.snapshot.current_track
                     && track.id == track_id
                 {
                     track.like_status = status;
-                    self.sync_live_position();
-                    self.publish_state();
                 }
+
+                let persist_track = self
+                    .snapshot
+                    .current_track
+                    .as_ref()
+                    .filter(|t| t.id == track_id)
+                    .cloned()
+                    .or_else(|| {
+                        self.queue
+                            .entries()
+                            .iter()
+                            .find(|e| e.track.id == track_id)
+                            .map(|e| e.track.clone())
+                    })
+                    .or_else(|| {
+                        matches!(status, LikeStatus::Indifferent)
+                            .then(|| Track::new(track_id.clone(), ""))
+                    });
+                if let Some(track) = persist_track
+                    && let Some(tx) = &self.persist_tx
+                {
+                    let _ = tx.send(PersistOp::SetTrackRating {
+                        track: Box::new(track),
+                        status,
+                    });
+                }
+
+                self.sync_live_position();
+                self.publish_queue_and_state();
+
+                let ytm_actions = Arc::clone(&self.deps.ytm_actions);
+                let bus = self.bus.clone();
+                self.handle.spawn(async move {
+                    match ytm_actions.set_like_status(&track_id, status).await {
+                        Ok(()) => {}
+                        Err(YtmError::AuthRequired) => {
+                            debug!(
+                                %track_id,
+                                ?status,
+                                "skipping remote rating sync: YouTube Music auth not configured"
+                            );
+                        }
+                        Err(err) => {
+                            warn!(
+                                %track_id,
+                                ?status,
+                                %err,
+                                "failed to sync track rating to YouTube Music"
+                            );
+                            bus.publish_event(AppEvent::Toast {
+                                level: ToastLevel::Warning,
+                                message: format!(
+                                    "Saved rating locally, but YouTube Music sync failed: {err}"
+                                ),
+                            });
+                        }
+                    }
+                });
             }
             AppCommand::StartRadio(track_id) => {
                 let provider = Arc::clone(&self.deps.provider);
@@ -738,6 +971,7 @@ impl AppController {
                     .publish_event(AppEvent::ConfigChanged(Box::new(self.config.clone())));
                 self.publish_state();
             }
+            AppCommand::Shutdown(_) => {}
         }
     }
 
@@ -782,8 +1016,21 @@ impl AppController {
                     }
                 }
             }
+            InternalMessage::CrossfadePrepared { generation, track } => {
+                if generation != self.crossfade_generation {
+                    debug!(
+                        track_id = ?track.track_id(),
+                        "ignoring stale prepared crossfade track"
+                    );
+                    return;
+                }
+                if let Err(err) = self.deps.audio.queue_prepared_crossfade(*track) {
+                    warn!(%err, "failed to queue prepared crossfade track");
+                }
+            }
             InternalMessage::InitialFeedLoaded(tracks) => {
                 if self.queue.is_empty() && self.queue.replace_with(tracks, 0).is_ok() {
+                    self.queue.hydrate_ratings(&self.ratings_cache);
                     self.snapshot.status = PlaybackStatus::Paused;
                     self.snapshot.position_ms = 0;
                     self.sync_snapshot_from_queue();
@@ -799,6 +1046,7 @@ impl AppController {
                     return;
                 }
                 if self.queue.replace_with(tracks, 0).is_ok() {
+                    self.queue.hydrate_ratings(&self.ratings_cache);
                     self.persist_queue_async();
                     self.start_loading_current_track();
                 }
@@ -869,12 +1117,110 @@ impl AppController {
             }
             AudioEngineEvent::CrossfadePrepareNext { remaining_ms } => {
                 debug!(remaining_ms, "crossfade prepare-next signal received");
+                if self.queue.repeat_mode() == RepeatMode::One {
+                    return;
+                }
+                let Some(next_entry) = self.queue.peek_next() else {
+                    return;
+                };
+                let next_track = next_entry.track.clone();
+                let generation = self.crossfade_generation;
+                let provider = Arc::clone(&self.deps.provider);
+                let audio = self.deps.audio.clone();
+                let stream_resolver = Arc::clone(&self.stream_resolver);
+                let tx = self.internal_tx.clone();
+
+                self.handle.spawn(async move {
+                    let resolved = match provider
+                        .resolve_audio_stream(&next_track.id, AudioQuality::High)
+                        .await
+                    {
+                        Ok(r) => r,
+                        Err(err) => {
+                            warn!(
+                                track_id = %next_track.id,
+                                %err,
+                                "failed to resolve next track for crossfade"
+                            );
+                            return;
+                        }
+                    };
+                    let hint = DecodeHint::from_mime_type(resolved.mime_type.clone());
+                    let source = AudioSource::HttpStream {
+                        track_id: next_track.id.clone(),
+                        resolved: resolved.into_audio_resolved(),
+                        hint,
+                        resolver: Some(stream_resolver),
+                    };
+                    match audio
+                        .prepare_track(
+                            source,
+                            Some(next_track.id.clone()),
+                            next_track.duration_ms,
+                        )
+                        .await
+                    {
+                        Ok(prepared) => {
+                            let _ = tx.send(InternalMessage::CrossfadePrepared {
+                                generation,
+                                track: Box::new(prepared),
+                            });
+                        }
+                        Err(AudioError::Cancelled) => {
+                            debug!(
+                                track_id = %next_track.id,
+                                "crossfade track preparation cancelled"
+                            );
+                        }
+                        Err(err) => {
+                            warn!(
+                                track_id = %next_track.id,
+                                %err,
+                                "failed to prepare next track for crossfade"
+                            );
+                        }
+                    }
+                });
             }
             AudioEngineEvent::CrossfadeCompleted {
                 track_id,
                 duration_ms,
             } => {
                 debug!(?track_id, duration_ms, "crossfade completed");
+                if let (Some(completed_id), Some(next)) =
+                    (track_id.as_ref(), self.queue.peek_next())
+                    && completed_id == &next.track.id
+                {
+                    if let Some(finished) = self.snapshot.current_track.clone() {
+                        let played_ms = self.snapshot.duration_ms.max(self.snapshot.position_ms);
+                        self.record_history_async(finished, played_ms);
+                    }
+                    let Some(next_track) = self.queue.advance_next(false).map(|e| e.track.clone())
+                    else {
+                        self.start_loading_current_track();
+                        return;
+                    };
+                    self.active_loaded_track = Some(next_track.id.clone());
+                    self.pending_load_track = None;
+                    self.snapshot.status = PlaybackStatus::Playing;
+                    self.snapshot.position_ms = self.deps.audio.position_ms();
+                    self.snapshot.duration_ms = if duration_ms > 0 {
+                        duration_ms
+                    } else {
+                        next_track.duration_ms.unwrap_or(0)
+                    };
+                    self.snapshot.buffered.clear();
+                    self.snapshot.sponsor_segments.clear();
+                    self.snapshot.error_message = None;
+                    self.sync_snapshot_from_queue();
+                    self.persist_queue_async();
+                    self.cache_track_metadata_and_cover(&next_track);
+                    self.bus
+                        .publish_event(AppEvent::TrackChanged(Some(next_track)));
+                    self.publish_queue_and_state();
+                } else {
+                    self.start_loading_current_track();
+                }
             }
             AudioEngineEvent::SilenceChanged(is_silent) => {
                 debug!(is_silent, "silence detector state changed");
@@ -913,12 +1259,26 @@ pub fn spawn_app_controller(
         info!("app controller started");
         controller.initialize().await;
 
+        let mut shutdown_done = false;
         loop {
             tokio::select! {
                 res = cmd_rx.recv_async() => {
                     let Ok(command) = res else {
                         break;
                     };
+                    if let AppCommand::Shutdown(ack) = command {
+                        controller.sync_live_position();
+                        controller.persist_queue_async();
+                        let audio = controller.deps.audio.clone();
+                        let _ = tokio::task::spawn_blocking(move || audio.shutdown()).await;
+                        drop(controller.persist_tx.take());
+                        if let Some(h) = controller.persist_handle.take() {
+                            let _ = h.await;
+                        }
+                        let _ = ack.send(());
+                        shutdown_done = true;
+                        break;
+                    }
                     controller.handle_command(command);
                 }
                 res = internal_rx.recv_async() => {
@@ -936,7 +1296,14 @@ pub fn spawn_app_controller(
             }
         }
 
-        controller.deps.audio.shutdown();
+        if !shutdown_done {
+            let audio = controller.deps.audio.clone();
+            let _ = tokio::task::spawn_blocking(move || audio.shutdown()).await;
+            drop(controller.persist_tx.take());
+            if let Some(h) = controller.persist_handle.take() {
+                let _ = h.await;
+            }
+        }
         info!("app controller stopped");
     });
 }
@@ -944,13 +1311,15 @@ pub fn spawn_app_controller(
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+    use std::sync::Mutex;
 
     use pear_core::{
-        Album, AlbumId, Artist, ArtistId, BrowseSection, Playlist, PlaylistId, SearchFilter,
-        SearchResults,
+        Album, AlbumId, Artist, ArtistId, BrowseSection, BufferedRange, Playlist, PlaylistId,
+        PlaylistSummary, SearchFilter, SearchResults, SponsorCategory, SponsorSegment,
     };
-    use pear_ytm::{LyricsResult, MoodCategory, YtmError, YtmFuture};
+    use pear_ytm::{LibrarySnapshot, LyricsResult, MoodCategory, PlaylistPrivacy, YtmFuture};
 
     use super::*;
 
@@ -961,8 +1330,100 @@ mod tests {
         std::env::temp_dir().join(format!("pear-app-{prefix}-{}-{seq}", std::process::id()))
     }
 
+    #[derive(Clone)]
+    enum MockLikeOutcome {
+        Ok,
+        AuthRequired,
+        ClientError(String),
+    }
+
+    struct MockYtmActions {
+        outcome: MockLikeOutcome,
+        calls: Arc<Mutex<Vec<(TrackId, LikeStatus)>>>,
+    }
+
+    impl MockYtmActions {
+        fn new(outcome: MockLikeOutcome) -> Self {
+            Self {
+                outcome,
+                calls: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+    }
+
+    impl YtmActions for MockYtmActions {
+        fn set_like_status<'a>(
+            &'a self,
+            track_id: &'a TrackId,
+            status: LikeStatus,
+        ) -> YtmFuture<'a, ()> {
+            let track_id = track_id.clone();
+            let outcome = self.outcome.clone();
+            let calls = Arc::clone(&self.calls);
+            Box::pin(async move {
+                if let Ok(mut guard) = calls.lock() {
+                    guard.push((track_id, status));
+                }
+                match outcome {
+                    MockLikeOutcome::Ok => Ok(()),
+                    MockLikeOutcome::AuthRequired => Err(YtmError::AuthRequired),
+                    MockLikeOutcome::ClientError(msg) => Err(YtmError::Client(msg)),
+                }
+            })
+        }
+
+        fn create_playlist<'a>(
+            &'a self,
+            _title: &'a str,
+            _description: &'a str,
+            _privacy: PlaylistPrivacy,
+            _track_ids: &'a [TrackId],
+        ) -> YtmFuture<'a, PlaylistId> {
+            Box::pin(async { Err(YtmError::AuthRequired) })
+        }
+
+        fn add_tracks_to_playlist<'a>(
+            &'a self,
+            _playlist_id: &'a PlaylistId,
+            _track_ids: &'a [TrackId],
+        ) -> YtmFuture<'a, ()> {
+            Box::pin(async { Err(YtmError::AuthRequired) })
+        }
+
+        fn remove_track_from_playlist<'a>(
+            &'a self,
+            _playlist_id: &'a PlaylistId,
+            _track_id: &'a TrackId,
+            _set_video_id: &'a str,
+        ) -> YtmFuture<'a, ()> {
+            Box::pin(async { Err(YtmError::AuthRequired) })
+        }
+
+        fn delete_playlist<'a>(&'a self, _playlist_id: &'a PlaylistId) -> YtmFuture<'a, ()> {
+            Box::pin(async { Err(YtmError::AuthRequired) })
+        }
+
+        fn sync_liked_songs(&self) -> YtmFuture<'_, Vec<Track>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn sync_library_playlists(&self) -> YtmFuture<'_, Vec<PlaylistSummary>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn sync_history(&self) -> YtmFuture<'_, Vec<Track>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn sync_library(&self) -> YtmFuture<'_, LibrarySnapshot> {
+            Box::pin(async { Ok(LibrarySnapshot::default()) })
+        }
+    }
+
     struct StubYtmProvider {
         radio_tracks: Vec<Track>,
+        resolve_calls: Arc<AtomicUsize>,
+        resolve_delay: Option<Duration>,
     }
 
     impl YtmProvider for StubYtmProvider {
@@ -1028,17 +1489,29 @@ mod tests {
             _track_id: &'a TrackId,
             _quality: AudioQuality,
         ) -> YtmFuture<'a, ResolvedAudioStream> {
-            Box::pin(async { Err(YtmError::NoAudioStream) })
+            let calls = Arc::clone(&self.resolve_calls);
+            let delay = self.resolve_delay;
+            Box::pin(async move {
+                calls.fetch_add(1, Ordering::AcqRel);
+                if let Some(d) = delay {
+                    tokio::time::sleep(d).await;
+                }
+                Err(YtmError::NoAudioStream)
+            })
         }
     }
 
-    fn make_test_deps(
+    #[allow(clippy::too_many_arguments)]
+    fn make_test_deps_full(
         bus: &EventBus,
         handle: &Handle,
         root: &Path,
         radio_tracks: Vec<Track>,
+        resolve_calls: Arc<AtomicUsize>,
+        resolve_delay: Option<Duration>,
+        ytm_actions: Arc<dyn YtmActions>,
+        db: StorageDb,
     ) -> anyhow::Result<(ControllerDeps, StorageDb, ConfigStore)> {
-        let db = StorageDb::open_in_memory()?;
         let config_store = ConfigStore::new(root.join("config.toml"));
         let cover_cache = CoverCache::new(root.join("covers"), 4 * 1024 * 1024, 256)?;
         let http_client = Client::builder().user_agent("pear-rs-test/0.1").build()?;
@@ -1050,14 +1523,80 @@ mod tests {
             NullAudioSink::new(48_000, 2),
         )?;
         let deps = ControllerDeps {
-            provider: Arc::new(StubYtmProvider { radio_tracks }),
+            provider: Arc::new(StubYtmProvider {
+                radio_tracks,
+                resolve_calls,
+                resolve_delay,
+            }),
+            ytm_actions,
             db: db.clone(),
             config_store: config_store.clone(),
             cover_cache,
+            secrets: SecretVault::in_memory(),
             http_client,
             audio,
         };
         Ok((deps, db, config_store))
+    }
+
+    fn make_test_deps_with(
+        bus: &EventBus,
+        handle: &Handle,
+        root: &Path,
+        radio_tracks: Vec<Track>,
+        resolve_delay: Option<Duration>,
+        ytm_actions: Arc<dyn YtmActions>,
+        db: StorageDb,
+    ) -> anyhow::Result<(ControllerDeps, StorageDb, ConfigStore)> {
+        make_test_deps_full(
+            bus,
+            handle,
+            root,
+            radio_tracks,
+            Arc::new(AtomicUsize::new(0)),
+            resolve_delay,
+            ytm_actions,
+            db,
+        )
+    }
+
+    fn make_test_deps_with_counter(
+        bus: &EventBus,
+        handle: &Handle,
+        root: &Path,
+        radio_tracks: Vec<Track>,
+        resolve_calls: Arc<AtomicUsize>,
+    ) -> anyhow::Result<(ControllerDeps, StorageDb, ConfigStore)> {
+        let db = StorageDb::open_in_memory()?;
+        make_test_deps_full(
+            bus,
+            handle,
+            root,
+            radio_tracks,
+            resolve_calls,
+            None,
+            Arc::new(MockYtmActions::new(MockLikeOutcome::Ok)),
+            db,
+        )
+    }
+
+    fn make_test_deps(
+        bus: &EventBus,
+        handle: &Handle,
+        root: &Path,
+        radio_tracks: Vec<Track>,
+    ) -> anyhow::Result<(ControllerDeps, StorageDb, ConfigStore)> {
+        let db = StorageDb::open_in_memory()?;
+        make_test_deps_full(
+            bus,
+            handle,
+            root,
+            radio_tracks,
+            Arc::new(AtomicUsize::new(0)),
+            None,
+            Arc::new(MockYtmActions::new(MockLikeOutcome::Ok)),
+            db,
+        )
     }
 
     #[tokio::test]
@@ -1138,6 +1677,536 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(80)).await;
         let saved = db.load_queue()?;
         assert!(saved.is_some_and(|s| s.queue.len() == 1));
+
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    struct FailingSecretStore;
+
+    impl pear_storage::SecretStore for FailingSecretStore {
+        fn set_secret(&self, _key: &str, _value: &str) -> pear_storage::StorageResult<()> {
+            Err(pear_storage::StorageError::Keyring("keyring unavailable".to_owned()))
+        }
+
+        fn get_secret(&self, _key: &str) -> pear_storage::StorageResult<Option<String>> {
+            Ok(None)
+        }
+
+        fn delete_secret(&self, _key: &str) -> pear_storage::StorageResult<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn migrate_plaintext_plugin_secrets_moves_secret_and_preserves_on_keyring_error() -> anyhow::Result<()> {
+        let root = temp_test_dir("secret-migration");
+        let config_store = ConfigStore::new(root.join("config.toml"));
+
+        let mut cfg = AppConfig::default();
+        cfg.plugins.settings.insert(
+            "scrobbler".to_owned(),
+            serde_json::json!({
+                "lastfm_api_key": "pub-key",
+                "lastfm_api_secret": "keep-me-safe"
+            }),
+        );
+        config_store.save(&cfg)?;
+
+        // When the keyring fails, the plaintext key must remain in config and on disk.
+        let failing_vault = SecretVault::with_store(Arc::new(FailingSecretStore));
+        migrate_plaintext_plugin_secrets(&mut cfg, &failing_vault, &config_store);
+        let persisted_after_err = config_store.load_or_default()?;
+        assert_eq!(
+            persisted_after_err.plugins.settings["scrobbler"]["lastfm_api_secret"],
+            serde_json::json!("keep-me-safe")
+        );
+
+        // When the keyring succeeds, the secret moves to SecretVault and is removed from config.toml.
+        let ok_vault = SecretVault::in_memory();
+        migrate_plaintext_plugin_secrets(&mut cfg, &ok_vault, &config_store);
+        assert_eq!(
+            ok_vault.get(&plugin_secret_key("scrobbler", "lastfm_api_secret"))?.as_deref(),
+            Some("keep-me-safe")
+        );
+        let persisted_after_ok = config_store.load_or_default()?;
+        let scrobbler_obj = persisted_after_ok
+            .plugins
+            .settings
+            .get("scrobbler")
+            .and_then(serde_json::Value::as_object);
+        assert!(scrobbler_obj.is_some());
+        if let Some(obj) = scrobbler_obj {
+            assert_eq!(obj.get("lastfm_api_key"), Some(&serde_json::json!("pub-key")));
+            assert!(!obj.contains_key("lastfm_api_secret"));
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn controller_hydrates_ratings_cache_on_startup_and_enqueue() -> anyhow::Result<()> {
+        let root = temp_test_dir("ratings-hydrate");
+        let (bus, cmd_rx) = EventBus::new();
+        let events = bus.subscribe_events();
+        let handle = Handle::current();
+
+        let db = StorageDb::open_in_memory()?;
+        let t1 = Track::new(TrackId::new("liked_1"), "Liked One");
+        let t2 = Track::new(TrackId::new("disliked_2"), "Disliked Two");
+        db.set_track_rating(&t1, LikeStatus::Like)?;
+        db.set_track_rating(&t2, LikeStatus::Dislike)?;
+
+        // Save queue with Indifferent ratings to confirm initialize() hydrates from ratings_cache.
+        let mut saved_q = PlaybackQueue::new();
+        saved_q.replace_with(vec![t1.clone()], 0)?;
+        db.save_queue(&saved_q, 12_000)?;
+
+        let (deps, _db, _cfg) = make_test_deps_with(
+            &bus,
+            &handle,
+            &root,
+            Vec::new(),
+            None,
+            Arc::new(MockYtmActions::new(MockLikeOutcome::Ok)),
+            db,
+        )?;
+        spawn_app_controller(&handle, bus.clone(), cmd_rx, AppConfig::default(), deps);
+
+        let mut saw_hydrated_startup = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Ok(AppEvent::QueueChanged { entries, .. })) =
+                tokio::time::timeout(Duration::from_millis(200), events.recv_async()).await
+                && entries.len() == 1
+                && entries[0].track.like_status == LikeStatus::Like
+            {
+                saw_hydrated_startup = true;
+                break;
+            }
+        }
+        assert!(saw_hydrated_startup);
+
+        // EnqueueBack hydrates newly added tracks from ratings_cache in O(1).
+        bus.send_command(AppCommand::EnqueueBack(t2))?;
+        let mut saw_hydrated_enqueue = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Ok(AppEvent::QueueChanged { entries, .. })) =
+                tokio::time::timeout(Duration::from_millis(200), events.recv_async()).await
+                && entries.len() == 2
+                && entries[1].track.like_status == LikeStatus::Dislike
+            {
+                saw_hydrated_enqueue = true;
+                break;
+            }
+        }
+        assert!(saw_hydrated_enqueue);
+
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn controller_set_like_status_persists_and_handles_auth_required_silently()
+    -> anyhow::Result<()> {
+        let root = temp_test_dir("set-like-auth");
+        let (bus, cmd_rx) = EventBus::new();
+        let events = bus.subscribe_events();
+        let handle = Handle::current();
+
+        let db = StorageDb::open_in_memory()?;
+        let t1 = Track::new(TrackId::new("sync_1"), "Sync Song");
+        let mut saved_q = PlaybackQueue::new();
+        saved_q.replace_with(vec![t1.clone()], 0)?;
+        db.save_queue(&saved_q, 0)?;
+
+        let mock_actions = Arc::new(MockYtmActions::new(MockLikeOutcome::AuthRequired));
+        let recorded_calls = Arc::clone(&mock_actions.calls);
+
+        let (deps, db, _cfg) = make_test_deps_with(
+            &bus,
+            &handle,
+            &root,
+            Vec::new(),
+            None,
+            mock_actions,
+            db,
+        )?;
+        spawn_app_controller(&handle, bus.clone(), cmd_rx, AppConfig::default(), deps);
+
+        // Wait for initial queue restore before issuing SetLikeStatus.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Ok(AppEvent::PlayerStateChanged(snap))) =
+                tokio::time::timeout(Duration::from_millis(200), events.recv_async()).await
+                && snap.current_track.as_ref().is_some_and(|t| t.id == t1.id)
+            {
+                break;
+            }
+        }
+
+        bus.send_command(AppCommand::SetLikeStatus {
+            track_id: t1.id.clone(),
+            status: LikeStatus::Like,
+        })?;
+
+        let mut saw_liked_state = false;
+        let mut saw_error_or_warn_toast = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(400);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(80), events.recv_async()).await {
+                Ok(Ok(AppEvent::PlayerStateChanged(snap))) => {
+                    if snap
+                        .current_track
+                        .as_ref()
+                        .is_some_and(|t| t.id == t1.id && t.like_status == LikeStatus::Like)
+                    {
+                        saw_liked_state = true;
+                    }
+                }
+                Ok(Ok(AppEvent::Toast { level, .. })) => {
+                    if matches!(level, ToastLevel::Error | ToastLevel::Warning) {
+                        saw_error_or_warn_toast = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        assert!(saw_liked_state);
+        assert!(
+            !saw_error_or_warn_toast,
+            "AuthRequired must not emit an Error or Warning toast"
+        );
+
+        let calls = recorded_calls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(calls.as_slice(), &[(t1.id.clone(), LikeStatus::Like)]);
+
+        let liked = db.list_tracks_by_rating(LikeStatus::Like)?;
+        assert_eq!(liked.len(), 1);
+        assert_eq!(liked[0].id, t1.id);
+
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn controller_invalidate_crossfade_and_prepare_next_guards() -> anyhow::Result<()> {
+        let root = temp_test_dir("cf-guards");
+        let (bus, _cmd_rx) = EventBus::new();
+        let handle = Handle::current();
+        let resolve_calls = Arc::new(AtomicUsize::new(0));
+        let (deps, _db, _store) = make_test_deps_with_counter(
+            &bus,
+            &handle,
+            &root,
+            Vec::new(),
+            Arc::clone(&resolve_calls),
+        )?;
+        let (internal_tx, _internal_rx) = flume::unbounded();
+        let mut ctrl = AppController::new(handle, bus, AppConfig::default(), deps, internal_tx);
+
+        let t1 = Track::new(TrackId::new("t1"), "Track 1");
+        let t2 = Track::new(TrackId::new("t2"), "Track 2");
+        ctrl.queue.replace_with(vec![t1.clone()], 0)?;
+        ctrl.sync_snapshot_from_queue();
+
+        // Single-track queue with RepeatMode::Off -> peek_next() is None, must not resolve.
+        ctrl.handle_audio_event(AudioEngineEvent::CrossfadePrepareNext { remaining_ms: 4_000 });
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(resolve_calls.load(Ordering::Acquire), 0);
+
+        // Two-track queue with RepeatMode::One -> must not resolve for crossfade.
+        ctrl.queue.replace_with(vec![t1, t2], 0)?;
+        let gen_before = ctrl.crossfade_generation;
+        ctrl.handle_command(AppCommand::SetRepeatMode(RepeatMode::One));
+        assert!(ctrl.crossfade_generation > gen_before);
+        ctrl.handle_audio_event(AudioEngineEvent::CrossfadePrepareNext { remaining_ms: 4_000 });
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(resolve_calls.load(Ordering::Acquire), 0);
+
+        // Queue/mode/position mutations must increment crossfade_generation.
+        let before_mutations = ctrl.crossfade_generation;
+        ctrl.handle_command(AppCommand::ToggleShuffle);
+        ctrl.handle_command(AppCommand::CycleRepeatMode);
+        ctrl.handle_command(AppCommand::EnqueueBack(Track::new(TrackId::new("t3"), "Track 3")));
+        ctrl.handle_command(AppCommand::EnqueueNext(Track::new(TrackId::new("t4"), "Track 4")));
+        ctrl.handle_command(AppCommand::MoveQueueEntry { from: 1, to: 2 });
+        ctrl.handle_command(AppCommand::SeekTo { position_ms: 1_000 });
+        assert_eq!(ctrl.crossfade_generation, before_mutations + 6);
+
+        ctrl.deps.audio.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn controller_set_like_status_emits_warning_toast_on_remote_error() -> anyhow::Result<()>
+    {
+        let root = temp_test_dir("set-like-warn");
+        let (bus, cmd_rx) = EventBus::new();
+        let events = bus.subscribe_events();
+        let handle = Handle::current();
+
+        let db = StorageDb::open_in_memory()?;
+        let t1 = Track::new(TrackId::new("sync_err_1"), "Sync Error Song");
+        let mut saved_q = PlaybackQueue::new();
+        saved_q.replace_with(vec![t1.clone()], 0)?;
+        db.save_queue(&saved_q, 0)?;
+
+        let mock_actions = Arc::new(MockYtmActions::new(MockLikeOutcome::ClientError(
+            "network down".to_owned(),
+        )));
+        let (deps, _db, _cfg) = make_test_deps_with(
+            &bus,
+            &handle,
+            &root,
+            Vec::new(),
+            None,
+            mock_actions,
+            db,
+        )?;
+        spawn_app_controller(&handle, bus.clone(), cmd_rx, AppConfig::default(), deps);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Ok(AppEvent::PlayerStateChanged(snap))) =
+                tokio::time::timeout(Duration::from_millis(200), events.recv_async()).await
+                && snap.current_track.as_ref().is_some_and(|t| t.id == t1.id)
+            {
+                break;
+            }
+        }
+
+        bus.send_command(AppCommand::SetLikeStatus {
+            track_id: t1.id.clone(),
+            status: LikeStatus::Like,
+        })?;
+
+        let mut saw_warning_toast = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Ok(AppEvent::Toast { level, .. })) =
+                tokio::time::timeout(Duration::from_millis(200), events.recv_async()).await
+                && level == ToastLevel::Warning
+            {
+                saw_warning_toast = true;
+                break;
+            }
+        }
+        assert!(saw_warning_toast);
+
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn controller_crossfade_completed_matching_and_mismatched_track_id() -> anyhow::Result<()> {
+        let root = temp_test_dir("cf-completed");
+        let (bus, _cmd_rx) = EventBus::new();
+        let events = bus.subscribe_events();
+        let handle = Handle::current();
+        let (deps, db, _store) = make_test_deps(&bus, &handle, &root, Vec::new())?;
+        let (internal_tx, _internal_rx) = flume::unbounded();
+        let mut ctrl = AppController::new(handle, bus, AppConfig::default(), deps, internal_tx);
+
+        let mut t1 = Track::new(TrackId::new("t1"), "Track 1");
+        t1.duration_ms = Some(120_000);
+        let mut t2 = Track::new(TrackId::new("t2"), "Track 2");
+        t2.duration_ms = Some(150_000);
+        let mut t3 = Track::new(TrackId::new("t3"), "Track 3");
+        t3.duration_ms = Some(180_000);
+
+        ctrl.queue.replace_with(vec![t1.clone(), t2.clone(), t3], 0)?;
+        ctrl.active_loaded_track = Some(t1.id.clone());
+        ctrl.snapshot.status = PlaybackStatus::Playing;
+        ctrl.snapshot.position_ms = 115_000;
+        ctrl.snapshot.duration_ms = 120_000;
+        ctrl.snapshot.buffered.push(BufferedRange {
+            start_ms: 0,
+            end_ms: 120_000,
+        });
+        ctrl.snapshot.sponsor_segments.push(SponsorSegment {
+            start_ms: 0,
+            end_ms: 5_000,
+            category: SponsorCategory::Intro,
+        });
+        ctrl.sync_snapshot_from_queue();
+
+        let load_gen_before = ctrl.load_generation;
+
+        // Matching track_id ("t2") advances queue in place without calling start_loading_current_track.
+        ctrl.handle_audio_event(AudioEngineEvent::CrossfadeCompleted {
+            track_id: Some(t2.id.clone()),
+            duration_ms: 150_000,
+        });
+
+        assert_eq!(ctrl.load_generation, load_gen_before);
+        assert_eq!(ctrl.queue.current_index(), Some(1));
+        assert_eq!(ctrl.active_loaded_track, Some(t2.id.clone()));
+        assert_eq!(ctrl.snapshot.status, PlaybackStatus::Playing);
+        assert!(ctrl.snapshot.buffered.is_empty());
+        assert!(ctrl.snapshot.sponsor_segments.is_empty());
+
+        let mut saw_track_changed = false;
+        let mut saw_queue_changed = false;
+        while let Ok(ev) = events.try_recv() {
+            match ev {
+                AppEvent::TrackChanged(Some(tr)) if tr.id == t2.id => saw_track_changed = true,
+                AppEvent::QueueChanged {
+                    current_index: Some(1),
+                    ..
+                } => saw_queue_changed = true,
+                _ => {}
+            }
+        }
+        assert!(saw_track_changed, "expected TrackChanged(Some(t2))");
+        assert!(saw_queue_changed, "expected QueueChanged at index 1");
+
+        // History for previous track and updated queue should be persisted.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let history = db.recent_history(10)?;
+        assert!(history.iter().any(|h| h.track.id == t1.id));
+
+        // Mismatched track_id must fall back to start_loading_current_track().
+        let load_gen_before_mismatch = ctrl.load_generation;
+        ctrl.handle_audio_event(AudioEngineEvent::CrossfadeCompleted {
+            track_id: Some(TrackId::new("wrong-id")),
+            duration_ms: 99_000,
+        });
+        assert_eq!(ctrl.load_generation, load_gen_before_mismatch + 1);
+        assert_eq!(ctrl.snapshot.status, PlaybackStatus::Buffering);
+
+        ctrl.deps.audio.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn controller_remove_queue_index_resets_paused_and_advances_buffering()
+    -> anyhow::Result<()> {
+        let root = temp_test_dir("remove-queue-idx");
+        let (bus, cmd_rx) = EventBus::new();
+        let events = bus.subscribe_events();
+        let handle = Handle::current();
+
+        let db = StorageDb::open_in_memory()?;
+        let t1 = Track::new(TrackId::new("rm_1"), "Track One");
+        let t2 = Track::new(TrackId::new("rm_2"), "Track Two");
+        let t3 = Track::new(TrackId::new("rm_3"), "Track Three");
+        let mut saved_q = PlaybackQueue::new();
+        saved_q.replace_with(vec![t1.clone(), t2.clone(), t3.clone()], 0)?;
+        db.save_queue(&saved_q, 42_000)?;
+
+        let (deps, _db, _cfg) = make_test_deps_with(
+            &bus,
+            &handle,
+            &root,
+            Vec::new(),
+            Some(Duration::from_millis(200)),
+            Arc::new(MockYtmActions::new(MockLikeOutcome::Ok)),
+            db,
+        )?;
+        spawn_app_controller(&handle, bus.clone(), cmd_rx, AppConfig::default(), deps);
+
+        // Wait for initial Paused state at position 42_000 on rm_1.
+        let mut saw_initial_paused = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Ok(AppEvent::PlayerStateChanged(snap))) =
+                tokio::time::timeout(Duration::from_millis(200), events.recv_async()).await
+                && snap.status == PlaybackStatus::Paused
+                && snap.position_ms == 42_000
+            {
+                saw_initial_paused = true;
+                break;
+            }
+        }
+        assert!(saw_initial_paused);
+
+        // Remove current track while Paused: resets position_ms to 0 and shifts to rm_2 without playing.
+        bus.send_command(AppCommand::RemoveQueueIndex(0))?;
+        let mut saw_paused_reset = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Ok(AppEvent::PlayerStateChanged(snap))) =
+                tokio::time::timeout(Duration::from_millis(200), events.recv_async()).await
+                && snap.current_track.as_ref().is_some_and(|t| t.id == t2.id)
+                && snap.position_ms == 0
+                && !matches!(snap.status, PlaybackStatus::Playing | PlaybackStatus::Buffering)
+            {
+                saw_paused_reset = true;
+                break;
+            }
+        }
+        assert!(saw_paused_reset);
+
+        // Start loading rm_2 (enters Buffering for 200ms), then remove index 0 while Buffering.
+        bus.send_command(AppCommand::Play)?;
+        let mut saw_buffering_t2 = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Ok(AppEvent::PlayerStateChanged(snap))) =
+                tokio::time::timeout(Duration::from_millis(200), events.recv_async()).await
+                && snap.status == PlaybackStatus::Buffering
+                && snap.current_track.as_ref().is_some_and(|t| t.id == t2.id)
+            {
+                saw_buffering_t2 = true;
+                break;
+            }
+        }
+        assert!(saw_buffering_t2);
+
+        bus.send_command(AppCommand::RemoveQueueIndex(0))?;
+        let mut saw_buffering_t3 = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Ok(AppEvent::PlayerStateChanged(snap))) =
+                tokio::time::timeout(Duration::from_millis(200), events.recv_async()).await
+                && snap.status == PlaybackStatus::Buffering
+                && snap.current_track.as_ref().is_some_and(|t| t.id == t3.id)
+            {
+                saw_buffering_t3 = true;
+                break;
+            }
+        }
+        assert!(saw_buffering_t3);
+
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn controller_shutdown_flushes_queue_and_acknowledges() -> anyhow::Result<()> {
+        let root = temp_test_dir("shutdown");
+        let (bus, cmd_rx) = EventBus::new();
+        let handle = Handle::current();
+        let (deps, db, _config_store) = make_test_deps(&bus, &handle, &root, Vec::new())?;
+
+        spawn_app_controller(&handle, bus.clone(), cmd_rx, AppConfig::default(), deps);
+
+        let mut track = Track::new(TrackId::new("shut_01"), "Shutdown Track");
+        track.duration_ms = Some(210_000);
+        bus.send_command(AppCommand::EnqueueBack(track.clone()))?;
+        bus.send_command(AppCommand::SeekTo {
+            position_ms: 42_000,
+        })?;
+
+        let (ack_tx, ack_rx) = flume::bounded(1);
+        bus.send_command(AppCommand::Shutdown(ack_tx))?;
+
+        let ack = tokio::time::timeout(Duration::from_secs(3), ack_rx.recv_async()).await?;
+        assert!(ack.is_ok(), "shutdown should send acknowledgement");
+
+        let saved = db.load_queue()?;
+        assert!(
+            saved.is_some_and(|s| s.queue.len() == 1 && s.position_ms == 42_000),
+            "shutdown must drain persist_rx and persist queue with latest position"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
         Ok(())

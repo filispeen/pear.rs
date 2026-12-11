@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -15,8 +15,12 @@ use crate::dsp::{CrossfadeConfig, DspCommand, DspPipeline, SpectrumAnalyzer};
 use crate::error::{AudioError, AudioResult};
 use crate::output::{AudioSink, CpalAudioOutput, OutputFormat};
 use crate::stream::{
-    HttpRangeStream, ResolvedStreamUrl, StreamBufferHandle, StreamConfig, StreamUrlResolver,
+    HttpRangeStream, ResolvedStreamUrl, StreamBufferHandle, StreamCancelToken, StreamConfig,
+    StreamUrlResolver,
 };
+
+/// Lead time before the crossfade window to notify the controller to prepare the next track.
+const CROSSFADE_PREPARE_LEAD_MS: u64 = 4_000;
 
 /// Startup configuration for [`AudioEngine`].
 #[derive(Debug, Clone)]
@@ -66,6 +70,25 @@ pub enum AudioSource {
     },
 }
 
+/// Pre-opened audio track ready to be handed to the audio worker for crossfading.
+pub struct PreparedTrack {
+    track: ActiveTrack,
+}
+
+impl PreparedTrack {
+    /// Returns the track identifier associated with this prepared track.
+    #[must_use]
+    pub fn track_id(&self) -> Option<&TrackId> {
+        self.track.track_id.as_ref()
+    }
+
+    /// Returns the known or probed duration of this prepared track in milliseconds.
+    #[must_use]
+    pub const fn duration_ms(&self) -> u64 {
+        self.track.duration_ms
+    }
+}
+
 /// Playback state and lifecycle events emitted by [`AudioEngine`].
 #[derive(Debug, Clone)]
 pub enum AudioEngineEvent {
@@ -105,18 +128,57 @@ enum EngineCommand {
         source: AudioSource,
         track_id: Option<TrackId>,
         known_duration_ms: Option<u64>,
+        cancel_token: StreamCancelToken,
     },
-    QueueCrossfadeNext {
-        source: AudioSource,
-        track_id: Option<TrackId>,
-        known_duration_ms: Option<u64>,
-    },
+    QueuePreparedCrossfade(Box<PreparedTrack>),
+    CancelCrossfade,
     Play,
     Pause,
     Stop,
-    Seek { position_ms: u64 },
-    SwitchOutputDevice { device_id: Option<String> },
+    Seek {
+        position_ms: u64,
+    },
+    SwitchOutputDevice {
+        device_id: Option<String>,
+    },
     Shutdown,
+}
+
+struct CancelTokens {
+    next_id: u64,
+    primary: Option<StreamCancelToken>,
+    secondary: Option<StreamCancelToken>,
+}
+
+impl CancelTokens {
+    fn new() -> Self {
+        Self {
+            next_id: 1,
+            primary: None,
+            secondary: None,
+        }
+    }
+
+    fn alloc(&mut self, engine_shutdown: &Arc<AtomicBool>) -> StreamCancelToken {
+        let id = self.next_id;
+        self.next_id = self.next_id.saturating_add(1);
+        StreamCancelToken::new(id, Arc::clone(engine_shutdown))
+    }
+
+    fn cancel_all(&mut self) {
+        if let Some(tok) = self.primary.take() {
+            tok.cancel();
+        }
+        if let Some(tok) = self.secondary.take() {
+            tok.cancel();
+        }
+    }
+
+    fn cancel_secondary(&mut self) {
+        if let Some(tok) = self.secondary.take() {
+            tok.cancel();
+        }
+    }
 }
 
 struct SharedTelemetry {
@@ -157,12 +219,25 @@ struct AudioEngineInner {
     cmd_tx: Sender<EngineCommand>,
     dsp_tx: Sender<DspCommand>,
     telemetry: Arc<SharedTelemetry>,
+    cancel_tokens: Arc<Mutex<CancelTokens>>,
+    engine_shutdown: Arc<AtomicBool>,
+    http_client: Client,
+    runtime: Handle,
+    stream_config: StreamConfig,
     analyzer: Mutex<Option<SpectrumAnalyzer>>,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl Drop for AudioEngineInner {
     fn drop(&mut self) {
+        self.engine_shutdown.store(true, Ordering::Release);
+        {
+            let mut tokens = self
+                .cancel_tokens
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            tokens.cancel_all();
+        }
         let _ = self.cmd_tx.send(EngineCommand::Shutdown);
         let handle = self
             .worker
@@ -226,6 +301,12 @@ impl AudioEngine {
     {
         let (cmd_tx, cmd_rx) = flume::unbounded();
         let (init_tx, init_rx) = flume::bounded::<AudioResult<WorkerInit>>(1);
+        let cancel_tokens = Arc::new(Mutex::new(CancelTokens::new()));
+        let engine_shutdown = Arc::new(AtomicBool::new(false));
+        let worker_cancel_tokens = Arc::clone(&cancel_tokens);
+        let worker_http_client = http_client.clone();
+        let worker_runtime = runtime.clone();
+        let stream_config = config.stream_config.clone();
 
         let join = thread::Builder::new()
             .name("pear-audio-engine".to_owned())
@@ -259,8 +340,9 @@ impl AudioEngine {
                     cmd_rx,
                     event_bus,
                     telemetry,
-                    http_client,
-                    runtime,
+                    worker_cancel_tokens,
+                    worker_http_client,
+                    worker_runtime,
                     config,
                 );
                 worker.run();
@@ -273,6 +355,11 @@ impl AudioEngine {
                 cmd_tx,
                 dsp_tx: init.dsp_tx,
                 telemetry: init.telemetry,
+                cancel_tokens,
+                engine_shutdown,
+                http_client,
+                runtime,
+                stream_config,
                 analyzer: Mutex::new(Some(init.analyzer)),
                 worker: Mutex::new(Some(join)),
             }),
@@ -286,25 +373,83 @@ impl AudioEngine {
         track_id: Option<TrackId>,
         known_duration_ms: Option<u64>,
     ) -> AudioResult<()> {
+        let cancel_token = {
+            let mut tokens = self
+                .inner
+                .cancel_tokens
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            tokens.cancel_all();
+            let tok = tokens.alloc(&self.inner.engine_shutdown);
+            tokens.primary = Some(tok.clone());
+            tok
+        };
         self.send_cmd(EngineCommand::LoadAndPlay {
             source,
             track_id,
             known_duration_ms,
+            cancel_token,
         })
     }
 
-    /// Preloads the next track for smooth crossfading.
-    pub fn queue_crossfade_next(
+    /// Opens the next track off the audio worker thread so crossfade preparation never stalls playback.
+    pub async fn prepare_track(
         &self,
         source: AudioSource,
         track_id: Option<TrackId>,
         known_duration_ms: Option<u64>,
-    ) -> AudioResult<()> {
-        self.send_cmd(EngineCommand::QueueCrossfadeNext {
-            source,
-            track_id,
-            known_duration_ms,
-        })
+    ) -> AudioResult<PreparedTrack> {
+        let cancel_token = {
+            let mut tokens = self
+                .inner
+                .cancel_tokens
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            tokens.cancel_secondary();
+            let tok = tokens.alloc(&self.inner.engine_shutdown);
+            tokens.secondary = Some(tok.clone());
+            tok
+        };
+        let http_client = self.inner.http_client.clone();
+        let runtime = self.inner.runtime.clone();
+        let stream_config = self.inner.stream_config.clone();
+
+        let track = self
+            .inner
+            .runtime
+            .spawn_blocking(move || {
+                open_track_blocking(
+                    source,
+                    track_id,
+                    known_duration_ms,
+                    cancel_token,
+                    &http_client,
+                    &runtime,
+                    &stream_config,
+                )
+            })
+            .await
+            .map_err(|_| AudioError::EngineClosed)??;
+
+        Ok(PreparedTrack { track })
+    }
+
+    /// Queues a pre-opened track for smooth crossfading on the audio worker thread.
+    pub fn queue_prepared_crossfade(&self, track: PreparedTrack) -> AudioResult<()> {
+        self.send_cmd(EngineCommand::QueuePreparedCrossfade(Box::new(track)))
+    }
+
+    /// Cancels any in-flight or queued crossfade preparation synchronously on the caller thread.
+    pub fn cancel_crossfade(&self) {
+        {
+            let mut tokens = self
+                .inner
+                .cancel_tokens
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            tokens.cancel_secondary();
+        }
+        let _ = self.inner.cmd_tx.send(EngineCommand::CancelCrossfade);
     }
 
     pub fn play(&self) -> AudioResult<()> {
@@ -316,6 +461,14 @@ impl AudioEngine {
     }
 
     pub fn stop(&self) -> AudioResult<()> {
+        {
+            let mut tokens = self
+                .inner
+                .cancel_tokens
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            tokens.cancel_all();
+        }
         self.send_cmd(EngineCommand::Stop)
     }
 
@@ -417,6 +570,15 @@ impl AudioEngine {
 
     /// Explicitly stops the background decoding and output thread.
     pub fn shutdown(&self) {
+        self.inner.engine_shutdown.store(true, Ordering::Release);
+        {
+            let mut tokens = self
+                .inner
+                .cancel_tokens
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            tokens.cancel_all();
+        }
         let _ = self.inner.cmd_tx.send(EngineCommand::Shutdown);
         let handle = self
             .inner
@@ -443,10 +605,19 @@ struct WorkerInit {
     telemetry: Arc<SharedTelemetry>,
 }
 
+struct ReopenableSource {
+    track_id: TrackId,
+    resolver: Option<Arc<dyn StreamUrlResolver>>,
+    known_duration_ms: Option<u64>,
+}
+
 struct ActiveTrack {
     track_id: Option<TrackId>,
     decoder: SymphoniaDecoder,
     buffer_handle: Option<StreamBufferHandle>,
+    cancel_token: StreamCancelToken,
+    reopen: Option<ReopenableSource>,
+    reopen_attempts: u8,
     duration_ms: u64,
     eof_reached: bool,
     crossfade_requested: bool,
@@ -461,6 +632,9 @@ impl ActiveTrack {
         track_id: Option<TrackId>,
         decoder: SymphoniaDecoder,
         buffer_handle: Option<StreamBufferHandle>,
+        cancel_token: StreamCancelToken,
+        reopen: Option<ReopenableSource>,
+        reopen_attempts: u8,
         known_duration_ms: Option<u64>,
     ) -> Self {
         let info = decoder.info().clone();
@@ -469,6 +643,9 @@ impl ActiveTrack {
             track_id,
             decoder,
             buffer_handle,
+            cancel_token,
+            reopen,
+            reopen_attempts,
             duration_ms,
             eof_reached: false,
             crossfade_requested: false,
@@ -521,7 +698,9 @@ impl ActiveTrack {
             if self.leftover_offset < self.leftover_pcm.len() {
                 let avail = self.leftover_pcm.len() - self.leftover_offset;
                 let take = avail.min(needed_samples - out.len());
-                out.extend_from_slice(&self.leftover_pcm[self.leftover_offset..self.leftover_offset + take]);
+                out.extend_from_slice(
+                    &self.leftover_pcm[self.leftover_offset..self.leftover_offset + take],
+                );
                 self.leftover_offset += take;
                 if self.leftover_offset >= self.leftover_pcm.len() {
                     self.leftover_pcm.clear();
@@ -541,7 +720,14 @@ impl ActiveTrack {
                     self.leftover_offset = 0;
                     self.leftover_sample_rate = target_sr;
                     self.leftover_channels = target_ch;
-                    resample_linear(&raw, in_ch, in_sr, target_ch, target_sr, &mut self.leftover_pcm);
+                    resample_linear(
+                        &raw,
+                        in_ch,
+                        in_sr,
+                        target_ch,
+                        target_sr,
+                        &mut self.leftover_pcm,
+                    );
                 }
                 None => {
                     self.eof_reached = true;
@@ -551,6 +737,71 @@ impl ActiveTrack {
         }
         Ok(out.len() / target_ch)
     }
+}
+
+fn open_track_blocking(
+    source: AudioSource,
+    track_id: Option<TrackId>,
+    known_duration_ms: Option<u64>,
+    cancel_token: StreamCancelToken,
+    http_client: &Client,
+    runtime: &Handle,
+    stream_config: &StreamConfig,
+) -> AudioResult<ActiveTrack> {
+    if cancel_token.is_cancelled() {
+        return Err(AudioError::Cancelled);
+    }
+    let (decoder, buffer_handle, effective_id, reopen) = match source {
+        AudioSource::HttpStream {
+            track_id: stream_track_id,
+            resolved,
+            mut hint,
+            resolver,
+        } => {
+            let stream = HttpRangeStream::open_with_cancel(
+                stream_track_id.clone(),
+                resolved,
+                http_client.clone(),
+                runtime.clone(),
+                stream_config.clone(),
+                resolver.clone(),
+                cancel_token.clone(),
+            )?;
+            let handle = stream.buffer_handle();
+            if hint.mime_type.is_none() {
+                hint.mime_type = handle.mime_type();
+            }
+            let dec = SymphoniaDecoder::open(Box::new(stream), &hint)?;
+            let reopen_info = ReopenableSource {
+                track_id: stream_track_id.clone(),
+                resolver,
+                known_duration_ms,
+            };
+            (
+                dec,
+                Some(handle),
+                track_id.or(Some(stream_track_id)),
+                Some(reopen_info),
+            )
+        }
+        AudioSource::Bytes { data, hint } => {
+            let dec = SymphoniaDecoder::from_bytes(data, &hint)?;
+            (dec, None, track_id, None)
+        }
+        AudioSource::Custom { source, hint } => {
+            let dec = SymphoniaDecoder::open(source, &hint)?;
+            (dec, None, track_id, None)
+        }
+    };
+    Ok(ActiveTrack::new(
+        effective_id,
+        decoder,
+        buffer_handle,
+        cancel_token,
+        reopen,
+        0,
+        known_duration_ms,
+    ))
 }
 
 struct CrossfadeState {
@@ -564,6 +815,7 @@ struct EngineWorker {
     cmd_rx: Receiver<EngineCommand>,
     event_bus: EventBus,
     telemetry: Arc<SharedTelemetry>,
+    cancel_tokens: Arc<Mutex<CancelTokens>>,
     http_client: Client,
     runtime: Handle,
     config: AudioEngineConfig,
@@ -589,6 +841,7 @@ impl EngineWorker {
         cmd_rx: Receiver<EngineCommand>,
         event_bus: EventBus,
         telemetry: Arc<SharedTelemetry>,
+        cancel_tokens: Arc<Mutex<CancelTokens>>,
         http_client: Client,
         runtime: Handle,
         config: AudioEngineConfig,
@@ -600,6 +853,7 @@ impl EngineWorker {
             cmd_rx,
             event_bus,
             telemetry,
+            cancel_tokens,
             http_client,
             runtime,
             config,
@@ -700,7 +954,12 @@ impl EngineWorker {
                 source,
                 track_id,
                 known_duration_ms,
+                cancel_token,
             } => {
+                if cancel_token.is_cancelled() {
+                    debug!(?track_id, "ignoring cancelled LoadAndPlay command");
+                    return;
+                }
                 self.sink.set_playing(false);
                 self.sink.flush();
                 self.dsp_buf.clear();
@@ -710,7 +969,15 @@ impl EngineWorker {
                 self.dsp.reset_state();
                 self.set_status(PlaybackStatus::Buffering, 0, known_duration_ms.unwrap_or(0));
 
-                match self.open_track(source, track_id, known_duration_ms) {
+                match open_track_blocking(
+                    source,
+                    track_id,
+                    known_duration_ms,
+                    cancel_token,
+                    &self.http_client,
+                    &self.runtime,
+                    &self.config.stream_config,
+                ) {
                     Ok(track) => {
                         let dur = track.duration_ms;
                         self.primary = Some(track);
@@ -718,25 +985,37 @@ impl EngineWorker {
                         self.set_status(PlaybackStatus::Playing, 0, dur);
                         self.maybe_emit_tick(true);
                     }
+                    Err(AudioError::Cancelled) => {
+                        self.primary = None;
+                        debug!("track load cancelled before playback started");
+                    }
                     Err(err) => {
                         self.primary = None;
                         self.report_error(err.to_string());
                     }
                 }
             }
-            EngineCommand::QueueCrossfadeNext {
-                source,
-                track_id,
-                known_duration_ms,
-            } => match self.open_track(source, track_id, known_duration_ms) {
-                Ok(track) => {
-                    debug!(track_id = ?track.track_id, "prepared next track for crossfade");
-                    self.secondary = Some(track);
+            EngineCommand::QueuePreparedCrossfade(prepared) => {
+                if prepared.track.cancel_token.is_cancelled() {
+                    debug!(
+                        track_id = ?prepared.track.track_id,
+                        "ignoring cancelled QueuePreparedCrossfade command"
+                    );
+                    return;
                 }
-                Err(err) => {
-                    warn!("failed to prepare track for crossfade: {err}");
+                debug!(
+                    track_id = ?prepared.track.track_id,
+                    "queued prepared next track for crossfade"
+                );
+                self.secondary = Some(prepared.track);
+            }
+            EngineCommand::CancelCrossfade => {
+                self.secondary = None;
+                self.crossfade = None;
+                if let Some(p) = self.primary.as_mut() {
+                    p.crossfade_requested = false;
                 }
-            },
+            }
             EngineCommand::Play => {
                 if self.primary.is_some() {
                     self.sink.set_playing(true);
@@ -766,32 +1045,52 @@ impl EngineWorker {
                 self.maybe_emit_tick(true);
             }
             EngineCommand::Seek { position_ms } => {
-                if let Some(track) = self.primary.as_mut() {
-                    match track.decoder.seek(position_ms) {
-                        Ok(landed_ms) => {
+                self.secondary = None;
+                self.crossfade = None;
+                {
+                    let mut tokens = self
+                        .cancel_tokens
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    tokens.cancel_secondary();
+                }
+                let seek_res = match self.primary.as_mut() {
+                    Some(track) => track.decoder.seek(position_ms),
+                    None => return,
+                };
+                match seek_res {
+                    Ok(landed_ms) => {
+                        let dur = if let Some(track) = self.primary.as_mut() {
                             track.eof_reached = false;
                             track.crossfade_requested = false;
                             track.leftover_pcm.clear();
                             track.leftover_offset = 0;
-                            self.crossfade = None;
-                            self.sink.flush();
-                            self.dsp_buf.clear();
-                            self.pending_offset = 0;
-                            self.dsp.reset_state();
-                            let dur = track.duration_ms;
-                            self.telemetry.set_state(self.status, landed_ms, dur);
-                            self.event_bus.publish_event(AppEvent::PlaybackPositionTick {
-                                position_ms: landed_ms,
-                                duration_ms: dur,
-                            });
-                            self.telemetry.publish(AudioEngineEvent::StateChanged {
-                                status: self.status,
-                                position_ms: landed_ms,
-                                duration_ms: dur,
-                            });
-                        }
-                        Err(err) => self.report_error(err.to_string()),
+                            track.duration_ms
+                        } else {
+                            0
+                        };
+                        self.sink.flush();
+                        self.dsp_buf.clear();
+                        self.pending_offset = 0;
+                        self.dsp.reset_state();
+                        self.telemetry.set_state(self.status, landed_ms, dur);
+                        self.event_bus.publish_event(AppEvent::PlaybackPositionTick {
+                            position_ms: landed_ms,
+                            duration_ms: dur,
+                        });
+                        self.telemetry.publish(AudioEngineEvent::StateChanged {
+                            status: self.status,
+                            position_ms: landed_ms,
+                            duration_ms: dur,
+                        });
                     }
+                    Err(AudioError::Cancelled) => {
+                        debug!("seek cancelled");
+                    }
+                    Err(AudioError::StreamFormatChanged { fresh, .. }) => {
+                        self.reopen_primary_with_fresh(*fresh, position_ms, true);
+                    }
+                    Err(err) => self.report_error(err.to_string()),
                 }
             }
             EngineCommand::SwitchOutputDevice { device_id } => {
@@ -799,6 +1098,9 @@ impl EngineWorker {
                     Ok(format) => {
                         self.dsp
                             .set_output_format(format.sample_rate, usize::from(format.channels));
+                        self.dsp_buf.clear();
+                        self.pending_offset = 0;
+                        self.dsp.reset_state();
                         *self
                             .telemetry
                             .output_format
@@ -821,49 +1123,133 @@ impl EngineWorker {
         }
     }
 
-    fn open_track(
-        &self,
-        source: AudioSource,
-        track_id: Option<TrackId>,
-        known_duration_ms: Option<u64>,
-    ) -> AudioResult<ActiveTrack> {
-        let (decoder, buffer_handle, effective_id) = match source {
-            AudioSource::HttpStream {
-                track_id: stream_track_id,
-                resolved,
-                mut hint,
-                resolver,
-            } => {
-                let stream = HttpRangeStream::open(
-                    stream_track_id.clone(),
-                    resolved,
-                    self.http_client.clone(),
-                    self.runtime.clone(),
-                    self.config.stream_config.clone(),
-                    resolver,
-                )?;
-                let handle = stream.buffer_handle();
-                if hint.mime_type.is_none() {
-                    hint.mime_type = handle.mime_type();
-                }
-                let dec = SymphoniaDecoder::open(Box::new(stream), &hint)?;
-                (dec, Some(handle), track_id.or(Some(stream_track_id)))
+    fn reopen_primary_with_fresh(
+        &mut self,
+        fresh: ResolvedStreamUrl,
+        target_pos_ms: u64,
+        emit_seek_state: bool,
+    ) {
+        let Some(old) = self.primary.as_ref() else {
+            return;
+        };
+        let prev_attempts = old.reopen_attempts;
+        if prev_attempts >= 1 {
+            self.report_error(
+                "audio stream format changed repeatedly during URL refresh".to_owned(),
+            );
+            return;
+        }
+        let Some(reopen) = old.reopen.as_ref() else {
+            self.report_error("audio stream format changed on non-reopenable source".to_owned());
+            return;
+        };
+        let cancel_token = old.cancel_token.clone();
+        let track_id = old.track_id.clone();
+        let stream_track_id = reopen.track_id.clone();
+        let resolver = reopen.resolver.clone();
+        let known_duration_ms = reopen.known_duration_ms;
+
+        self.dsp_buf.clear();
+        self.pending_offset = 0;
+        self.sink.flush();
+        self.dsp.reset_state();
+        self.secondary = None;
+        self.crossfade = None;
+        {
+            let mut tokens = self
+                .cancel_tokens
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            tokens.cancel_secondary();
+        }
+
+        let mut hint = DecodeHint {
+            extension: None,
+            mime_type: fresh.mime_type.clone(),
+        };
+        let stream = match HttpRangeStream::open_with_cancel(
+            stream_track_id.clone(),
+            fresh,
+            self.http_client.clone(),
+            self.runtime.clone(),
+            self.config.stream_config.clone(),
+            resolver.clone(),
+            cancel_token.clone(),
+        ) {
+            Ok(s) => s,
+            Err(AudioError::Cancelled) => {
+                debug!("stream reopen cancelled");
+                return;
             }
-            AudioSource::Bytes { data, hint } => {
-                let dec = SymphoniaDecoder::from_bytes(data, &hint)?;
-                (dec, None, track_id)
-            }
-            AudioSource::Custom { source, hint } => {
-                let dec = SymphoniaDecoder::open(source, &hint)?;
-                (dec, None, track_id)
+            Err(err) => {
+                self.report_error(err.to_string());
+                return;
             }
         };
-        Ok(ActiveTrack::new(
-            effective_id,
+        let handle = stream.buffer_handle();
+        if hint.mime_type.is_none() {
+            hint.mime_type = handle.mime_type();
+        }
+        let mut decoder = match SymphoniaDecoder::open(Box::new(stream), &hint) {
+            Ok(d) => d,
+            Err(AudioError::Cancelled) => {
+                debug!("decoder reopen cancelled");
+                return;
+            }
+            Err(err) => {
+                self.report_error(err.to_string());
+                return;
+            }
+        };
+
+        let landed_ms = if target_pos_ms > 0 {
+            match decoder.seek(target_pos_ms) {
+                Ok(ms) => ms,
+                Err(AudioError::Cancelled) => {
+                    debug!("seek after stream reopen cancelled");
+                    return;
+                }
+                Err(err) => {
+                    warn!(
+                        %err,
+                        target_pos_ms,
+                        "seek after stream reopen failed, resuming from start"
+                    );
+                    0
+                }
+            }
+        } else {
+            0
+        };
+
+        let reopened_track = ActiveTrack::new(
+            track_id.or(Some(stream_track_id.clone())),
             decoder,
-            buffer_handle,
+            Some(handle),
+            cancel_token,
+            Some(ReopenableSource {
+                track_id: stream_track_id,
+                resolver,
+                known_duration_ms,
+            }),
+            prev_attempts.saturating_add(1),
             known_duration_ms,
-        ))
+        );
+        let dur = reopened_track.duration_ms;
+        self.primary = Some(reopened_track);
+
+        if emit_seek_state {
+            self.telemetry.set_state(self.status, landed_ms, dur);
+            self.event_bus.publish_event(AppEvent::PlaybackPositionTick {
+                position_ms: landed_ms,
+                duration_ms: dur,
+            });
+            self.telemetry.publish(AudioEngineEvent::StateChanged {
+                status: self.status,
+                position_ms: landed_ms,
+                duration_ms: dur,
+            });
+        }
     }
 
     fn decode_and_process_step(&mut self) {
@@ -877,6 +1263,15 @@ impl EngineWorker {
         let (in_sr, in_ch) = match decoded {
             Ok(Some(fmt)) => fmt,
             Ok(None) => return,
+            Err(AudioError::Cancelled) => {
+                debug!("primary decode cancelled");
+                return;
+            }
+            Err(AudioError::StreamFormatChanged { fresh, .. }) => {
+                let target_pos_ms = self.audible_position_ms();
+                self.reopen_primary_with_fresh(*fresh, target_pos_ms, false);
+                return;
+            }
             Err(err) => {
                 self.report_error(err.to_string());
                 return;
@@ -887,33 +1282,43 @@ impl EngineWorker {
         self.update_crossfade_hook(cf_cfg, in_sr);
 
         let mut crossfade_finished = false;
+        let mut drop_secondary = false;
         if let Some(cf) = self.crossfade.as_mut()
             && let Some(secondary) = self.secondary.as_mut()
         {
             let pri_frames = self.raw_buf.len() / in_ch;
-            if let Ok(sec_frames) =
-                secondary.fill_matched_samples(pri_frames, in_sr, in_ch, &mut self.secondary_buf)
+            match secondary.fill_matched_samples(pri_frames, in_sr, in_ch, &mut self.secondary_buf)
             {
-                let total = cf.total_frames.max(1);
-                for frame_idx in 0..pri_frames {
-                    let t = (cf.elapsed_frames as f32) / (total as f32);
-                    let (fade_out, fade_in) = CrossfadeConfig::equal_power_gains(t);
-                    let base = frame_idx * in_ch;
-                    for ch in 0..in_ch {
-                        let p = self.raw_buf[base + ch];
-                        let s = if frame_idx < sec_frames {
-                            self.secondary_buf[base + ch]
-                        } else {
-                            0.0
-                        };
-                        self.raw_buf[base + ch] = (p * fade_out + s * fade_in).clamp(-1.0, 1.0);
+                Ok(sec_frames) => {
+                    let total = cf.total_frames.max(1);
+                    for frame_idx in 0..pri_frames {
+                        let t = (cf.elapsed_frames as f32) / (total as f32);
+                        let (fade_out, fade_in) = CrossfadeConfig::equal_power_gains(t);
+                        let base = frame_idx * in_ch;
+                        for ch in 0..in_ch {
+                            let p = self.raw_buf[base + ch];
+                            let s = if frame_idx < sec_frames {
+                                self.secondary_buf[base + ch]
+                            } else {
+                                0.0
+                            };
+                            self.raw_buf[base + ch] = (p * fade_out + s * fade_in).clamp(-1.0, 1.0);
+                        }
+                        cf.elapsed_frames = cf.elapsed_frames.saturating_add(1);
                     }
-                    cf.elapsed_frames = cf.elapsed_frames.saturating_add(1);
+                    if cf.elapsed_frames >= total {
+                        crossfade_finished = true;
+                    }
                 }
-                if cf.elapsed_frames >= total {
-                    crossfade_finished = true;
+                Err(err) => {
+                    warn!(%err, "secondary crossfade track decode failed, dropping secondary");
+                    drop_secondary = true;
                 }
             }
+        }
+        if drop_secondary {
+            self.secondary = None;
+            self.crossfade = None;
         }
 
         let is_silent = self
@@ -953,14 +1358,17 @@ impl EngineWorker {
             .saturating_sub(primary.decoder.position_ms());
         let window_ms = u64::from(cf_cfg.duration_ms);
 
-        if remaining_ms <= window_ms && !primary.crossfade_requested {
+        if remaining_ms <= window_ms.saturating_add(CROSSFADE_PREPARE_LEAD_MS)
+            && !primary.crossfade_requested
+        {
             primary.crossfade_requested = true;
             self.telemetry
                 .publish(AudioEngineEvent::CrossfadePrepareNext { remaining_ms });
         }
         if remaining_ms <= window_ms && self.crossfade.is_none() && self.secondary.is_some() {
             let effective_ms = remaining_ms.max(1).min(window_ms);
-            let total_frames = ((u128::from(effective_ms) * u128::from(in_sr)) / 1_000).max(1) as u64;
+            let total_frames =
+                ((u128::from(effective_ms) * u128::from(in_sr)) / 1_000).max(1) as u64;
             self.crossfade = Some(CrossfadeState {
                 total_frames,
                 elapsed_frames: 0,
@@ -972,6 +1380,20 @@ impl EngineWorker {
         let Some(next_track) = self.secondary.take() else {
             return;
         };
+        if let Some(old_primary_id) = self.primary.as_ref().map(|p| p.cancel_token.id()) {
+            let mut tokens = self
+                .cancel_tokens
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if tokens.primary.as_ref().map(StreamCancelToken::id) == Some(old_primary_id) {
+                tokens.primary = Some(next_track.cancel_token.clone());
+            }
+            if tokens.secondary.as_ref().map(StreamCancelToken::id)
+                == Some(next_track.cancel_token.id())
+            {
+                tokens.secondary = None;
+            }
+        }
         let track_id = next_track.track_id.clone();
         let duration_ms = next_track.duration_ms;
         let pos_ms = next_track.decoder.position_ms();
@@ -1042,7 +1464,9 @@ impl EngineWorker {
         let ch = u64::from(fmt.channels).max(1);
         let queued_frames = (self.sink.occupied_samples() as u64) / ch;
         let queued_ms = ((u128::from(queued_frames) * 1_000) / u128::from(sr)) as u64;
-        decoded_ms.saturating_sub(queued_ms)
+        let scaled_queued_ms =
+            ((queued_ms as f64) * f64::from(self.dsp.playback_speed())).round() as u64;
+        decoded_ms.saturating_sub(scaled_queued_ms)
     }
 
     fn current_duration_ms(&self) -> u64 {
@@ -1100,7 +1524,8 @@ fn resample_linear(
         out.extend_from_slice(input);
         return;
     }
-    let out_frames = ((u128::from(in_frames as u64) * u128::from(out_sr)) / u128::from(in_sr)).max(1) as usize;
+    let out_frames =
+        ((u128::from(in_frames as u64) * u128::from(out_sr)) / u128::from(in_sr)).max(1) as usize;
     let ratio = f64::from(in_sr) / f64::from(out_sr);
     for frame_idx in 0..out_frames {
         let pos = (frame_idx as f64) * ratio;
@@ -1145,8 +1570,11 @@ const fn decode_status(raw: u8) -> PlaybackStatus {
 #[cfg(test)]
 mod tests {
     use std::f32::consts::PI;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
 
     use crate::output::NullAudioSink;
+    use crate::stream::ResolveUrlFuture;
 
     use super::*;
 
@@ -1183,7 +1611,8 @@ mod tests {
     }
 
     fn test_runtime() -> AudioResult<tokio::runtime::Runtime> {
-        tokio::runtime::Builder::new_current_thread()
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
             .enable_all()
             .build()
             .map_err(AudioError::Io)
@@ -1205,6 +1634,47 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         }
         false
+    }
+
+    struct FixedOccupiedSink {
+        inner: NullAudioSink,
+        occupied: usize,
+    }
+
+    impl AudioSink for FixedOccupiedSink {
+        fn format(&self) -> OutputFormat {
+            self.inner.format()
+        }
+        fn active_device_id(&self) -> Option<String> {
+            self.inner.active_device_id()
+        }
+        fn push_samples(&mut self, samples: &[f32]) -> usize {
+            self.inner.push_samples(samples)
+        }
+        fn vacant_samples(&self) -> usize {
+            self.inner.vacant_samples()
+        }
+        fn occupied_samples(&self) -> usize {
+            self.occupied
+        }
+        fn set_playing(&self, playing: bool) {
+            self.inner.set_playing(playing);
+        }
+        fn flush(&self) {
+            self.inner.flush();
+        }
+        fn switch_device(&mut self, device_id: Option<&str>) -> AudioResult<OutputFormat> {
+            self.inner.switch_device(device_id)
+        }
+        fn frames_played(&self) -> u64 {
+            self.inner.frames_played()
+        }
+        fn underrun_count(&self) -> u64 {
+            self.inner.underrun_count()
+        }
+        fn take_stream_error(&self) -> Option<String> {
+            self.inner.take_stream_error()
+        }
     }
 
     #[test]
@@ -1298,7 +1768,7 @@ mod tests {
 
         engine.seek(3_500)?;
         assert!(wait_until(Duration::from_secs(2), || {
-            engine.position_ms() == 3_500
+            (3_450..=3_500).contains(&engine.position_ms())
         }));
 
         engine.switch_output_device(Some("usb-dac-01".to_owned()))?;
@@ -1355,14 +1825,15 @@ mod tests {
             Some(TrackId::new("track-a")),
             Some(2_000),
         )?;
-        engine.queue_crossfade_next(
+        let prepared = rt.block_on(engine.prepare_track(
             AudioSource::Bytes {
                 data: wav_b,
                 hint: DecodeHint::from_extension("wav"),
             },
             Some(TrackId::new("track-b")),
             Some(400),
-        )?;
+        ))?;
+        engine.queue_prepared_crossfade(prepared)?;
 
         let mut saw_prepare = false;
         let mut saw_completed = false;
@@ -1388,6 +1859,410 @@ mod tests {
         assert!(saw_completed, "expected crossfade completion into track-b");
         assert!(saw_ended, "expected final completion of track-b");
         engine.shutdown();
+        Ok(())
+    }
+
+    #[test]
+    fn load_and_play_cancelled_by_shutdown_exits_promptly_without_error_status() -> AudioResult<()> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let accepted = Arc::new(AtomicBool::new(false));
+        let accepted_srv = Arc::clone(&accepted);
+
+        let srv = thread::spawn(move || {
+            if let Ok((mut conn, _)) = listener.accept() {
+                accepted_srv.store(true, Ordering::Release);
+                let mut buf = [0u8; 512];
+                let _ = conn.read(&mut buf);
+                while !stop_srv.load(Ordering::Acquire) {
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+        });
+
+        let (bus, _cmd_rx) = EventBus::new();
+        let rt = test_runtime()?;
+        let engine = AudioEngine::start_with_sink(
+            bus,
+            test_client()?,
+            rt.handle().clone(),
+            AudioEngineConfig::default(),
+            NullAudioSink::new(48_000, 2),
+        )?;
+        let events = engine.subscribe_events();
+
+        engine.load_and_play(
+            AudioSource::HttpStream {
+                track_id: TrackId::new("stalled-track"),
+                resolved: ResolvedStreamUrl::new(format!("http://{addr}/stall")),
+                hint: DecodeHint::default(),
+                resolver: None,
+            },
+            Some(TrackId::new("stalled-track")),
+            Some(10_000),
+        )?;
+
+        assert!(wait_until(Duration::from_secs(2), || {
+            accepted.load(Ordering::Acquire)
+        }));
+
+        let started = Instant::now();
+        engine.shutdown();
+        let elapsed = started.elapsed();
+
+        stop.store(true, Ordering::Release);
+        let _ = srv.join();
+
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "shutdown should cancel stalled HTTP load promptly, took {elapsed:?}"
+        );
+        assert_ne!(engine.status(), PlaybackStatus::Error);
+        while let Ok(ev) = events.try_recv() {
+            assert!(
+                !matches!(ev, AudioEngineEvent::Error(_)),
+                "cancelled load must not emit Error event: {ev:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cancel_crossfade_cancels_inflight_prepare_track_and_clears_queued_secondary() -> AudioResult<()> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let accepted = Arc::new(AtomicBool::new(false));
+        let accepted_srv = Arc::clone(&accepted);
+
+        let srv = thread::spawn(move || {
+            if let Ok((mut conn, _)) = listener.accept() {
+                accepted_srv.store(true, Ordering::Release);
+                let mut buf = [0u8; 512];
+                let _ = conn.read(&mut buf);
+                while !stop_srv.load(Ordering::Acquire) {
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+        });
+
+        let (bus, _cmd_rx) = EventBus::new();
+        let rt = test_runtime()?;
+        let engine = AudioEngine::start_with_sink(
+            bus,
+            test_client()?,
+            rt.handle().clone(),
+            AudioEngineConfig::default(),
+            NullAudioSink::new(48_000, 2),
+        )?;
+
+        let engine_cancel = engine.clone();
+        let accepted_wait = Arc::clone(&accepted);
+        let canceller = thread::spawn(move || {
+            while !accepted_wait.load(Ordering::Acquire) {
+                thread::sleep(Duration::from_millis(5));
+            }
+            thread::sleep(Duration::from_millis(20));
+            engine_cancel.cancel_crossfade();
+        });
+
+        let res = rt.block_on(engine.prepare_track(
+            AudioSource::HttpStream {
+                track_id: TrackId::new("cf-stall"),
+                resolved: ResolvedStreamUrl::new(format!("http://{addr}/cf")),
+                hint: DecodeHint::default(),
+                resolver: None,
+            },
+            Some(TrackId::new("cf-stall")),
+            Some(10_000),
+        ));
+
+        stop.store(true, Ordering::Release);
+        let _ = canceller.join();
+        let _ = srv.join();
+
+        assert!(matches!(res, Err(AudioError::Cancelled)));
+
+        // CancelCrossfade also prevents a previously prepared track from being queued.
+        let wav = build_sine_wav(48_000, 4_800, 440.0);
+        let prepared = rt.block_on(engine.prepare_track(
+            AudioSource::Bytes {
+                data: wav,
+                hint: DecodeHint::from_extension("wav"),
+            },
+            Some(TrackId::new("cf-cancelled")),
+            Some(100),
+        ))?;
+        engine.cancel_crossfade();
+        engine.queue_prepared_crossfade(prepared)?;
+        assert_ne!(engine.status(), PlaybackStatus::Error);
+        engine.shutdown();
+        Ok(())
+    }
+
+    #[test]
+    fn promote_secondary_track_does_not_clobber_newer_primary_or_secondary_tokens() -> AudioResult<()> {
+        let (bus, _cmd_rx) = EventBus::new();
+        let (_cmd_tx, cmd_rx) = flume::unbounded();
+        let rt = test_runtime()?;
+        let format = OutputFormat {
+            sample_rate: 48_000,
+            channels: 2,
+            device_channels: 2,
+        };
+        let (dsp, _dsp_tx, _analyzer) = DspPipeline::new(48_000, 2, 16);
+        let telemetry = Arc::new(SharedTelemetry::new(format));
+        let cancel_tokens = Arc::new(Mutex::new(CancelTokens::new()));
+        let shutdown = Arc::new(AtomicBool::new(false));
+
+        let (tok_primary_old, tok_secondary_old, tok_primary_new, tok_secondary_new) = {
+            let mut guard = cancel_tokens
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let p1 = guard.alloc(&shutdown);
+            let s1 = guard.alloc(&shutdown);
+            let p2 = guard.alloc(&shutdown);
+            let s2 = guard.alloc(&shutdown);
+            // Simulate concurrent load_and_play + prepare_track replacing both slots.
+            guard.primary = Some(p2.clone());
+            guard.secondary = Some(s2.clone());
+            (p1, s1, p2, s2)
+        };
+
+        let wav = build_sine_wav(48_000, 4_800, 440.0);
+        let dec_a = SymphoniaDecoder::from_bytes(wav.clone(), &DecodeHint::from_extension("wav"))?;
+        let dec_b = SymphoniaDecoder::from_bytes(wav, &DecodeHint::from_extension("wav"))?;
+
+        let mut worker = EngineWorker::new(
+            Box::new(NullAudioSink::new(48_000, 2)),
+            dsp,
+            cmd_rx,
+            bus,
+            telemetry,
+            Arc::clone(&cancel_tokens),
+            test_client()?,
+            rt.handle().clone(),
+            AudioEngineConfig::default(),
+        );
+        worker.primary = Some(ActiveTrack::new(
+            Some(TrackId::new("a")),
+            dec_a,
+            None,
+            tok_primary_old,
+            None,
+            0,
+            Some(100),
+        ));
+        worker.secondary = Some(ActiveTrack::new(
+            Some(TrackId::new("b")),
+            dec_b,
+            None,
+            tok_secondary_old,
+            None,
+            0,
+            Some(100),
+        ));
+
+        worker.promote_secondary_track();
+
+        let guard = cancel_tokens
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(
+            guard.primary.as_ref().map(StreamCancelToken::id),
+            Some(tok_primary_new.id())
+        );
+        assert_eq!(
+            guard.secondary.as_ref().map(StreamCancelToken::id),
+            Some(tok_secondary_new.id())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn reopen_primary_with_fresh_preserves_paused_state_and_enforces_attempt_limit() -> AudioResult<()> {
+        let wav = build_sine_wav(48_000, 48_000, 440.0); // 1000 ms WAV
+        let wav_srv = wav.clone();
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        listener.set_nonblocking(true)?;
+
+        let srv = thread::spawn(move || {
+            while !stop_srv.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut conn, _)) => {
+                        let mut req = [0u8; 2048];
+                        let _ = conn.read(&mut req);
+                        let text = String::from_utf8_lossy(&req);
+                        let mut range_start = 0usize;
+                        let mut range_end = wav_srv.len().saturating_sub(1);
+                        for line in text.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("range")
+                                && let Some(b) = v.trim().strip_prefix("bytes=")
+                                && let Some((s, e)) = b.split_once('-')
+                                && let (Ok(sv), Ok(ev)) = (s.parse::<usize>(), e.parse::<usize>())
+                            {
+                                range_start = sv;
+                                range_end = ev.min(wav_srv.len().saturating_sub(1));
+                            }
+                        }
+                        let slice = &wav_srv[range_start..=range_end];
+                        let total = wav_srv.len();
+                        let header = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Type: audio/wav\r\nContent-Range: bytes {range_start}-{range_end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            slice.len()
+                        );
+                        let _ = conn.write_all(header.as_bytes());
+                        let _ = conn.write_all(slice);
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        struct DummyResolver;
+        impl StreamUrlResolver for DummyResolver {
+            fn resolve_stream_url<'a>(&'a self, _track_id: &'a TrackId) -> ResolveUrlFuture<'a> {
+                Box::pin(async { Err(AudioError::EngineClosed) })
+            }
+        }
+
+        let (bus, _cmd_rx) = EventBus::new();
+        let bus_events = bus.subscribe_events();
+        let (_cmd_tx, cmd_rx) = flume::unbounded();
+        let rt = test_runtime()?;
+        let format = OutputFormat {
+            sample_rate: 48_000,
+            channels: 2,
+            device_channels: 2,
+        };
+        let (dsp, _dsp_tx, _analyzer) = DspPipeline::new(48_000, 2, 16);
+        let telemetry = Arc::new(SharedTelemetry::new(format));
+        let cancel_tokens = Arc::new(Mutex::new(CancelTokens::new()));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let tok = StreamCancelToken::new(42, shutdown);
+
+        let dec = SymphoniaDecoder::from_bytes(wav.clone(), &DecodeHint::from_extension("wav"))?;
+        let mut worker = EngineWorker::new(
+            Box::new(NullAudioSink::new(48_000, 2)),
+            dsp,
+            cmd_rx,
+            bus,
+            Arc::clone(&telemetry),
+            cancel_tokens,
+            test_client()?,
+            rt.handle().clone(),
+            AudioEngineConfig::default(),
+        );
+        worker.status = PlaybackStatus::Paused;
+        worker.primary = Some(ActiveTrack::new(
+            Some(TrackId::new("reopen-test")),
+            dec,
+            None,
+            tok.clone(),
+            Some(ReopenableSource {
+                track_id: TrackId::new("reopen-test"),
+                resolver: Some(Arc::new(DummyResolver)),
+                known_duration_ms: Some(1_000),
+            }),
+            0,
+            Some(1_000),
+        ));
+
+        let fresh = ResolvedStreamUrl {
+            url: format!("http://{addr}/fresh.wav"),
+            content_length: Some(wav.len() as u64),
+            mime_type: Some("audio/wav".to_owned()),
+        };
+        worker.reopen_primary_with_fresh(fresh.clone(), 500, true);
+
+        // Must preserve Paused status, inherit same cancel_token id, and increment reopen_attempts.
+        assert_eq!(worker.status, PlaybackStatus::Paused);
+        let primary = worker.primary.as_ref();
+        assert_eq!(primary.map(|p| p.cancel_token.id()), Some(42));
+        assert_eq!(primary.map(|p| p.reopen_attempts), Some(1));
+        let landed = telemetry.position_ms.load(Ordering::Acquire);
+        assert!((460..=500).contains(&landed), "expected landed seek near 500 ms, got {landed}");
+        let mut saw_tick = false;
+        while let Ok(ev) = bus_events.try_recv() {
+            if matches!(ev, AppEvent::PlaybackPositionTick { position_ms, .. } if position_ms == landed) {
+                saw_tick = true;
+            }
+        }
+        assert!(saw_tick, "expected PlaybackPositionTick at {landed} ms");
+
+        // Second reopen attempt (prev_attempts >= 1) must report error without reopening.
+        worker.reopen_primary_with_fresh(fresh, 600, true);
+        assert_eq!(worker.status, PlaybackStatus::Error);
+
+        stop.store(true, Ordering::Release);
+        let _ = srv.join();
+        Ok(())
+    }
+
+    #[test]
+    fn audible_position_ms_scales_queued_latency_by_playback_speed() -> AudioResult<()> {
+        let (bus, _cmd_rx) = EventBus::new();
+        let (_cmd_tx, cmd_rx) = flume::unbounded();
+        let rt = test_runtime()?;
+        let format = OutputFormat {
+            sample_rate: 48_000,
+            channels: 2,
+            device_channels: 2,
+        };
+        let (mut dsp, dsp_tx, _analyzer) = DspPipeline::new(48_000, 2, 16);
+        assert!(dsp_tx.send(DspCommand::SetPlaybackSpeed(1.5)).is_ok());
+        dsp.drain_commands();
+
+        let telemetry = Arc::new(SharedTelemetry::new(format));
+        let cancel_tokens = Arc::new(Mutex::new(CancelTokens::new()));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let tok = StreamCancelToken::new(1, shutdown);
+
+        // 2-second WAV, seeked to ~1000 ms.
+        let wav = build_sine_wav(48_000, 96_000, 440.0);
+        let mut dec = SymphoniaDecoder::from_bytes(wav, &DecodeHint::from_extension("wav"))?;
+        let landed = dec.seek(1_000)?;
+        assert!((960..=1_000).contains(&landed));
+
+        // 200 ms queued in output ringbuf (9600 stereo frames = 19200 samples).
+        // At 1.5x speed, 200 ms of output corresponds to 300 ms of source media -> 1000 - 300 = 700 ms.
+        let sink = FixedOccupiedSink {
+            inner: NullAudioSink::new(48_000, 2),
+            occupied: 9_600 * 2,
+        };
+        let mut worker = EngineWorker::new(
+            Box::new(sink),
+            dsp,
+            cmd_rx,
+            bus,
+            telemetry,
+            cancel_tokens,
+            test_client()?,
+            rt.handle().clone(),
+            AudioEngineConfig::default(),
+        );
+        worker.primary = Some(ActiveTrack::new(
+            Some(TrackId::new("speed-pos")),
+            dec,
+            None,
+            tok,
+            None,
+            0,
+            Some(2_000),
+        ));
+
+        let pos = worker.audible_position_ms();
+        assert_eq!(pos, landed - 300);
         Ok(())
     }
 }

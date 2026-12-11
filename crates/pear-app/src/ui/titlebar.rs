@@ -9,7 +9,6 @@ use gpui_kit::{
 };
 
 use crate::app::AppShell;
-use crate::theme;
 
 const TITLEBAR_HEIGHT_PX: f32 = 34.0;
 const CAPTION_BUTTON_WIDTH_PX: f32 = 34.0;
@@ -186,9 +185,9 @@ pub fn render_titlebar(
                         .xsmall()
                         .icon(theme_icon)
                         .tooltip("Switch Light / Dark Theme")
-                        .on_click(|_, _, cx| {
-                            theme::toggle_theme_mode(cx);
-                        }),
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_theme_mode(cx);
+                        })),
                 ),
         )
         .when(!cfg!(target_os = "macos"), |bar| {
@@ -197,7 +196,7 @@ pub fn render_titlebar(
         .into_any_element()
 }
 
-fn render_window_controls(is_maximized: bool, cx: &Context<AppShell>) -> AnyElement {
+fn render_window_controls(is_maximized: bool, cx: &mut Context<AppShell>) -> AnyElement {
     let hover_bg = cx.theme().secondary;
     let icon_color = cx.theme().foreground;
     let close_hover_bg = hsla(355.0 / 360.0, 0.86, 0.49, 1.0);
@@ -252,7 +251,10 @@ fn render_window_controls(is_maximized: bool, cx: &Context<AppShell>) -> AnyElem
     let (min_btn, max_btn, close_btn) = (
         min_btn.on_click(|_, window, _| window.minimize_window()),
         max_btn.on_click(|_, window, _| window.zoom_window()),
-        close_btn.on_click(|_, window, _| window.remove_window()),
+        close_btn.on_click(cx.listener(|this, _, _, cx| {
+            this.os_integration.shutdown();
+            cx.quit();
+        })),
     );
 
     h_flex()

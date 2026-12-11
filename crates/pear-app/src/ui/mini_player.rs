@@ -5,11 +5,16 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, TitleBar, h_flex, v_flex,
 };
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, AppContext as _, Bounds, Context, FontWeight, InteractiveElement as _, IntoElement,
-    ObjectFit, ParentElement as _, Render, Role, StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window,
-    WindowBounds, WindowOptions, div, img, px, relative, size,
+    AnyElement, App, AppContext as _, Bounds, Context, FontWeight, InteractiveElement as _,
+    IntoElement, ObjectFit, ParentElement as _, Render, Role, StatefulInteractiveElement as _,
+    Styled as _, StyledImage as _, Window, WindowBounds, WindowControlArea, WindowOptions, div,
+    hsla, img, px, relative, size,
 };
+
+const PIP_TITLEBAR_HEIGHT_PX: f32 = 28.0;
+const PIP_CAPTION_BUTTON_WIDTH_PX: f32 = 30.0;
 use pear_core::{AppCommand, AppEvent, EventBus, PlaybackStatus, PlayerSnapshot, format_duration};
 use tracing::error;
 
@@ -37,8 +42,9 @@ impl MiniPlayerWindow {
             while let Ok(event) = event_rx.recv_async().await {
                 let alive = this
                     .update(cx, |mini, cx| {
-                        mini.handle_event(event, cx);
-                        cx.notify();
+                        if mini.handle_event(event, cx) {
+                            cx.notify();
+                        }
                     })
                     .is_ok();
                 if !alive {
@@ -87,7 +93,7 @@ impl MiniPlayerWindow {
         }
     }
 
-    fn handle_event(&mut self, event: AppEvent, cx: &mut Context<Self>) {
+    fn handle_event(&mut self, event: AppEvent, cx: &mut Context<Self>) -> bool {
         match event {
             AppEvent::PlayerStateChanged(snapshot) => {
                 if let Some(url) = snapshot
@@ -99,13 +105,17 @@ impl MiniPlayerWindow {
                     self.ensure_cover(&url, cx);
                 }
                 self.snapshot = snapshot;
+                true
             }
             AppEvent::PlaybackPositionTick {
                 position_ms,
                 duration_ms,
             } => {
+                let prev_sec = self.snapshot.position_ms / 1_000;
+                let prev_dur = self.snapshot.duration_ms;
                 self.snapshot.position_ms = position_ms;
                 self.snapshot.duration_ms = duration_ms;
+                (position_ms / 1_000) != prev_sec || duration_ms != prev_dur
             }
             AppEvent::TrackChanged(track) => {
                 if let Some(url) = track
@@ -116,10 +126,98 @@ impl MiniPlayerWindow {
                     self.ensure_cover(&url, cx);
                 }
                 self.snapshot.current_track = track;
+                true
             }
-            _ => {}
+            _ => false,
         }
     }
+}
+
+fn render_pip_titlebar(cx: &Context<MiniPlayerWindow>) -> AnyElement {
+    let hover_bg = cx.theme().secondary;
+    let icon_color = cx.theme().foreground;
+    let close_hover_bg = hsla(355.0 / 360.0, 0.86, 0.49, 1.0);
+    let close_hover_fg = hsla(0.0, 0.0, 1.0, 1.0);
+
+    let min_btn = div()
+        .id("pip-win-minimize")
+        .flex()
+        .items_center()
+        .justify_center()
+        .w(px(PIP_CAPTION_BUTTON_WIDTH_PX))
+        .h_full()
+        .text_color(icon_color)
+        .hover(move |s| s.bg(hover_bg))
+        .occlude()
+        .window_control_area(WindowControlArea::Min)
+        .child(Icon::new(IconName::WindowMinimize).size_3());
+
+    let close_btn = div()
+        .id("pip-win-close")
+        .flex()
+        .items_center()
+        .justify_center()
+        .w(px(PIP_CAPTION_BUTTON_WIDTH_PX))
+        .h_full()
+        .text_color(icon_color)
+        .hover(move |s| s.bg(close_hover_bg).text_color(close_hover_fg))
+        .occlude()
+        .window_control_area(WindowControlArea::Close)
+        .child(Icon::new(IconName::WindowClose).size_3());
+
+    #[cfg(target_os = "linux")]
+    let (min_btn, close_btn) = (
+        min_btn.on_click(|_, window, _| window.minimize_window()),
+        close_btn.on_click(|_, window, _| window.remove_window()),
+    );
+
+    h_flex()
+        .id("pip-titlebar")
+        .w_full()
+        .h(px(PIP_TITLEBAR_HEIGHT_PX))
+        .flex_shrink_0()
+        .items_center()
+        .bg(cx.theme().background)
+        .border_b_1()
+        .border_color(cx.theme().border)
+        .when(cfg!(target_os = "macos"), |bar| bar.pl(px(72.0)))
+        .when(!cfg!(target_os = "macos"), |bar| bar.pl_3())
+        .child(
+            h_flex()
+                .id("pip-drag-region")
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .items_center()
+                .gap_2()
+                .window_control_area(WindowControlArea::Drag)
+                .child(
+                    div()
+                        .size(px(6.0))
+                        .rounded_full()
+                        .flex_shrink_0()
+                        .bg(cx.theme().primary),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(cx.theme().muted_foreground)
+                        .truncate()
+                        .child("PEAR Mini-Player"),
+                ),
+        )
+        .when(!cfg!(target_os = "macos"), |bar| {
+            bar.child(
+                h_flex()
+                    .h_full()
+                    .flex_shrink_0()
+                    .items_center()
+                    .child(min_btn)
+                    .child(close_btn),
+            )
+        })
+        .into_any_element()
 }
 
 fn render_pip_cover(path: Option<&Path>, cx: &Context<MiniPlayerWindow>) -> impl IntoElement {
@@ -185,15 +283,7 @@ impl Render for MiniPlayerWindow {
             .size_full()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
-            .child(
-                TitleBar::new().child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(cx.theme().muted_foreground)
-                        .child("PEAR Mini-Player"),
-                ),
-            )
+            .child(render_pip_titlebar(cx))
             .child(
                 v_flex()
                     .flex_1()
@@ -460,4 +550,178 @@ pub fn render_compact_mini_player(shell: &AppShell, cx: &mut Context<AppShell>) 
                         ),
                 ),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use gpui_kit::{AppContext as _, TestAppContext};
+    use pear_core::{
+        Album, AlbumId, AppEvent, Artist, ArtistId, BrowseSection, EventBus,
+        PlayerSnapshot, Playlist, PlaylistId, SearchFilter, SearchResults, ToastLevel, Track,
+        TrackId,
+    };
+    use pear_storage::{CoverCache, StorageDb};
+    use pear_ytm::{
+        AudioQuality, LyricsResult, MoodCategory, ResolvedAudioStream, YtmError, YtmFuture,
+        YtmProvider,
+    };
+    use reqwest::Client;
+
+    use super::MiniPlayerWindow;
+    use crate::data::UiDataClient;
+
+    static PIP_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_pip_dir() -> PathBuf {
+        let seq = PIP_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!("pear-pip-test-{}-{seq}", std::process::id()))
+    }
+
+    struct PipStubProvider;
+
+    impl YtmProvider for PipStubProvider {
+        fn home(&self) -> YtmFuture<'_, Vec<BrowseSection>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn explore(&self) -> YtmFuture<'_, Vec<BrowseSection>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn charts<'a>(
+            &'a self,
+            _country_code: Option<&'a str>,
+        ) -> YtmFuture<'a, Vec<BrowseSection>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn moods(&self) -> YtmFuture<'_, Vec<MoodCategory>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn mood_playlists<'a>(&'a self, _mood_id: &'a str) -> YtmFuture<'a, Vec<BrowseSection>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn search<'a>(
+            &'a self,
+            query: &'a str,
+            filter: SearchFilter,
+        ) -> YtmFuture<'a, SearchResults> {
+            let query = query.to_owned();
+            Box::pin(async move {
+                Ok(SearchResults {
+                    query,
+                    filter,
+                    ..SearchResults::default()
+                })
+            })
+        }
+        fn search_suggestions<'a>(&'a self, _query: &'a str) -> YtmFuture<'a, Vec<String>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn album<'a>(&'a self, id: &'a AlbumId) -> YtmFuture<'a, Album> {
+            let msg = id.as_str().to_owned();
+            Box::pin(async move { Err(YtmError::NotFound(msg)) })
+        }
+        fn playlist<'a>(&'a self, id: &'a PlaylistId) -> YtmFuture<'a, Playlist> {
+            let msg = id.as_str().to_owned();
+            Box::pin(async move { Err(YtmError::NotFound(msg)) })
+        }
+        fn artist<'a>(&'a self, id: &'a ArtistId) -> YtmFuture<'a, Artist> {
+            let msg = id.as_str().to_owned();
+            Box::pin(async move { Err(YtmError::NotFound(msg)) })
+        }
+        fn radio<'a>(&'a self, _track_id: &'a TrackId) -> YtmFuture<'a, Vec<Track>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn related<'a>(&'a self, _track_id: &'a TrackId) -> YtmFuture<'a, Vec<BrowseSection>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn lyrics<'a>(&'a self, _track_id: &'a TrackId) -> YtmFuture<'a, Option<LyricsResult>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn resolve_audio_stream<'a>(
+            &'a self,
+            _track_id: &'a TrackId,
+            _quality: AudioQuality,
+        ) -> YtmFuture<'a, ResolvedAudioStream> {
+            Box::pin(async { Err(YtmError::NoAudioStream) })
+        }
+    }
+
+    #[gpui_kit::test]
+    async fn handle_event_returns_true_only_when_visual_state_changes(cx: &mut TestAppContext) {
+        let Ok(runtime) = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+        else {
+            panic!("failed to build test Tokio runtime");
+        };
+        let (bus, _cmd_rx) = EventBus::new();
+        let Ok(db) = StorageDb::open_in_memory() else {
+            panic!("failed to open in-memory StorageDb");
+        };
+        let cover_dir = temp_pip_dir();
+        let Ok(cover_cache) = CoverCache::new(cover_dir.clone(), 4 * 1024 * 1024, 256) else {
+            panic!("failed to initialize CoverCache");
+        };
+        let Ok(http_client) = Client::builder().user_agent("pear-rs-pip-test/0.1").build() else {
+            panic!("failed to build HTTP client");
+        };
+        let data_client = UiDataClient::new(
+            runtime.handle().clone(),
+            Arc::new(PipStubProvider),
+            db,
+            cover_cache,
+            http_client,
+        );
+
+        let mini = cx.new(|cx| MiniPlayerWindow::new(bus, data_client, PlayerSnapshot::default(), cx));
+
+        mini.update(cx, |win, cx| {
+            // Unrelated events should not trigger a repaint.
+            assert!(!win.handle_event(
+                AppEvent::Toast {
+                    level: ToastLevel::Info,
+                    message: "Ignored".to_owned(),
+                },
+                cx,
+            ));
+            assert!(!win.handle_event(AppEvent::ConfigChanged(Box::default()), cx));
+
+            // First tick with duration change triggers repaint; same-second tick does not.
+            assert!(win.handle_event(
+                AppEvent::PlaybackPositionTick {
+                    position_ms: 1_100,
+                    duration_ms: 180_000,
+                },
+                cx,
+            ));
+            assert!(!win.handle_event(
+                AppEvent::PlaybackPositionTick {
+                    position_ms: 1_500,
+                    duration_ms: 180_000,
+                },
+                cx,
+            ));
+            assert!(win.handle_event(
+                AppEvent::PlaybackPositionTick {
+                    position_ms: 2_050,
+                    duration_ms: 180_000,
+                },
+                cx,
+            ));
+
+            // Track and state updates always trigger repaint.
+            let track = Track::new(TrackId::new("pip-1"), "PiP Track");
+            assert!(win.handle_event(AppEvent::TrackChanged(Some(track)), cx));
+            assert!(win.handle_event(
+                AppEvent::PlayerStateChanged(PlayerSnapshot::default()),
+                cx,
+            ));
+        });
+
+        let _ = std::fs::remove_dir_all(&cover_dir);
+    }
 }

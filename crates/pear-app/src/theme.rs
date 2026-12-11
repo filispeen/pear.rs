@@ -1,6 +1,6 @@
-use gpui_kit::component::{ActiveTheme as _, Theme, ThemeMode as UiThemeMode};
+use gpui_kit::component::{Theme, ThemeMode as UiThemeMode};
 use gpui_kit::{App, Hsla, hsla};
-use pear_core::ThemeMode;
+use pear_core::{ThemeConfig, ThemeMode};
 
 /// Brand accent color for YouTube Music / PEAR Desktop (`#FF0033`).
 #[must_use]
@@ -48,12 +48,19 @@ pub fn rgb_to_accent_hsla(rgb: [u8; 3]) -> Hsla {
     hsla(h, s.clamp(0.42, 0.92), l.clamp(0.44, 0.60), 1.0)
 }
 
-/// Applies the initial theme mode and PEAR Desktop brand accents.
+/// Applies the initial theme mode and configured accent color.
 ///
 /// Must be called right after `gpui_kit::init(cx)` before creating windows.
-pub fn configure_initial_theme(mode: ThemeMode, cx: &mut App) {
-    apply_theme_mode(mode, cx);
-    apply_accent_color(pear_brand_accent(), cx);
+pub fn configure_initial_theme(theme_cfg: &ThemeConfig, cx: &mut App) {
+    apply_theme_mode(theme_cfg.mode, cx);
+    let accent = if !theme_cfg.dynamic_accent {
+        theme_cfg
+            .custom_accent_rgb
+            .map_or_else(pear_brand_accent, rgb_to_accent_hsla)
+    } else {
+        pear_brand_accent()
+    };
+    apply_accent_color(accent, cx);
 }
 
 /// Switches the global theme mode via `Theme::change` (updating `colors`, `tokens`, and `Base`).
@@ -67,18 +74,6 @@ pub fn apply_theme_mode(mode: ThemeMode, cx: &mut App) {
         }
     };
     Theme::change(target, None, cx);
-}
-
-/// Toggles between dark and light themes while preserving the PEAR accent.
-pub fn toggle_theme_mode(cx: &mut App) {
-    let next_mode = if cx.theme().mode.is_dark() {
-        ThemeMode::Light
-    } else {
-        ThemeMode::Dark
-    };
-    let current_accent = cx.theme().primary;
-    apply_theme_mode(next_mode, cx);
-    apply_accent_color(current_accent, cx);
 }
 
 /// Updates the theme accent palette (supports dynamic accent from track cover art).

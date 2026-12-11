@@ -1,5 +1,13 @@
 use serde::{Deserialize, Serialize};
 
+fn sanitize_param(value: f32, default: f32, min: f32, max: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(min, max)
+    } else {
+        default
+    }
+}
+
 /// Dynamic audio compressor settings.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -45,25 +53,31 @@ impl AudioCompressor {
     #[must_use]
     pub fn new(sample_rate: u32, config: CompressorConfig) -> Self {
         let mut comp = Self {
-            config,
+            config: CompressorConfig::default(),
             sample_rate: sample_rate.max(8_000),
             envelope_db: -96.0,
             attack_coeff: 0.0,
             release_coeff: 0.0,
             makeup_linear: 1.0,
         };
-        comp.recompute_coeffs();
+        comp.set_config(config);
         comp
     }
 
     pub fn set_config(&mut self, config: CompressorConfig) {
+        let defaults = CompressorConfig::default();
         self.config = CompressorConfig {
             enabled: config.enabled,
-            threshold_db: config.threshold_db.clamp(-60.0, 0.0),
-            ratio: config.ratio.clamp(1.0, 20.0),
-            attack_ms: config.attack_ms.clamp(0.5, 250.0),
-            release_ms: config.release_ms.clamp(5.0, 2_000.0),
-            makeup_gain_db: config.makeup_gain_db.clamp(-12.0, 24.0),
+            threshold_db: sanitize_param(config.threshold_db, defaults.threshold_db, -60.0, 0.0),
+            ratio: sanitize_param(config.ratio, defaults.ratio, 1.0, 20.0),
+            attack_ms: sanitize_param(config.attack_ms, defaults.attack_ms, 0.5, 250.0),
+            release_ms: sanitize_param(config.release_ms, defaults.release_ms, 5.0, 2_000.0),
+            makeup_gain_db: sanitize_param(
+                config.makeup_gain_db,
+                defaults.makeup_gain_db,
+                -12.0,
+                24.0,
+            ),
         };
         self.recompute_coeffs();
     }
@@ -85,8 +99,10 @@ impl AudioCompressor {
 
         for frame in samples.chunks_mut(channels) {
             let mut peak = 0.0_f32;
-            for &s in frame.iter() {
-                peak = peak.max(s.abs());
+            for sample in frame.iter_mut() {
+                let safe = if sample.is_finite() { *sample } else { 0.0 };
+                *sample = safe;
+                peak = peak.max(safe.abs());
             }
             let level_db = linear_to_dbfs(peak);
             let coeff = if level_db > self.envelope_db {
@@ -94,14 +110,24 @@ impl AudioCompressor {
             } else {
                 self.release_coeff
             };
-            self.envelope_db = coeff * self.envelope_db + (1.0 - coeff) * level_db;
+            let next_env = coeff * self.envelope_db + (1.0 - coeff) * level_db;
+            self.envelope_db = if next_env.is_finite() {
+                next_env
+            } else {
+                -96.0
+            };
 
             let over_db = (self.envelope_db - self.config.threshold_db).max(0.0);
             let gain_reduction_db = over_db * (1.0 - inv_ratio);
             let total_gain = dbfs_to_linear(-gain_reduction_db) * self.makeup_linear;
 
             for sample in frame.iter_mut() {
-                *sample = (*sample * total_gain).clamp(-1.0, 1.0);
+                let scaled = *sample * total_gain;
+                *sample = if scaled.is_finite() {
+                    scaled.clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                };
             }
         }
     }
@@ -148,8 +174,24 @@ pub struct SilenceDetector {
 impl SilenceDetector {
     #[must_use]
     pub const fn new(sample_rate: u32, config: SilenceConfig) -> Self {
+        let threshold_db = if config.threshold_db.is_finite() {
+            config.threshold_db.clamp(-90.0, -5.0)
+        } else {
+            -45.0
+        };
+        let min_duration_ms = if config.min_duration_ms < 50 {
+            50
+        } else if config.min_duration_ms > 5_000 {
+            5_000
+        } else {
+            config.min_duration_ms
+        };
         Self {
-            config,
+            config: SilenceConfig {
+                enabled: config.enabled,
+                threshold_db,
+                min_duration_ms,
+            },
             sample_rate,
             silent_frames: 0,
             is_silent: false,
@@ -158,9 +200,10 @@ impl SilenceDetector {
     }
 
     pub fn set_config(&mut self, config: SilenceConfig) {
+        let defaults = SilenceConfig::default();
         self.config = SilenceConfig {
             enabled: config.enabled,
-            threshold_db: config.threshold_db.clamp(-90.0, -5.0),
+            threshold_db: sanitize_param(config.threshold_db, defaults.threshold_db, -90.0, -5.0),
             min_duration_ms: config.min_duration_ms.clamp(50, 5_000),
         };
         if !self.config.enabled {
@@ -184,7 +227,13 @@ impl SilenceDetector {
             self.is_silent = false;
             return false;
         }
-        let sum_sq: f32 = samples.iter().map(|s| s * s).sum();
+        let sum_sq: f32 = samples
+            .iter()
+            .map(|&s| {
+                let safe = if s.is_finite() { s } else { 0.0 };
+                safe * safe
+            })
+            .sum();
         let rms = (sum_sq / (samples.len() as f32)).sqrt();
         self.last_rms_db = linear_to_dbfs(rms);
 
@@ -234,7 +283,11 @@ impl CrossfadeConfig {
     /// Computes equal-power `(fade_out, fade_in)` gains for progress `t` in `[0.0, 1.0]`.
     #[must_use]
     pub fn equal_power_gains(t: f32) -> (f32, f32) {
-        let clamped = t.clamp(0.0, 1.0);
+        let clamped = if t.is_finite() {
+            t.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         let angle = clamped * std::f32::consts::FRAC_PI_2;
         (angle.cos(), angle.sin())
     }
@@ -243,7 +296,7 @@ impl CrossfadeConfig {
 #[inline]
 #[must_use]
 pub fn linear_to_dbfs(linear: f32) -> f32 {
-    if linear <= 1e-5 {
+    if !linear.is_finite() || linear <= 1e-5 {
         -100.0
     } else {
         20.0 * linear.log10()
@@ -253,7 +306,11 @@ pub fn linear_to_dbfs(linear: f32) -> f32 {
 #[inline]
 #[must_use]
 pub fn dbfs_to_linear(db: f32) -> f32 {
-    10.0_f32.powf(db / 20.0)
+    if !db.is_finite() {
+        1.0
+    } else {
+        10.0_f32.powf(db / 20.0)
+    }
 }
 
 #[cfg(test)]
@@ -302,5 +359,37 @@ mod tests {
         let (out_mid, in_mid) = CrossfadeConfig::equal_power_gains(0.5);
         let power = out_mid * out_mid + in_mid * in_mid;
         assert!((power - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn dynamics_sanitize_nan_and_inf_parameters_and_samples() {
+        let mut comp = AudioCompressor::new(
+            48_000,
+            CompressorConfig {
+                enabled: true,
+                threshold_db: f32::NAN,
+                ratio: f32::INFINITY,
+                attack_ms: f32::NAN,
+                release_ms: f32::NEG_INFINITY,
+                makeup_gain_db: f32::NAN,
+            },
+        );
+        let mut buf = vec![f32::NAN, f32::INFINITY, 0.5, -0.5, f32::NEG_INFINITY, 0.25];
+        comp.process_interleaved(&mut buf, 2);
+        assert!(buf.iter().all(|s| s.is_finite()));
+
+        let mut det = SilenceDetector::new(
+            48_000,
+            SilenceConfig {
+                enabled: true,
+                threshold_db: f32::NAN,
+                min_duration_ms: 50,
+            },
+        );
+        let _ = det.analyze(&[f32::NAN, f32::INFINITY, 0.0, 0.0], 2);
+        assert!(det.last_rms_db().is_finite());
+
+        let (fade_out, fade_in) = CrossfadeConfig::equal_power_gains(f32::NAN);
+        assert!(fade_out.is_finite() && fade_in.is_finite());
     }
 }

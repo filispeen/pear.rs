@@ -1,11 +1,13 @@
 use std::fs;
+use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use pear_core::AppConfig;
+use tempfile::NamedTempFile;
 use tracing::{debug, info};
-use uuid::Uuid;
 
-use crate::error::StorageResult;
+use crate::error::{StorageError, StorageResult};
 
 /// Atomic save/load for `config.toml` and import/export for `settings.json`.
 #[derive(Debug, Clone)]
@@ -68,25 +70,43 @@ impl ConfigStore {
     }
 }
 
+pub(crate) fn persist_temp_file(mut tmp: NamedTempFile, target: &Path) -> StorageResult<()> {
+    const RETRY_DELAYS_MS: [u64; 2] = [25, 50];
+    for delay_ms in RETRY_DELAYS_MS {
+        match tmp.persist(target) {
+            Ok(_) => return Ok(()),
+            Err(err) if err.error.kind() == ErrorKind::PermissionDenied => {
+                tmp = err.file;
+                std::thread::sleep(Duration::from_millis(delay_ms));
+            }
+            Err(err) => return Err(StorageError::Io(err.error)),
+        }
+    }
+    tmp.persist(target)
+        .map(|_| ())
+        .map_err(|err| StorageError::Io(err.error))
+}
+
 fn atomic_write_text(path: &Path, content: &str) -> StorageResult<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent)?;
     }
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let tmp_path = parent.join(format!(".tmp-cfg-{}", Uuid::new_v4()));
-    fs::write(&tmp_path, content.as_bytes())?;
-    if path.exists() {
-        let _ = fs::remove_file(path);
-    }
-    fs::rename(&tmp_path, path)?;
-    Ok(())
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let mut tmp = NamedTempFile::new_in(parent)?;
+    tmp.write_all(content.as_bytes())?;
+    tmp.flush()?;
+    persist_temp_file(tmp, path)
 }
 
 #[cfg(test)]
 mod tests {
     use pear_core::ThemeMode;
+    use uuid::Uuid;
 
     use super::*;
 
@@ -120,6 +140,33 @@ mod tests {
         fs::write(&bad_json, r#"{"audio":{"volume":99.0}}"#)?;
         assert!(store_b.import_settings_json(&bad_json).is_err());
         assert_eq!(store_b.load_or_default()?, cfg);
+
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn config_store_atomic_overwrite_leaves_no_temp_files() -> StorageResult<()> {
+        let root = std::env::temp_dir().join(format!("pear-cfg-atomic-{}", Uuid::new_v4()));
+        let store = ConfigStore::new(root.join("config.toml"));
+
+        let mut first = AppConfig::default();
+        first.audio.volume = 0.4;
+        store.save(&first)?;
+
+        let mut second = AppConfig::default();
+        second.audio.volume = 0.75;
+        second.theme.compact_sidebar = true;
+        store.save(&second)?;
+
+        assert_eq!(store.load_or_default()?, second);
+
+        let mut file_names = Vec::new();
+        for entry in fs::read_dir(&root)? {
+            let entry = entry?;
+            file_names.push(entry.file_name().to_string_lossy().into_owned());
+        }
+        assert_eq!(file_names, vec!["config.toml".to_owned()]);
 
         let _ = fs::remove_dir_all(&root);
         Ok(())

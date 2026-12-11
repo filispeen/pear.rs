@@ -9,7 +9,7 @@ use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, TrackType};
 use symphonia::core::io::{MediaSource, MediaSourceStream, MediaSourceStreamOptions};
 use symphonia::core::meta::MetadataOptions;
-use symphonia::core::units::Time;
+use symphonia::core::units::{Time, TimeBase};
 use symphonia_opus::OpusDecoder;
 use tracing::{debug, warn};
 
@@ -27,6 +27,34 @@ pub fn codec_registry() -> &'static CodecRegistry {
         codecs.register_audio_decoder_at_tier::<OpusDecoder>(Tier::Fallback);
         codecs
     })
+}
+
+fn map_symphonia_err(err: SymphoniaError, context: &str) -> AudioError {
+    match err {
+        SymphoniaError::IoError(io_err) => {
+            let fallback_msg = io_err.to_string();
+            if let Some(audio_err) = io_err
+                .into_inner()
+                .and_then(|inner| inner.downcast::<AudioError>().ok())
+            {
+                return match *audio_err {
+                    AudioError::Cancelled => AudioError::Cancelled,
+                    other @ AudioError::StreamFormatChanged { .. } => other,
+                    other => format_decode_err(context, &other),
+                };
+            }
+            format_decode_err(context, &fallback_msg)
+        }
+        other => format_decode_err(context, &other),
+    }
+}
+
+fn format_decode_err(context: &str, err: &dyn std::fmt::Display) -> AudioError {
+    if context.is_empty() {
+        AudioError::Decode(err.to_string())
+    } else {
+        AudioError::Decode(format!("{context}: {err}"))
+    }
 }
 
 /// Parameters of an opened audio track.
@@ -94,6 +122,7 @@ pub struct SymphoniaDecoder {
     format: Box<dyn FormatReader>,
     decoder: Box<dyn AudioDecoder>,
     track_id: u32,
+    time_base: Option<TimeBase>,
     info: AudioStreamInfo,
     position_frames: u64,
 }
@@ -111,7 +140,7 @@ impl SymphoniaDecoder {
                 FormatOptions::default(),
                 MetadataOptions::default(),
             )
-            .map_err(|err| AudioError::Decode(format!("failed to probe container: {err}")))?;
+            .map_err(|err| map_symphonia_err(err, "failed to probe container"))?;
 
         let track = format
             .default_track(TrackType::Audio)
@@ -124,6 +153,7 @@ impl SymphoniaDecoder {
             .ok_or(AudioError::NoAudioTrack)?;
 
         let track_id = track.id;
+        let time_base = track.time_base;
         let num_frames = track.num_frames;
         let audio_params = track
             .codec_params
@@ -134,7 +164,7 @@ impl SymphoniaDecoder {
 
         let decoder = codec_registry()
             .make_audio_decoder(&audio_params, &AudioDecoderOptions::default())
-            .map_err(|err| AudioError::Decode(format!("failed to create decoder: {err}")))?;
+            .map_err(|err| map_symphonia_err(err, "failed to create decoder"))?;
 
         let sample_rate = audio_params.sample_rate.unwrap_or(48_000);
         let channels = audio_params
@@ -159,6 +189,7 @@ impl SymphoniaDecoder {
             format,
             decoder,
             track_id,
+            time_base,
             info,
             position_frames: 0,
         })
@@ -198,7 +229,7 @@ impl SymphoniaDecoder {
                     self.decoder.reset();
                     continue;
                 }
-                Err(err) => return Err(AudioError::Decode(err.to_string())),
+                Err(err) => return Err(map_symphonia_err(err, "")),
             };
 
             if packet.track_id != self.track_id {
@@ -237,7 +268,7 @@ impl SymphoniaDecoder {
                 Err(SymphoniaError::IoError(err)) if err.kind() == io::ErrorKind::UnexpectedEof => {
                     return Ok(None);
                 }
-                Err(err) => return Err(AudioError::Decode(err.to_string())),
+                Err(err) => return Err(map_symphonia_err(err, "")),
             }
         }
     }
@@ -266,7 +297,8 @@ impl SymphoniaDecoder {
         let target = Time::try_from_nanos_u128(u128::from(clamped_ms) * 1_000_000).ok_or_else(
             || AudioError::Decode(format!("seek position {clamped_ms} ms exceeds Time bounds")),
         )?;
-        self.format
+        let seeked = self
+            .format
             .seek(
                 SeekMode::Accurate,
                 SeekTo::Time {
@@ -274,12 +306,23 @@ impl SymphoniaDecoder {
                     track_id: Some(self.track_id),
                 },
             )
-            .map_err(|err| AudioError::Decode(format!("failed to seek to {clamped_ms} ms: {err}")))?;
+            .map_err(|err| map_symphonia_err(err, &format!("failed to seek to {clamped_ms} ms")))?;
 
         self.decoder.reset();
-        self.position_frames = ms_to_frames(clamped_ms, self.info.sample_rate);
-        debug!(position_ms = clamped_ms, "seeked audio decoder");
-        Ok(clamped_ms)
+        let sr = self.info.sample_rate;
+        self.position_frames = self
+            .time_base
+            .and_then(|tb| tb.calc_time(seeked.actual_ts))
+            .map_or_else(
+                || ms_to_frames(clamped_ms, sr),
+                |time| {
+                    let secs = (time.as_secs_f64()).max(0.0);
+                    (secs * f64::from(sr)).round() as u64
+                },
+            );
+        let landed_ms = self.position_ms();
+        debug!(position_ms = landed_ms, "seeked audio decoder");
+        Ok(landed_ms)
     }
 }
 
@@ -304,10 +347,14 @@ fn ms_to_frames(ms: u64, sample_rate: u32) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{Read, Seek, SeekFrom};
+
     use symphonia::core::codecs::audio::AudioCodecParameters;
     use symphonia::core::codecs::audio::well_known::CODEC_ID_OPUS;
     use symphonia::core::packet::PacketRef;
     use symphonia::core::units::{Duration as SymphoniaDuration, Timestamp};
+
+    use crate::stream::ResolvedStreamUrl;
 
     use super::*;
 
@@ -345,6 +392,41 @@ mod tests {
             wav.extend_from_slice(&right.to_le_bytes());
         }
         wav
+    }
+
+    struct FailAfterHeaderSource {
+        header: Vec<u8>,
+        pos: usize,
+        kind: fn() -> AudioError,
+    }
+
+    impl Read for FailAfterHeaderSource {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.pos < self.header.len() {
+                let avail = &self.header[self.pos..];
+                let n = avail.len().min(buf.len());
+                buf[..n].copy_from_slice(&avail[..n]);
+                self.pos += n;
+                return Ok(n);
+            }
+            Err(io::Error::other((self.kind)()))
+        }
+    }
+
+    impl Seek for FailAfterHeaderSource {
+        fn seek(&mut self, _pos: SeekFrom) -> io::Result<u64> {
+            Err(io::Error::other((self.kind)()))
+        }
+    }
+
+    impl MediaSource for FailAfterHeaderSource {
+        fn is_seekable(&self) -> bool {
+            false
+        }
+
+        fn byte_len(&self) -> Option<u64> {
+            None
+        }
     }
 
     #[test]
@@ -411,19 +493,21 @@ mod tests {
         let mut decoder = SymphoniaDecoder::from_bytes(wav, &DecodeHint::from_extension("wav"))?;
 
         let landed = decoder.seek(500)?;
-        assert_eq!(landed, 500);
+        assert!((460..=500).contains(&landed), "unexpected landed seek position: {landed}");
+        assert_eq!(decoder.position_ms(), landed);
         let mut buf = Vec::new();
         let frames = decoder.decode_next(&mut buf)?;
         assert!(frames.is_some_and(|n| n > 0));
         let left_at_500ms = buf[0];
-        assert!((left_at_500ms - 0.45).abs() < 0.02);
+        assert!((left_at_500ms - 0.45).abs() < 0.03);
 
         let landed_back = decoder.seek(100)?;
-        assert_eq!(landed_back, 100);
+        assert!((70..=100).contains(&landed_back), "unexpected landed back seek position: {landed_back}");
+        assert_eq!(decoder.position_ms(), landed_back);
         let frames_back = decoder.decode_next(&mut buf)?;
         assert!(frames_back.is_some_and(|n| n > 0));
         let left_at_100ms = buf[0];
-        assert!((left_at_100ms - 0.09).abs() < 0.02);
+        assert!((left_at_100ms - 0.09).abs() < 0.03);
         Ok(())
     }
 
@@ -434,5 +518,200 @@ mod tests {
             &DecodeHint::default(),
         );
         assert!(matches!(result, Err(AudioError::Decode(_))));
+    }
+
+    #[test]
+    fn map_symphonia_err_downcasts_cancelled_and_format_changed() {
+        let cancelled = map_symphonia_err(
+            SymphoniaError::IoError(io::Error::other(AudioError::Cancelled)),
+            "probe",
+        );
+        assert!(matches!(cancelled, AudioError::Cancelled));
+
+        let format_changed = map_symphonia_err(
+            SymphoniaError::IoError(io::Error::other(AudioError::StreamFormatChanged {
+                old_mime: Some("audio/webm".to_owned()),
+                fresh: Box::new(ResolvedStreamUrl::new("https://example.invalid/fresh")),
+            })),
+            "decode",
+        );
+        assert!(matches!(
+            format_changed,
+            AudioError::StreamFormatChanged {
+                old_mime: Some(ref old),
+                ref fresh,
+            } if old == "audio/webm" && fresh.url == "https://example.invalid/fresh"
+        ));
+
+        let wav = build_ramp_wav_i16(48_000, 48_000);
+        let header = wav[..44].to_vec();
+
+        let mut dec_cancelled = SymphoniaDecoder::open(
+            Box::new(FailAfterHeaderSource {
+                header: header.clone(),
+                pos: 0,
+                kind: || AudioError::Cancelled,
+            }),
+            &DecodeHint::from_extension("wav"),
+        )
+        .ok();
+        let mut out = Vec::new();
+        let res_cancelled = match dec_cancelled.as_mut() {
+            Some(d) => d.decode_next(&mut out),
+            None => Err(AudioError::Decode("unexpected open failure".to_owned())),
+        };
+        assert!(matches!(res_cancelled, Err(AudioError::Cancelled)));
+
+        let mut dec_changed = SymphoniaDecoder::open(
+            Box::new(FailAfterHeaderSource {
+                header,
+                pos: 0,
+                kind: || AudioError::StreamFormatChanged {
+                    old_mime: Some("audio/webm".to_owned()),
+                    fresh: Box::new(ResolvedStreamUrl::new("https://example.invalid/new")),
+                },
+            }),
+            &DecodeHint::from_extension("wav"),
+        )
+        .ok();
+        let res_changed = match dec_changed.as_mut() {
+            Some(d) => d.decode_next(&mut out),
+            None => Err(AudioError::Decode("unexpected open failure".to_owned())),
+        };
+        assert!(matches!(
+            res_changed,
+            Err(AudioError::StreamFormatChanged { .. })
+        ));
+    }
+
+    #[test]
+    fn http_range_stream_format_change_propagates_through_symphonia_decoder() -> AudioResult<()> {
+        use std::io::Write;
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::thread;
+        use std::time::Duration;
+
+        use pear_core::TrackId;
+        use reqwest::Client;
+
+        use crate::stream::{
+            HttpRangeStream, ResolveUrlFuture, StreamConfig, StreamUrlResolver,
+        };
+
+        let chunk_size = 4096usize;
+        let wav = build_ramp_wav_i16(48_000, 4_800); // 44 + 19_200 = 19_244 bytes (> 4 chunks of 4 KiB)
+        let wav_srv = wav.clone();
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        listener.set_nonblocking(true)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let req_count = Arc::new(AtomicUsize::new(0));
+        let req_count_srv = Arc::clone(&req_count);
+
+        let srv = thread::spawn(move || {
+            while !stop_srv.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut conn, _)) => {
+                        let mut buf = [0u8; 2048];
+                        let _ = conn.read(&mut buf);
+                        let n = req_count_srv.fetch_add(1, Ordering::AcqRel);
+                        if n == 0 {
+                            let end = (chunk_size - 1).min(wav_srv.len().saturating_sub(1));
+                            let slice = &wav_srv[0..=end];
+                            let header = format!(
+                                "HTTP/1.1 206 Partial Content\r\nContent-Type: audio/wav\r\nContent-Range: bytes 0-{end}/*\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                slice.len()
+                            );
+                            let _ = conn.write_all(header.as_bytes());
+                            let _ = conn.write_all(slice);
+                        } else {
+                            let resp = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                            let _ = conn.write_all(resp.as_bytes());
+                        }
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        struct FormatChangeResolver {
+            fresh_url: String,
+        }
+        impl StreamUrlResolver for FormatChangeResolver {
+            fn resolve_stream_url<'a>(&'a self, _track_id: &'a TrackId) -> ResolveUrlFuture<'a> {
+                let url = self.fresh_url.clone();
+                Box::pin(async move {
+                    Ok(ResolvedStreamUrl {
+                        url,
+                        content_length: None,
+                        mime_type: Some("audio/mp4; codecs=\"mp4a.40.2\"".to_owned()),
+                    })
+                })
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()?;
+        let client = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .map_err(|e| AudioError::Network(e.to_string()))?;
+
+        let stream = HttpRangeStream::open(
+            TrackId::new("e2e-format-change"),
+            ResolvedStreamUrl {
+                url: format!("http://{addr}/track.wav"),
+                content_length: None,
+                mime_type: Some("audio/wav".to_owned()),
+            },
+            client,
+            rt.handle().clone(),
+            StreamConfig {
+                chunk_size,
+                min_fetch_chunks: 1,
+                max_fetch_chunks: 1,
+                ..StreamConfig::default()
+            },
+            Some(Arc::new(FormatChangeResolver {
+                fresh_url: format!("http://{addr}/fresh.m4a"),
+            })),
+        )?;
+
+        let mut decoder =
+            SymphoniaDecoder::open(Box::new(stream), &DecodeHint::from_mime_type("audio/wav"))?;
+        let mut out = Vec::new();
+        let mut observed: Option<AudioError> = None;
+        for _ in 0..256 {
+            match decoder.decode_next(&mut out) {
+                Ok(Some(_)) => continue,
+                Ok(None) => break,
+                Err(err) => {
+                    observed = Some(err);
+                    break;
+                }
+            }
+        }
+
+        stop.store(true, Ordering::Release);
+        let _ = srv.join();
+
+        assert!(matches!(
+            observed,
+            Some(AudioError::StreamFormatChanged {
+                old_mime: Some(ref old),
+                ref fresh,
+            }) if old == "audio/wav"
+                && fresh.mime_type.as_deref() == Some("audio/mp4; codecs=\"mp4a.40.2\"")
+        ));
+        Ok(())
     }
 }

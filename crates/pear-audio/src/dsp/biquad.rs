@@ -60,7 +60,15 @@ impl BiquadFilter {
 
     /// Computes peaking EQ coefficients using the RBJ Audio EQ Cookbook formulas.
     fn configure_peaking(&mut self, sample_rate: f64, freq_hz: f64, q: f64, gain_db: f64) {
-        if gain_db.abs() < 0.01 || sample_rate <= 0.0 || freq_hz >= sample_rate * 0.49 {
+        if !sample_rate.is_finite()
+            || !freq_hz.is_finite()
+            || !q.is_finite()
+            || !gain_db.is_finite()
+            || gain_db.abs() < 0.01
+            || sample_rate <= 0.0
+            || freq_hz <= 0.0
+            || freq_hz >= sample_rate * 0.49
+        {
             self.b0 = 1.0;
             self.b1 = 0.0;
             self.b2 = 0.0;
@@ -92,11 +100,20 @@ impl BiquadFilter {
     #[inline]
     fn process_sample(&mut self, channel: usize, input: f32) -> f32 {
         let ch = channel.min(1);
-        let x = f64::from(input);
+        let safe_input = if input.is_finite() { input } else { 0.0 };
+        let x = f64::from(safe_input);
         let y = self.b0 * x + self.z1[ch];
-        self.z1[ch] = self.b1 * x - self.a1 * y + self.z2[ch];
-        self.z2[ch] = self.b2 * x - self.a2 * y;
-        y as f32
+        let next_z1 = self.b1 * x - self.a1 * y + self.z2[ch];
+        let next_z2 = self.b2 * x - self.a2 * y;
+        if y.is_finite() && next_z1.is_finite() && next_z2.is_finite() {
+            self.z1[ch] = next_z1;
+            self.z2[ch] = next_z2;
+            y as f32
+        } else {
+            self.z1[ch] = 0.0;
+            self.z2[ch] = 0.0;
+            0.0
+        }
     }
 
     fn reset_state(&mut self) {
@@ -154,14 +171,22 @@ impl EqualizerBank {
 
     pub fn set_gains_db(&mut self, gains_db: [f32; 10]) {
         for (dst, src) in self.gains_db.iter_mut().zip(gains_db) {
-            *dst = src.clamp(-12.0, 12.0);
+            *dst = if src.is_finite() {
+                src.clamp(-12.0, 12.0)
+            } else {
+                0.0
+            };
         }
         self.recompute_coefficients();
     }
 
     pub fn set_band_gain_db(&mut self, band: usize, gain_db: f32) {
         if let Some(slot) = self.gains_db.get_mut(band) {
-            *slot = gain_db.clamp(-12.0, 12.0);
+            *slot = if gain_db.is_finite() {
+                gain_db.clamp(-12.0, 12.0)
+            } else {
+                0.0
+            };
             if let (Some(filter), Some(&freq)) =
                 (self.filters.get_mut(band), EQ_BAND_FREQUENCIES_HZ.get(band))
             {
@@ -182,7 +207,7 @@ impl EqualizerBank {
         }
         for frame in samples.chunks_mut(channels) {
             for (ch, sample) in frame.iter_mut().enumerate().take(2) {
-                let mut value = *sample;
+                let mut value = if sample.is_finite() { *sample } else { 0.0 };
                 for filter in &mut self.filters {
                     value = filter.process_sample(ch, value);
                 }
@@ -248,5 +273,33 @@ mod tests {
             (buf.iter().skip(2_048).map(|s| s * s).sum::<f32>() / (buf.len() - 2_048) as f32).sqrt();
 
         assert!(output_rms > input_rms * 2.0);
+    }
+
+    #[test]
+    fn equalizer_sanitizes_nan_and_inf_gains_and_samples() {
+        let mut eq = EqualizerBank::new(48_000);
+        eq.set_enabled(true);
+        eq.set_gains_db([
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            6.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+        ]);
+        eq.set_band_gain_db(4, f32::NAN);
+
+        assert_eq!(eq.gains_db()[0], 0.0);
+        assert_eq!(eq.gains_db()[1], 0.0);
+        assert_eq!(eq.gains_db()[2], 0.0);
+        assert_eq!(eq.gains_db()[4], 0.0);
+
+        let mut buf = vec![f32::NAN, f32::INFINITY, 0.25, -0.25, f32::NEG_INFINITY, 0.5];
+        eq.process_interleaved(&mut buf, 2);
+        assert!(buf.iter().all(|s| s.is_finite()));
     }
 }

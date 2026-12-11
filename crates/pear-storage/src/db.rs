@@ -1,10 +1,12 @@
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use jiff::Timestamp;
 use pear_core::{
-    Album, AlbumId, PlaybackQueue, Playlist, PlaylistId, PlaylistSummary, Track, TrackId,
+    Album, AlbumId, LikeStatus, PlaybackQueue, Playlist, PlaylistId, PlaylistSummary, Track,
+    TrackId,
 };
 use rusqlite::{Connection, OptionalExtension as _, params};
 use serde::{Deserialize, Serialize};
@@ -14,7 +16,7 @@ use uuid::Uuid;
 use crate::error::{StorageError, StorageResult};
 
 /// Current SQLite schema version (`PRAGMA user_version`).
-pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+pub const CURRENT_SCHEMA_VERSION: u32 = 2;
 
 /// Track playback history entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,9 +63,9 @@ impl StorageDb {
         {
             std::fs::create_dir_all(parent)?;
         }
-        let conn = Connection::open(path)?;
+        let mut conn = Connection::open(path)?;
         configure_connection(&conn, true)?;
-        apply_migrations(&conn)?;
+        apply_migrations(&mut conn)?;
         info!(path = %path.display(), schema_version = CURRENT_SCHEMA_VERSION, "opened SQLite storage");
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -72,9 +74,9 @@ impl StorageDb {
 
     /// Opens an isolated in-memory database for tests.
     pub fn open_in_memory() -> StorageResult<Self> {
-        let conn = Connection::open_in_memory()?;
+        let mut conn = Connection::open_in_memory()?;
         configure_connection(&conn, false)?;
-        apply_migrations(&conn)?;
+        apply_migrations(&mut conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
@@ -606,6 +608,87 @@ impl StorageDb {
         let affected = conn.execute("DELETE FROM scrobble_queue WHERE id = ?1", params![id])?;
         Ok(affected > 0)
     }
+
+    // Track ratings (Like / Dislike)
+
+    /// Persists a track rating in SQLite, or deletes the row for [`LikeStatus::Indifferent`].
+    pub fn set_track_rating(&self, track: &Track, status: LikeStatus) -> StorageResult<()> {
+        let conn = self.lock();
+        let Some(status_str) = like_status_to_db(status) else {
+            conn.execute(
+                "DELETE FROM track_ratings WHERE track_id = ?1",
+                params![track.id.as_str()],
+            )?;
+            return Ok(());
+        };
+
+        let mut stored_track = track.clone();
+        stored_track.like_status = status;
+        let track_json = serde_json::to_string(&stored_track)?;
+        let now_ms = Timestamp::now().as_millisecond();
+        conn.execute(
+            "INSERT OR REPLACE INTO track_ratings (track_id, status, track_json, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![stored_track.id.as_str(), status_str, track_json, now_ms],
+        )?;
+        Ok(())
+    }
+
+    /// Lists all tracks with the given rating, ordered by most recently updated first.
+    pub fn list_tracks_by_rating(&self, status: LikeStatus) -> StorageResult<Vec<Track>> {
+        let Some(status_str) = like_status_to_db(status) else {
+            return Ok(Vec::new());
+        };
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT track_json
+             FROM track_ratings
+             WHERE status = ?1
+             ORDER BY updated_at_ms DESC, rowid DESC",
+        )?;
+        let rows = stmt.query_map(params![status_str], |row| row.get::<_, String>(0))?;
+        let mut tracks = Vec::new();
+        for row in rows {
+            let json = row?;
+            let mut track: Track = serde_json::from_str(&json)?;
+            track.like_status = status;
+            tracks.push(track);
+        }
+        Ok(tracks)
+    }
+
+    /// Loads all persisted track ratings into a lookup map for fast in-memory hydration.
+    pub fn list_all_track_ratings(&self) -> StorageResult<HashMap<TrackId, LikeStatus>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare("SELECT track_id, status FROM track_ratings")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut ratings = HashMap::new();
+        for row in rows {
+            let (track_id, raw_status) = row?;
+            if let Some(status) = like_status_from_db(&raw_status) {
+                ratings.insert(TrackId::new(track_id), status);
+            }
+        }
+        Ok(ratings)
+    }
+}
+
+fn like_status_to_db(status: LikeStatus) -> Option<&'static str> {
+    match status {
+        LikeStatus::Like => Some("like"),
+        LikeStatus::Dislike => Some("dislike"),
+        LikeStatus::Indifferent => None,
+    }
+}
+
+fn like_status_from_db(raw: &str) -> Option<LikeStatus> {
+    match raw {
+        "like" => Some(LikeStatus::Like),
+        "dislike" => Some(LikeStatus::Dislike),
+        _ => None,
+    }
 }
 
 fn configure_connection(conn: &Connection, enable_wal: bool) -> StorageResult<()> {
@@ -619,7 +702,7 @@ fn configure_connection(conn: &Connection, enable_wal: bool) -> StorageResult<()
     Ok(())
 }
 
-fn apply_migrations(conn: &Connection) -> StorageResult<()> {
+fn apply_migrations(conn: &mut Connection) -> StorageResult<()> {
     let current: u32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if current > CURRENT_SCHEMA_VERSION {
         return Err(StorageError::InvalidData(format!(
@@ -629,15 +712,22 @@ fn apply_migrations(conn: &Connection) -> StorageResult<()> {
 
     if current < 1 {
         debug!("applying SQLite migration v1");
-        conn.execute_batch(MIGRATION_V1)?;
-        conn.pragma_update(None, "user_version", 1u32)?;
+        let tx = conn.transaction()?;
+        tx.execute_batch(MIGRATION_V1)?;
+        tx.pragma_update(None, "user_version", 1u32)?;
+        tx.commit()?;
+    }
+    if current < 2 {
+        debug!("applying SQLite migration v2");
+        let tx = conn.transaction()?;
+        tx.execute_batch(MIGRATION_V2)?;
+        tx.pragma_update(None, "user_version", 2u32)?;
+        tx.commit()?;
     }
     Ok(())
 }
 
 const MIGRATION_V1: &str = "
-BEGIN;
-
 CREATE TABLE IF NOT EXISTS tracks_cache (
     id TEXT PRIMARY KEY,
     json TEXT NOT NULL,
@@ -701,8 +791,18 @@ CREATE TABLE IF NOT EXISTS scrobble_queue (
     attempts INTEGER NOT NULL DEFAULT 0,
     last_error TEXT
 );
+";
 
-COMMIT;
+const MIGRATION_V2: &str = "
+CREATE TABLE IF NOT EXISTS track_ratings (
+    track_id TEXT PRIMARY KEY,
+    status TEXT NOT NULL,
+    track_json TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_track_ratings_status_updated
+    ON track_ratings(status, updated_at_ms DESC);
 ";
 
 #[cfg(test)]
@@ -729,6 +829,32 @@ mod tests {
 
         drop(db);
         let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn transactional_migration_is_idempotent_and_rolls_back_on_abort() -> StorageResult<()> {
+        let mut conn = Connection::open_in_memory()?;
+        {
+            let tx = conn.transaction()?;
+            tx.execute_batch(MIGRATION_V1)?;
+            tx.pragma_update(None, "user_version", 1u32)?;
+            // Drop without commit to verify schema and user_version roll back together.
+        }
+        let version_after_abort: u32 =
+            conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        assert_eq!(version_after_abort, 0);
+
+        apply_migrations(&mut conn)?;
+        apply_migrations(&mut conn)?;
+        let version: u32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        assert_eq!(version, CURRENT_SCHEMA_VERSION);
+
+        conn.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION + 1)?;
+        assert!(matches!(
+            apply_migrations(&mut conn),
+            Err(StorageError::InvalidData(_))
+        ));
         Ok(())
     }
 
@@ -851,6 +977,50 @@ mod tests {
 
         assert!(db.delete_pending_scrobble(id)?);
         assert!(db.list_pending_scrobbles(10)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn migration_v1_to_v2_creates_track_ratings_and_roundtrips() -> StorageResult<()> {
+        let root = std::env::temp_dir().join(format!("pear-db-mig-v2-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root)?;
+        let db_path = root.join("pear.db");
+
+        // Create a v1 database manually before opening through StorageDb.
+        {
+            let conn = Connection::open(&db_path)?;
+            configure_connection(&conn, true)?;
+            conn.execute_batch(MIGRATION_V1)?;
+            conn.pragma_update(None, "user_version", 1u32)?;
+        }
+
+        let db = StorageDb::open(&db_path)?;
+        assert_eq!(db.schema_version()?, 2);
+
+        let t1 = sample_track("rate_1", "Liked Track");
+        let t2 = sample_track("rate_2", "Disliked Track");
+        db.set_track_rating(&t1, LikeStatus::Like)?;
+        db.set_track_rating(&t2, LikeStatus::Dislike)?;
+
+        let liked = db.list_tracks_by_rating(LikeStatus::Like)?;
+        assert_eq!(liked.len(), 1);
+        assert_eq!(liked[0].id.as_str(), "rate_1");
+        assert_eq!(liked[0].like_status, LikeStatus::Like);
+
+        let all = db.list_all_track_ratings()?;
+        assert_eq!(all.get(&TrackId::new("rate_1")), Some(&LikeStatus::Like));
+        assert_eq!(all.get(&TrackId::new("rate_2")), Some(&LikeStatus::Dislike));
+
+        // Setting to Indifferent deletes the row from track_ratings.
+        db.set_track_rating(&t1, LikeStatus::Indifferent)?;
+        assert!(db.list_tracks_by_rating(LikeStatus::Like)?.is_empty());
+        assert!(db.list_tracks_by_rating(LikeStatus::Indifferent)?.is_empty());
+        let after = db.list_all_track_ratings()?;
+        assert!(!after.contains_key(&TrackId::new("rate_1")));
+        assert_eq!(after.get(&TrackId::new("rate_2")), Some(&LikeStatus::Dislike));
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&root);
         Ok(())
     }
 }

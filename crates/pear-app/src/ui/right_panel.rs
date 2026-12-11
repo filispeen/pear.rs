@@ -304,6 +304,6 @@ fn render_related_tab(cx: &mut Context<AppShell>) -> impl IntoElement {
             div()
                 .text_xs()
                 .text_color(cx.theme().muted_foreground)
-                .child("Similar songs and albums from InnerTube will load in Stages 3 and 4."),
+                .child("Related tracks and radio recommendations will appear here."),
         )
 }

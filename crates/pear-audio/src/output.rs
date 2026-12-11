@@ -177,6 +177,16 @@ impl CpalAudioOutput {
     }
 }
 
+fn push_frame_aligned(producer: &mut HeapProd<f32>, samples: &[f32], channels: u16) -> usize {
+    let ch = usize::from(channels).max(1);
+    let limit = samples.len().min(producer.vacant_len());
+    let aligned = limit - (limit % ch);
+    if aligned == 0 {
+        return 0;
+    }
+    producer.push_slice(&samples[..aligned])
+}
+
 impl AudioSink for CpalAudioOutput {
     fn format(&self) -> OutputFormat {
         self.format
@@ -187,7 +197,7 @@ impl AudioSink for CpalAudioOutput {
     }
 
     fn push_samples(&mut self, samples: &[f32]) -> usize {
-        self.producer.push_slice(samples)
+        push_frame_aligned(&mut self.producer, samples, self.format.channels)
     }
 
     fn vacant_samples(&self) -> usize {
@@ -382,21 +392,23 @@ fn fill_output_buffer<T>(
     let mut had_underrun = false;
 
     for frame in data.chunks_mut(device_ch) {
-        let mut frame_complete = true;
-        for slot in frame.iter_mut().take(stream_ch) {
-            if let Some(s) = consumer.try_pop() {
-                *slot = T::from_sample(s.clamp(-1.0, 1.0));
-            } else {
-                *slot = T::EQUILIBRIUM;
-                frame_complete = false;
-                had_underrun = true;
+        if consumer.occupied_len() >= stream_ch {
+            for slot in frame.iter_mut().take(stream_ch) {
+                if let Some(s) = consumer.try_pop() {
+                    *slot = T::from_sample(s.clamp(-1.0, 1.0));
+                } else {
+                    *slot = T::EQUILIBRIUM;
+                }
             }
-        }
-        for extra in frame.iter_mut().skip(stream_ch) {
-            *extra = T::EQUILIBRIUM;
-        }
-        if frame_complete {
+            for extra in frame.iter_mut().skip(stream_ch) {
+                *extra = T::EQUILIBRIUM;
+            }
             played_frames = played_frames.saturating_add(1);
+        } else {
+            for slot in frame.iter_mut() {
+                *slot = T::EQUILIBRIUM;
+            }
+            had_underrun = true;
         }
     }
 
@@ -549,5 +561,33 @@ mod tests {
         fill_output_buffer(&mut after_flush, &mut cons, &shared, &mut epoch, 2, 2);
         assert_eq!(after_flush, [0.0, 0.0, 0.0, 0.0]);
         assert_eq!(cons.occupied_len(), 0);
+    }
+
+    #[test]
+    fn ringbuf_push_and_fill_preserve_stereo_frame_alignment() {
+        // Odd ringbuf capacity (5) must only accept whole stereo frames (4 samples).
+        let rb = HeapRb::<f32>::new(5);
+        let (mut prod, mut cons) = rb.split();
+        let written = push_frame_aligned(&mut prod, &[0.1, -0.1, 0.2, -0.2, 0.3, -0.3], 2);
+        assert_eq!(written, 4);
+        assert_eq!(cons.occupied_len(), 4);
+
+        // Only 1 vacant slot remains; pushing another stereo frame must write 0 samples.
+        let written_more = push_frame_aligned(&mut prod, &[0.3, -0.3], 2);
+        assert_eq!(written_more, 0);
+
+        // If a partial stereo frame somehow exists in the ringbuf, fill_output_buffer
+        // leaves it unpopped and writes silence + underrun instead of swapping L/R.
+        let _ = cons.skip(3); // 1 stray sample left
+        assert_eq!(cons.occupied_len(), 1);
+        let shared = CallbackState::new();
+        shared.playing.store(true, Ordering::Release);
+        let mut epoch = 0u64;
+        let mut out = [1.0_f32; 2];
+        fill_output_buffer(&mut out, &mut cons, &shared, &mut epoch, 2, 2);
+        assert_eq!(out, [0.0, 0.0]);
+        assert_eq!(cons.occupied_len(), 1);
+        assert_eq!(shared.frames_played.load(Ordering::Relaxed), 0);
+        assert_eq!(shared.underrun_count.load(Ordering::Relaxed), 1);
     }
 }

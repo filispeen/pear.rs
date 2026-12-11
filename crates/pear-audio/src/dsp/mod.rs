@@ -52,7 +52,11 @@ pub struct DspPipeline {
 impl DspPipeline {
     /// Creates the DSP pipeline and returns `(DspPipeline, Sender<DspCommand>, SpectrumAnalyzer)`.
     #[must_use]
-    pub fn new(output_sample_rate: u32, channels: usize, spectrum_bars: usize) -> (Self, Sender<DspCommand>, SpectrumAnalyzer) {
+    pub fn new(
+        output_sample_rate: u32,
+        channels: usize,
+        spectrum_bars: usize,
+    ) -> (Self, Sender<DspCommand>, SpectrumAnalyzer) {
         let (cmd_tx, cmd_rx) = flume::unbounded();
         let (fft_tap, analyzer) = create_fft_tap(spectrum_bars);
         let sr = output_sample_rate.max(8_000);
@@ -84,7 +88,11 @@ impl DspPipeline {
         while let Ok(cmd) = self.cmd_rx.try_recv() {
             match cmd {
                 DspCommand::SetVolume(vol) => {
-                    self.target_volume = vol.clamp(0.0, 1.0);
+                    self.target_volume = if vol.is_finite() {
+                        vol.clamp(0.0, 1.0)
+                    } else {
+                        0.8
+                    };
                 }
                 DspCommand::SetMuted(muted) => {
                     self.muted = muted;
@@ -93,7 +101,11 @@ impl DspPipeline {
                     self.exponential_volume = enabled;
                 }
                 DspCommand::SetPlaybackSpeed(speed) => {
-                    self.playback_speed = speed.clamp(0.25, 4.0);
+                    self.playback_speed = if speed.is_finite() {
+                        speed.clamp(0.25, 4.0)
+                    } else {
+                        1.0
+                    };
                 }
                 DspCommand::SetEqEnabled(enabled) => self.eq.set_enabled(enabled),
                 DspCommand::SetEqPreset(preset) => self.eq.set_preset(preset),
@@ -130,6 +142,11 @@ impl DspPipeline {
     #[must_use]
     pub const fn is_silent(&self) -> bool {
         self.silence.is_silent()
+    }
+
+    #[must_use]
+    pub const fn playback_speed(&self) -> f32 {
+        self.playback_speed
     }
 
     #[must_use]
@@ -200,7 +217,8 @@ impl DspPipeline {
                 self.current_gain += diff.signum() * step;
             }
             for sample in frame.iter_mut() {
-                *sample = (*sample * self.current_gain).clamp(-1.0, 1.0);
+                let safe = if sample.is_finite() { *sample } else { 0.0 };
+                *sample = (safe * self.current_gain).clamp(-1.0, 1.0);
             }
         }
     }
@@ -217,18 +235,19 @@ impl DspPipeline {
             return;
         }
 
-        let ratio =
-            (f64::from(in_sr) * f64::from(self.playback_speed)) / f64::from(self.output_sample_rate);
+        let sanitize = |s: f32| if s.is_finite() { s } else { 0.0 };
+        let ratio = (f64::from(in_sr) * f64::from(self.playback_speed))
+            / f64::from(self.output_sample_rate);
 
         // 1:1 fast path without interpolation (common case: 48 kHz at 1.0x).
         if (ratio - 1.0).abs() < 1e-6 && in_ch == self.channels {
-            out_buf.extend_from_slice(input);
+            out_buf.extend(input.iter().copied().map(sanitize));
             let last_start = (in_frames - 1) * in_ch;
-            self.prev_frame[0] = input[last_start];
+            self.prev_frame[0] = sanitize(input[last_start]);
             self.prev_frame[1] = if in_ch > 1 {
-                input[last_start + 1]
+                sanitize(input[last_start + 1])
             } else {
-                input[last_start]
+                self.prev_frame[0]
             };
             self.has_prev_frame = true;
             return;
@@ -239,14 +258,14 @@ impl DspPipeline {
                 if has_prev {
                     return prev;
                 }
-                let l = input[0];
-                let r = if in_ch > 1 { input[1] } else { l };
+                let l = sanitize(input[0]);
+                let r = if in_ch > 1 { sanitize(input[1]) } else { l };
                 return [l, r];
             }
             let clamped = (idx as usize).min(in_frames - 1);
             let base = clamped * in_ch;
-            let l = input[base];
-            let r = if in_ch > 1 { input[base + 1] } else { l };
+            let l = sanitize(input[base]);
+            let r = if in_ch > 1 { sanitize(input[base + 1]) } else { l };
             [l, r]
         };
 
@@ -271,11 +290,11 @@ impl DspPipeline {
 
         self.resample_phase = pos - max_pos;
         let last_start = (in_frames - 1) * in_ch;
-        self.prev_frame[0] = input[last_start];
+        self.prev_frame[0] = sanitize(input[last_start]);
         self.prev_frame[1] = if in_ch > 1 {
-            input[last_start + 1]
+            sanitize(input[last_start + 1])
         } else {
-            input[last_start]
+            self.prev_frame[0]
         };
         self.has_prev_frame = true;
     }
@@ -305,5 +324,30 @@ mod tests {
         }
         let tail_max = out.iter().rev().take(64).fold(0.0_f32, |a, &b| a.max(b.abs()));
         assert!(tail_max < 1e-4, "expected muted tail near 0, got {tail_max}");
+    }
+
+    #[test]
+    fn pipeline_is_resilient_to_nan_and_inf_commands_and_samples() {
+        let (mut dsp, tx, _analyzer) = DspPipeline::new(48_000, 2, 16);
+        assert!(tx.send(DspCommand::SetVolume(f32::NAN)).is_ok());
+        assert!(tx.send(DspCommand::SetPlaybackSpeed(f32::INFINITY)).is_ok());
+        assert!(tx.send(DspCommand::SetEqEnabled(true)).is_ok());
+        assert!(tx.send(DspCommand::SetEqBandGain { band: 0, gain_db: f32::NAN }).is_ok());
+        assert!(tx.send(DspCommand::SetCompressor(CompressorConfig {
+            enabled: true,
+            threshold_db: f32::NAN,
+            ratio: f32::NAN,
+            attack_ms: f32::INFINITY,
+            release_ms: f32::NEG_INFINITY,
+            makeup_gain_db: f32::NAN,
+        })).is_ok());
+
+        let input = vec![f32::NAN, f32::INFINITY, 0.4, -0.4, f32::NEG_INFINITY, 0.2, 0.1, -0.1];
+        let mut out = Vec::new();
+        dsp.process_block(&input, 2, 48_000, &mut out);
+
+        assert_eq!(dsp.playback_speed(), 1.0);
+        assert_eq!(out.len(), input.len());
+        assert!(out.iter().all(|s| s.is_finite()));
     }
 }

@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use jiff::Timestamp;
 use pear_core::{AppEvent, Track};
@@ -16,6 +17,7 @@ const LASTFM_API_URL: &str = "https://ws.audioscrobbler.com/2.0/";
 const LISTENBRAINZ_SUBMIT_URL: &str = "https://api.listenbrainz.org/1/submit-listens";
 const MIN_TRACK_DURATION_MS: u64 = 30_000;
 const MAX_SCROBBLE_WAIT_MS: u64 = 240_000;
+const MAX_TICK_DELTA_MS: u64 = 5_000;
 const FLUSH_BATCH_LIMIT: usize = 25;
 
 pub const SCROBBLER_SCHEMA: &[SettingField] = &[
@@ -202,27 +204,78 @@ pub fn md5_hex(input: &[u8]) -> String {
 struct ScrobblerConfig {
     provider: String,
     lastfm_api_key: String,
-    lastfm_api_secret: String,
+    lastfm_api_secret_fallback: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct ScrobblerSecrets {
+    lastfm_api_secret: Option<String>,
+    lastfm_session: Option<String>,
+    listenbrainz_token: Option<String>,
+}
+
+fn read_scrobbler_secrets(vault: &SecretVault) -> ScrobblerSecrets {
+    let api_secret_key = crate::plugin_secret_key("scrobbler", "lastfm_api_secret");
+    ScrobblerSecrets {
+        lastfm_api_secret: vault.get(&api_secret_key).ok().flatten(),
+        lastfm_session: vault.get(SECRET_LASTFM_SESSION).ok().flatten(),
+        listenbrainz_token: vault.get(SECRET_LISTENBRAINZ_TOKEN).ok().flatten(),
+    }
+}
+
+/// Validates a Last.fm JSON response body, treating any `"error"` key as a submission failure.
+pub fn parse_lastfm_response(body: &str) -> Result<(), String> {
+    let parsed: Value = serde_json::from_str(body)
+        .map_err(|err| format!("invalid Last.fm JSON response: {err}"))?;
+    if let Some(code) = parsed.get("error") {
+        let message = parsed
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown Last.fm API error");
+        return Err(format!("Last.fm API error {code}: {message}"));
+    }
+    Ok(())
 }
 
 async fn submit_single_scrobble(
     client: &Client,
-    secrets: Option<&SecretVault>,
+    secrets: &ScrobblerSecrets,
     cfg: &ScrobblerConfig,
     item: &PendingScrobble,
+) -> Result<(), String> {
+    submit_single_scrobble_with_urls(
+        client,
+        secrets,
+        cfg,
+        item,
+        LASTFM_API_URL,
+        LISTENBRAINZ_SUBMIT_URL,
+    )
+    .await
+}
+
+async fn submit_single_scrobble_with_urls(
+    client: &Client,
+    secrets: &ScrobblerSecrets,
+    cfg: &ScrobblerConfig,
+    item: &PendingScrobble,
+    lastfm_url: &str,
+    listenbrainz_url: &str,
 ) -> Result<(), String> {
     let started_at_secs = item.started_at_ms / 1_000;
 
     if cfg.provider == "listenbrainz" {
         let Some(token) = secrets
-            .and_then(|v| v.get(SECRET_LISTENBRAINZ_TOKEN).ok().flatten())
-            .filter(|t| !t.trim().is_empty())
+            .listenbrainz_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
         else {
             return Err("ListenBrainz token not configured in keyring".to_owned());
         };
         let payload = build_listenbrainz_single_payload(&item.track, started_at_secs);
         let resp = client
-            .post(LISTENBRAINZ_SUBMIT_URL)
+            .post(listenbrainz_url)
             .header("Authorization", format!("Token {token}"))
             .json(&payload)
             .send()
@@ -234,12 +287,26 @@ async fn submit_single_scrobble(
             Err(format!("ListenBrainz HTTP {}", resp.status()))
         }
     } else {
-        if cfg.lastfm_api_key.trim().is_empty() || cfg.lastfm_api_secret.trim().is_empty() {
+        let api_secret = secrets
+            .lastfm_api_secret
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                let fallback = cfg.lastfm_api_secret_fallback.trim();
+                (!fallback.is_empty()).then_some(fallback)
+            });
+        let Some(api_secret) = api_secret else {
+            return Err("Last.fm API key or secret not configured".to_owned());
+        };
+        if cfg.lastfm_api_key.trim().is_empty() {
             return Err("Last.fm API key or secret not configured".to_owned());
         }
         let Some(session_key) = secrets
-            .and_then(|v| v.get(SECRET_LASTFM_SESSION).ok().flatten())
-            .filter(|t| !t.trim().is_empty())
+            .lastfm_session
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
         else {
             return Err("Last.fm session key not configured in keyring".to_owned());
         };
@@ -248,33 +315,38 @@ async fn submit_single_scrobble(
         params.insert("api_key".to_owned(), cfg.lastfm_api_key.clone());
         params.insert("artist".to_owned(), item.track.artists_display());
         params.insert("method".to_owned(), "track.scrobble".to_owned());
-        params.insert("sk".to_owned(), session_key);
+        params.insert("sk".to_owned(), session_key.to_owned());
         params.insert("timestamp".to_owned(), started_at_secs.to_string());
         params.insert("track".to_owned(), item.track.title.clone());
         if let Some(album) = &item.track.album {
             params.insert("album".to_owned(), album.title.clone());
         }
 
-        let api_sig = lastfm_api_signature(&params, &cfg.lastfm_api_secret);
+        let api_sig = lastfm_api_signature(&params, api_secret);
         let mut form: Vec<(String, String)> = params.into_iter().collect();
         form.push(("api_sig".to_owned(), api_sig));
         form.push(("format".to_owned(), "json".to_owned()));
 
         let resp = client
-            .post(LASTFM_API_URL)
+            .post(lastfm_url)
             .form(&form)
             .send()
             .await
             .map_err(|err| err.to_string())?;
-        if resp.status().is_success() {
-            Ok(())
-        } else {
-            Err(format!("Last.fm HTTP {}", resp.status()))
+        let status = resp.status();
+        let body = resp.text().await.map_err(|err| err.to_string())?;
+        if !status.is_success() {
+            return Err(format!("Last.fm HTTP {status}"));
         }
+        parse_lastfm_response(&body)
     }
 }
 
-fn spawn_flush_queue(ctx: &PluginContext, settings: &PluginSettings) {
+fn spawn_flush_queue(
+    ctx: &PluginContext,
+    settings: &PluginSettings,
+    flush_lock: Arc<tokio::sync::Mutex<()>>,
+) {
     let (Some(handle), Some(db)) = (ctx.runtime().cloned(), ctx.db().cloned()) else {
         return;
     };
@@ -283,10 +355,11 @@ fn spawn_flush_queue(ctx: &PluginContext, settings: &PluginSettings) {
     let cfg = ScrobblerConfig {
         provider: settings.get_str("provider", "lastfm").to_owned(),
         lastfm_api_key: settings.get_str("lastfm_api_key", "").to_owned(),
-        lastfm_api_secret: settings.get_str("lastfm_api_secret", "").to_owned(),
+        lastfm_api_secret_fallback: settings.get_str("lastfm_api_secret", "").to_owned(),
     };
 
     handle.spawn(async move {
+        let _guard = flush_lock.lock().await;
         let db_read = db.clone();
         let pending = tokio::task::spawn_blocking(move || {
             db_read.list_pending_scrobbles(FLUSH_BATCH_LIMIT)
@@ -296,8 +369,19 @@ fn spawn_flush_queue(ctx: &PluginContext, settings: &PluginSettings) {
         .and_then(Result::ok)
         .unwrap_or_default();
 
+        if pending.is_empty() {
+            return;
+        }
+
+        let loaded_secrets = match secrets {
+            Some(vault) => tokio::task::spawn_blocking(move || read_scrobbler_secrets(&vault))
+                .await
+                .unwrap_or_default(),
+            None => ScrobblerSecrets::default(),
+        };
+
         for item in pending {
-            match submit_single_scrobble(&client, secrets.as_ref(), &cfg, &item).await {
+            match submit_single_scrobble(&client, &loaded_secrets, &cfg, &item).await {
                 Ok(()) => {
                     let db_del = db.clone();
                     let id = item.id;
@@ -326,6 +410,9 @@ pub struct ScrobblerPlugin {
     active_track: Option<Track>,
     started_at_ms: i64,
     scrobbled_current: bool,
+    last_position_ms: Option<u64>,
+    played_ms: u64,
+    flush_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl ScrobblerPlugin {
@@ -353,7 +440,17 @@ impl PearPlugin for ScrobblerPlugin {
     }
 
     fn on_enable(&mut self, ctx: &PluginContext, settings: &PluginSettings) {
-        spawn_flush_queue(ctx, settings);
+        spawn_flush_queue(ctx, settings, Arc::clone(&self.flush_lock));
+    }
+
+    fn on_disable(&mut self, _ctx: &PluginContext) {
+        self.last_position_ms = None;
+        self.played_ms = 0;
+        self.scrobbled_current = false;
+    }
+
+    fn on_settings_changed(&mut self, ctx: &PluginContext, settings: &PluginSettings) {
+        spawn_flush_queue(ctx, settings, Arc::clone(&self.flush_lock));
     }
 
     fn on_event(&mut self, ctx: &PluginContext, settings: &PluginSettings, event: &AppEvent) {
@@ -362,14 +459,26 @@ impl PearPlugin for ScrobblerPlugin {
                 self.active_track = maybe_track.clone();
                 self.started_at_ms = Timestamp::now().as_millisecond();
                 self.scrobbled_current = false;
+                self.last_position_ms = None;
+                self.played_ms = 0;
                 if maybe_track.is_some() {
-                    spawn_flush_queue(ctx, settings);
+                    spawn_flush_queue(ctx, settings, Arc::clone(&self.flush_lock));
                 }
             }
             AppEvent::PlaybackPositionTick {
                 position_ms,
                 duration_ms,
             } => {
+                if let Some(prev_pos) = self.last_position_ms
+                    && *position_ms > prev_pos
+                {
+                    let delta = position_ms.saturating_sub(prev_pos);
+                    if delta <= MAX_TICK_DELTA_MS {
+                        self.played_ms = self.played_ms.saturating_add(delta);
+                    }
+                }
+                self.last_position_ms = Some(*position_ms);
+
                 if self.scrobbled_current {
                     return;
                 }
@@ -382,7 +491,7 @@ impl PearPlugin for ScrobblerPlugin {
                     track.duration_ms.unwrap_or(0)
                 };
                 let min_percent = settings.get_i64("min_percent", 50);
-                if !should_scrobble(*position_ms, effective_duration, min_percent) {
+                if !should_scrobble(self.played_ms, effective_duration, min_percent) {
                     return;
                 }
 
@@ -392,13 +501,14 @@ impl PearPlugin for ScrobblerPlugin {
                 if let (Some(handle), Some(db)) = (ctx.runtime().cloned(), ctx.db().cloned()) {
                     let ctx_clone = ctx.clone();
                     let settings_clone = settings.clone();
+                    let flush_lock = Arc::clone(&self.flush_lock);
                     handle.spawn(async move {
                         let enqueue_res = tokio::task::spawn_blocking(move || {
                             db.enqueue_scrobble(&track, started_at_ms)
                         })
                         .await;
                         if matches!(enqueue_res, Ok(Ok(_))) {
-                            spawn_flush_queue(&ctx_clone, &settings_clone);
+                            spawn_flush_queue(&ctx_clone, &settings_clone, flush_lock);
                         }
                     });
                 }
@@ -468,5 +578,197 @@ mod tests {
             payload["payload"][0]["track_metadata"]["release_name"],
             "Homework"
         );
+    }
+
+    #[tokio::test]
+    async fn on_settings_changed_reads_secrets_from_vault_and_flushes_queue() -> pear_storage::StorageResult<()> {
+        let vault = SecretVault::in_memory();
+        vault.set(&crate::plugin_secret_key("scrobbler", "lastfm_api_secret"), "vault-secret")?;
+        vault.set(SECRET_LISTENBRAINZ_TOKEN, "lb-token")?;
+
+        let loaded = read_scrobbler_secrets(&vault);
+        assert_eq!(loaded.lastfm_api_secret.as_deref(), Some("vault-secret"));
+        assert_eq!(loaded.lastfm_session, None);
+        assert_eq!(loaded.listenbrainz_token.as_deref(), Some("lb-token"));
+
+        let db = pear_storage::StorageDb::open_in_memory()?;
+        let mut track = Track::new(TrackId::new("scr1"), "One More Time");
+        track.artists = vec![ArtistRef::new(None, "Daft Punk")];
+        db.enqueue_scrobble(&track, 1_700_000_000_000)?;
+
+        let (bus, _rx) = pear_core::EventBus::new();
+        let ctx = PluginContext::new(bus, None)
+            .with_runtime(tokio::runtime::Handle::current())
+            .with_db(db.clone())
+            .with_secrets(vault);
+
+        let mut settings = PluginSettings::from_schema(SCROBBLER_SCHEMA);
+        settings.set_raw("provider", json!("lastfm"));
+        settings.set_raw("lastfm_api_key", json!("api-key-123"));
+        settings.set_raw("lastfm_api_secret", json!(""));
+
+        let mut plugin = ScrobblerPlugin::new();
+        plugin.on_settings_changed(&ctx, &settings);
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut recorded_error: Option<String> = None;
+        while tokio::time::Instant::now() < deadline {
+            let pending = db.list_pending_scrobbles(5)?;
+            if let Some(item) = pending.first()
+                && item.attempts >= 1
+            {
+                recorded_error = item.last_error.clone();
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        // Reaching the session key check proves lastfm_api_secret was resolved from SecretVault.
+        assert_eq!(
+            recorded_error.as_deref(),
+            Some("Last.fm session key not configured in keyring")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn lastfm_http_200_json_error_is_rejected_and_not_deleted() -> Result<(), String> {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+        let addr = listener.local_addr().map_err(|e| e.to_string())?;
+
+        let server = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                let body = r#"{"error":9,"message":"Invalid session key"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let client = Client::builder()
+            .no_proxy()
+            .build()
+            .map_err(|e| e.to_string())?;
+        let secrets = SecretVault::in_memory();
+        secrets
+            .set(SECRET_LASTFM_SESSION, "session_123")
+            .map_err(|e| e.to_string())?;
+
+        let loaded_secrets = read_scrobbler_secrets(&secrets);
+        let cfg = ScrobblerConfig {
+            provider: "lastfm".to_owned(),
+            lastfm_api_key: "key_abc".to_owned(),
+            lastfm_api_secret_fallback: "secret_xyz".to_owned(),
+        };
+        let item = PendingScrobble {
+            id: 1,
+            track: Track::new(TrackId::new("lfm_err_1"), "Error Track"),
+            started_at_ms: 1_700_000_000_000,
+            attempts: 0,
+            last_error: None,
+        };
+
+        let url = format!("http://{addr}/2.0/");
+        let res = submit_single_scrobble_with_urls(
+            &client,
+            &loaded_secrets,
+            &cfg,
+            &item,
+            &url,
+            LISTENBRAINZ_SUBMIT_URL,
+        )
+        .await;
+        let _ = server.join();
+
+        assert!(res.is_err());
+        assert!(
+            res.err()
+                .is_some_and(|msg| msg.contains("Last.fm API error 9"))
+        );
+        assert!(parse_lastfm_response(r#"{"scrobbles":{"@attr":{"accepted":1}}}"#).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn scrobbler_ignores_seek_jumps_and_accumulates_real_listening_time() {
+        let (bus, _rx) = pear_core::EventBus::new();
+        let ctx = PluginContext::new(bus, None);
+        let settings = PluginSettings::from_schema(SCROBBLER_SCHEMA);
+        let mut plugin = ScrobblerPlugin::new();
+
+        let mut track = Track::new(TrackId::new("seek_1"), "Seek Test");
+        track.duration_ms = Some(180_000);
+        plugin.on_event(&ctx, &settings, &AppEvent::TrackChanged(Some(track)));
+
+        // Seek jump from 0 to 120s (> 5s delta) must not count toward played_ms.
+        plugin.on_event(
+            &ctx,
+            &settings,
+            &AppEvent::PlaybackPositionTick {
+                position_ms: 0,
+                duration_ms: 180_000,
+            },
+        );
+        plugin.on_event(
+            &ctx,
+            &settings,
+            &AppEvent::PlaybackPositionTick {
+                position_ms: 120_000,
+                duration_ms: 180_000,
+            },
+        );
+        assert_eq!(plugin.played_ms, 0);
+        assert!(!plugin.scrobbled_current);
+
+        // Real playback in 1_000 ms steps reaches 90_000 ms (50% of 180s) and triggers scrobble.
+        for step in 1..=90u64 {
+            plugin.on_event(
+                &ctx,
+                &settings,
+                &AppEvent::PlaybackPositionTick {
+                    position_ms: 120_000 + step * 1_000,
+                    duration_ms: 180_000,
+                },
+            );
+        }
+        assert_eq!(plugin.played_ms, 90_000);
+        assert!(plugin.scrobbled_current);
+    }
+
+    #[tokio::test]
+    async fn scrobbler_flush_lock_serializes_concurrent_flushes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let plugin = ScrobblerPlugin::new();
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_concurrent = Arc::new(AtomicUsize::new(0));
+
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let lock = Arc::clone(&plugin.flush_lock);
+            let in_flight = Arc::clone(&in_flight);
+            let max_concurrent = Arc::clone(&max_concurrent);
+            handles.push(tokio::spawn(async move {
+                let _guard = lock.lock().await;
+                let active = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                max_concurrent.fetch_max(active, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                in_flight.fetch_sub(1, Ordering::SeqCst);
+            }));
+        }
+
+        for h in handles {
+            let _ = h.await;
+        }
+        assert_eq!(max_concurrent.load(Ordering::SeqCst), 1);
     }
 }

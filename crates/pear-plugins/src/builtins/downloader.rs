@@ -1,5 +1,6 @@
 use std::collections::HashSet;
-use std::io::Cursor;
+use std::fs::OpenOptions;
+use std::io::{Cursor, ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -126,17 +127,21 @@ pub fn resolve_output_dir(custom_dir: &str) -> PathBuf {
     std::env::temp_dir().join("pear-rs-downloads")
 }
 
-/// Builds a non-colliding output file path inside `dir` for `track` and `extension`.
-#[must_use]
-pub fn build_unique_output_path(dir: &Path, track: &Track, extension: &str) -> PathBuf {
+fn track_filename_stem(track: &Track) -> String {
     let title = sanitize_filename_component(&track.title);
     let artists_raw = track.artists_display();
-    let stem = if artists_raw.trim().is_empty() {
+    if artists_raw.trim().is_empty() {
         title
     } else {
         let artists = sanitize_filename_component(&artists_raw);
         format!("{artists} - {title}")
-    };
+    }
+}
+
+/// Builds a non-colliding output file path inside `dir` for `track` and `extension`.
+#[must_use]
+pub fn build_unique_output_path(dir: &Path, track: &Track, extension: &str) -> PathBuf {
+    let stem = track_filename_stem(track);
 
     let candidate = dir.join(format!("{stem}.{extension}"));
     if !candidate.exists() {
@@ -151,6 +156,48 @@ pub fn build_unique_output_path(dir: &Path, track: &Track, extension: &str) -> P
     }
 
     dir.join(format!("{stem} ({}).{extension}", track.id.as_str()))
+}
+
+fn create_unique_part_file(
+    dir: &Path,
+    track: &Track,
+    extension: &str,
+) -> Result<(PathBuf, PathBuf, std::fs::File), String> {
+    std::fs::create_dir_all(dir)
+        .map_err(|err| format!("failed to create download directory: {err}"))?;
+
+    let stem = track_filename_stem(track);
+    let part_ext = format!("{extension}.part");
+
+    for attempt in 0u32..10_000 {
+        let dest_path = if attempt == 0 {
+            dir.join(format!("{stem}.{extension}"))
+        } else {
+            dir.join(format!("{stem} ({attempt}).{extension}"))
+        };
+        if dest_path.exists() {
+            continue;
+        }
+        let part_path = dest_path.with_extension(&part_ext);
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&part_path)
+        {
+            Ok(file) => return Ok((dest_path, part_path, file)),
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(format!("failed to create temporary file: {err}")),
+        }
+    }
+
+    let fallback_dest = dir.join(format!("{stem} ({}).{extension}", track.id.as_str()));
+    let fallback_part = fallback_dest.with_extension(&part_ext);
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&fallback_part)
+        .map_err(|err| format!("failed to create temporary file: {err}"))?;
+    Ok((fallback_dest, fallback_part, file))
 }
 
 fn embed_lofty_metadata(
@@ -336,42 +383,105 @@ async fn download_track_async(
         .await
         .map_err(|err| format!("failed to resolve stream: {err}"))?;
 
-    std::fs::create_dir_all(output_dir)
-        .map_err(|err| format!("failed to create download directory: {err}"))?;
-
     let ext = extension_for_stream(&stream.mime_type, &stream.codec);
-    let dest_path = build_unique_output_path(output_dir, track, ext);
-    let part_path = dest_path.with_extension(format!("{ext}.part"));
+    let user_agent = pear_audio::effective_stream_user_agent(&stream.url, "pear-rs/0.1");
 
-    let response = http_client
+    let mut response = http_client
         .get(&stream.url)
+        .header(reqwest::header::USER_AGENT, user_agent)
         .send()
         .await
         .map_err(|err| format!("network error: {err}"))?
         .error_for_status()
         .map_err(|err| format!("HTTP error: {err}"))?;
 
-    let audio_bytes = response
-        .bytes()
+    let (chunk_tx, chunk_rx) = flume::bounded::<Option<Vec<u8>>>(8);
+    let dir_owned = output_dir.to_path_buf();
+    let track_for_writer = track.clone();
+    let ext_owned = ext.to_owned();
+
+    let writer_handle = tokio::task::spawn_blocking(move || -> Result<PathBuf, String> {
+        let (dest_path, part_path, mut file) =
+            create_unique_part_file(&dir_owned, &track_for_writer, &ext_owned)?;
+        let mut completed = false;
+
+        while let Ok(item) = chunk_rx.recv() {
+            match item {
+                Some(bytes) => {
+                    if let Err(err) = file.write_all(&bytes) {
+                        drop(file);
+                        let _ = std::fs::remove_file(&part_path);
+                        return Err(format!("failed to write temporary file: {err}"));
+                    }
+                }
+                None => {
+                    completed = true;
+                    break;
+                }
+            }
+        }
+
+        if !completed {
+            drop(file);
+            let _ = std::fs::remove_file(&part_path);
+            return Err("download stream ended before completion".to_owned());
+        }
+
+        if let Err(err) = file.flush() {
+            drop(file);
+            let _ = std::fs::remove_file(&part_path);
+            return Err(format!("failed to flush temporary file: {err}"));
+        }
+        drop(file);
+
+        if let Err(err) = std::fs::rename(&part_path, &dest_path) {
+            let _ = std::fs::remove_file(&part_path);
+            return Err(format!("failed to finalize download file: {err}"));
+        }
+
+        Ok(dest_path)
+    });
+
+    while let Some(chunk) = response
+        .chunk()
         .await
-        .map_err(|err| format!("failed to read stream body: {err}"))?;
-
-    std::fs::write(&part_path, &audio_bytes)
-        .map_err(|err| format!("failed to write temporary file: {err}"))?;
-
-    if let Err(err) = std::fs::rename(&part_path, &dest_path) {
-        let _ = std::fs::remove_file(&part_path);
-        return Err(format!("failed to finalize download file: {err}"));
+        .map_err(|err| format!("failed to read stream chunk: {err}"))?
+    {
+        if chunk_tx.send_async(Some(chunk.to_vec())).await.is_err() {
+            break;
+        }
     }
+    let _ = chunk_tx.send_async(None).await;
+    drop(chunk_tx);
+
+    let dest_path = writer_handle
+        .await
+        .map_err(|err| format!("download writer task failed: {err}"))??;
 
     if embed_metadata {
         let cover_bytes = fetch_cover_bytes(track, &http_client, cover_cache.as_ref()).await;
-        if let Err(err) = embed_lofty_metadata(&dest_path, track, cover_bytes.as_deref()) {
-            debug!(
-                path = %dest_path.display(),
-                %err,
-                "metadata embedding skipped or unsupported for downloaded container"
-            );
+        let path_for_tags = dest_path.clone();
+        let track_for_tags = track.clone();
+        let embed_res = tokio::task::spawn_blocking(move || {
+            embed_lofty_metadata(&path_for_tags, &track_for_tags, cover_bytes.as_deref())
+        })
+        .await;
+        match embed_res {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                debug!(
+                    path = %dest_path.display(),
+                    %err,
+                    "metadata embedding skipped or unsupported for downloaded container"
+                );
+            }
+            Err(err) => {
+                debug!(
+                    path = %dest_path.display(),
+                    %err,
+                    "metadata embedding task failed"
+                );
+            }
         }
     }
 
@@ -384,11 +494,18 @@ async fn fetch_cover_bytes(
     cover_cache: Option<&pear_storage::CoverCache>,
 ) -> Option<Vec<u8>> {
     let thumb = track.best_thumbnail(512)?;
-    if let Some(cache) = cover_cache
-        && let Some(path) = cache.get_path(&thumb.url)
-        && let Ok(bytes) = std::fs::read(path)
-    {
-        return Some(bytes);
+    if let Some(cache) = cover_cache.cloned() {
+        let url = thumb.url.clone();
+        let cached = tokio::task::spawn_blocking(move || {
+            let path = cache.get_path(&url)?;
+            std::fs::read(path).ok()
+        })
+        .await
+        .ok()
+        .flatten();
+        if cached.is_some() {
+            return cached;
+        }
     }
 
     let resp = http_client.get(&thumb.url).send().await.ok()?;
@@ -457,5 +574,27 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn create_unique_part_file_avoids_colliding_part_and_dest_files() -> Result<(), String> {
+        let dir = std::env::temp_dir().join(format!(
+            "pear-rs-dl-part-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let track = sample_track();
+
+        let (dest1, part1, file1) = create_unique_part_file(&dir, &track, "m4a")?;
+        let (dest2, part2, file2) = create_unique_part_file(&dir, &track, "m4a")?;
+        assert_ne!(dest1, dest2);
+        assert_ne!(part1, part2);
+        assert!(part1.exists());
+        assert!(part2.exists());
+
+        drop(file1);
+        drop(file2);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

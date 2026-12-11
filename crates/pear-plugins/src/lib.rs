@@ -39,6 +39,29 @@ pub use manager::{PluginDescriptor, PluginManager};
 pub use plugin::{DspSlot, PearPlugin, PluginCategory, PluginContext, PluginMeta, UiSlot};
 pub use schema::{PluginSettings, SettingField, SettingKind};
 
+/// Returns the system keyring key used to store a secret plugin setting.
+#[must_use]
+pub fn plugin_secret_key(plugin_id: &str, key: &str) -> String {
+    format!("plugin:{plugin_id}:{key}")
+}
+
+/// Returns all `(plugin_id, setting_key)` pairs marked `secret: true` across built-in plugin schemas.
+#[must_use]
+pub fn builtin_secret_setting_keys() -> Vec<(&'static str, &'static str)> {
+    let mut manager = PluginManager::new();
+    register_builtin_plugins(&mut manager, new_shared_lyrics_store());
+
+    let mut keys = Vec::new();
+    for desc in manager.descriptors() {
+        for field in desc.schema {
+            if matches!(field.kind, SettingKind::Text { secret: true, .. }) {
+                keys.push((desc.meta.id, field.key));
+            }
+        }
+    }
+    keys
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -170,5 +193,131 @@ mod tests {
 
         let unique_ids: HashSet<&str> = descriptors.iter().map(|d| d.meta.id).collect();
         assert_eq!(unique_ids.len(), 15);
+    }
+
+    #[test]
+    fn export_config_strips_secret_fields_and_keys_are_discoverable() {
+        assert_eq!(
+            plugin_secret_key("scrobbler", "lastfm_api_secret"),
+            "plugin:scrobbler:lastfm_api_secret"
+        );
+        assert_eq!(
+            builtin_secret_setting_keys(),
+            vec![("scrobbler", "lastfm_api_secret")]
+        );
+
+        let (bus, _rx) = EventBus::new();
+        let ctx = PluginContext::new(bus, None);
+        let mut manager = PluginManager::new();
+        manager.register(Box::new(ScrobblerPlugin::new()));
+        let _ = manager.update_setting("scrobbler", "lastfm_api_key", json!("pub-key"), &ctx);
+        let _ = manager.update_setting("scrobbler", "lastfm_api_secret", json!("top-secret"), &ctx);
+
+        let exported = manager.export_config();
+        let scrobbler_obj = exported
+            .settings
+            .get("scrobbler")
+            .and_then(serde_json::Value::as_object);
+        assert!(scrobbler_obj.is_some());
+        if let Some(obj) = scrobbler_obj {
+            assert_eq!(obj.get("lastfm_api_key"), Some(&json!("pub-key")));
+            assert!(!obj.contains_key("lastfm_api_secret"));
+        }
+    }
+
+    #[test]
+    fn apply_config_and_notify_settings_changed_invoke_callback_when_enabled() {
+        let (bus, _rx) = EventBus::new();
+        let ctx = PluginContext::new(bus, None);
+
+        let enables = Arc::new(AtomicUsize::new(0));
+        let disables = Arc::new(AtomicUsize::new(0));
+        let settings_updates = Arc::new(AtomicUsize::new(0));
+        let events = Arc::new(AtomicUsize::new(0));
+
+        let mut manager = PluginManager::new();
+        manager.register(Box::new(SpyPlugin {
+            enables: Arc::clone(&enables),
+            disables: Arc::clone(&disables),
+            settings_updates: Arc::clone(&settings_updates),
+            events: Arc::clone(&events),
+        }));
+
+        // Disabled plugin ignores notify_settings_changed.
+        manager.notify_settings_changed("spy", &ctx);
+        assert_eq!(settings_updates.load(Ordering::SeqCst), 0);
+
+        let mut cfg = AppConfig::default();
+        cfg.set_plugin_enabled("spy", true);
+        cfg.plugins.settings.insert("spy".to_owned(), json!({ "gain": 3.0 }));
+        manager.apply_config(&cfg, &ctx);
+        assert_eq!(enables.load(Ordering::SeqCst), 1);
+        assert_eq!(settings_updates.load(Ordering::SeqCst), 0);
+
+        // Re-applying config with settings while already enabled invokes on_settings_changed.
+        cfg.plugins.settings.insert("spy".to_owned(), json!({ "gain": 6.0 }));
+        manager.apply_config(&cfg, &ctx);
+        assert_eq!(enables.load(Ordering::SeqCst), 1);
+        assert_eq!(settings_updates.load(Ordering::SeqCst), 1);
+
+        // Explicit notify_settings_changed also triggers callback while enabled.
+        manager.notify_settings_changed("spy", &ctx);
+        assert_eq!(settings_updates.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn hot_enabling_sponsorblock_and_synced_lyrics_replays_last_track() -> PluginResult<()> {
+        use pear_core::{AppCommand, SponsorCategory, SponsorSegment, Track, TrackId};
+
+        let (bus, cmd_rx) = EventBus::new();
+        let ctx = PluginContext::new(bus, None);
+        let lyrics_store = new_shared_lyrics_store();
+
+        let mut manager = PluginManager::new();
+        manager.register(Box::new(SponsorBlockPlugin::new()));
+        manager.register(Box::new(SyncedLyricsPlugin::new(lyrics_store.clone())));
+
+        let track = Track::new(TrackId::new("hot_enable_1"), "Hot Enable Song");
+        manager.dispatch_event(&AppEvent::TrackChanged(Some(track.clone())), &ctx);
+
+        // Both plugins are disabled initially, so lyrics store remains Idle.
+        assert_eq!(
+            lyrics_store.lock().ok().as_deref(),
+            Some(&LyricsState::Idle)
+        );
+
+        // Hot-enabling SyncedLyrics replays TrackChanged and transitions to Loading.
+        assert!(manager.set_enabled("synced-lyrics", true, &ctx)?);
+        assert_eq!(
+            lyrics_store.lock().ok().as_deref(),
+            Some(&LyricsState::Loading(track.id.clone()))
+        );
+
+        // Hot-enabling SponsorBlock replays TrackChanged so loaded segments match active_track_id.
+        assert!(manager.set_enabled("sponsorblock", true, &ctx)?);
+        manager.dispatch_event(
+            &AppEvent::SponsorSegmentsLoaded {
+                track_id: track.id,
+                segments: vec![SponsorSegment {
+                    start_ms: 10_000,
+                    end_ms: 25_000,
+                    category: SponsorCategory::MusicOfftopic,
+                }],
+            },
+            &ctx,
+        );
+        manager.dispatch_event(
+            &AppEvent::PlaybackPositionTick {
+                position_ms: 12_000,
+                duration_ms: 180_000,
+            },
+            &ctx,
+        );
+        assert!(matches!(
+            cmd_rx.try_recv().ok(),
+            Some(AppCommand::SeekTo { position_ms: 25_000 })
+        ));
+
+        Ok(())
     }
 }

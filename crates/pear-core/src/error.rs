@@ -15,6 +15,12 @@ pub enum CoreError {
     #[error("invalid playback speed: {0} (valid range: 0.25..=4.0)")]
     InvalidPlaybackSpeed(f32),
 
+    #[error("unsupported config schema version: {version} (supported range: 1..={max_supported})")]
+    UnsupportedSchemaVersion { version: u32, max_supported: u32 },
+
+    #[error("invalid audio buffer size: {0} KB (valid range: 64..=65536)")]
+    InvalidBufferSizeKb(usize),
+
     #[error("event bus is closed")]
     EventBusClosed,
 

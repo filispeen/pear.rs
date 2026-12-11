@@ -1,9 +1,12 @@
 use gpui_kit::component::button::Button;
-use gpui_kit::component::{ActiveTheme as _, Selectable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::input::Input;
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, h_flex, v_flex,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, div,
+    StatefulInteractiveElement as _, Styled as _, div, px,
 };
 use pear_core::AppCommand;
 use pear_plugins::{PluginDescriptor, SettingField, SettingKind};
@@ -59,12 +62,13 @@ pub fn render_plugins(shell: &AppShell, cx: &mut Context<AppShell>) -> impl Into
                 .gap_2()
                 .children(descriptors.into_iter().enumerate().map(|(idx, desc)| {
                     let is_expanded = expanded_id == Some(desc.meta.id);
-                    render_plugin_card(idx, desc, is_expanded, cx)
+                    render_plugin_card(shell, idx, desc, is_expanded, cx)
                 })),
         )
 }
 
 fn render_plugin_card(
+    shell: &AppShell,
     idx: usize,
     desc: PluginDescriptor,
     is_expanded: bool,
@@ -137,13 +141,8 @@ fn render_plugin_card(
                                     .label(if is_expanded { "Hide" } else { "Configure" })
                                     .selected(is_expanded)
                                     .toggled(is_expanded)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if this.expanded_plugin_id.as_deref() == Some(plugin_id) {
-                                            this.expanded_plugin_id = None;
-                                        } else {
-                                            this.expanded_plugin_id = Some(plugin_id.to_owned());
-                                        }
-                                        cx.notify();
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.open_plugin_config(plugin_id, window, cx);
                                     })),
                             )
                         })
@@ -169,7 +168,7 @@ fn render_plugin_card(
                 .iter()
                 .enumerate()
                 .map(|(field_idx, field)| {
-                    render_setting_row(idx, field_idx, plugin_id, field, &desc, cx)
+                    render_setting_row(shell, idx, field_idx, plugin_id, field, &desc, cx)
                 })
                 .collect();
             card.child(
@@ -186,6 +185,7 @@ fn render_plugin_card(
 }
 
 fn render_setting_row(
+    shell: &AppShell,
     plugin_idx: usize,
     field_idx: usize,
     plugin_id: &'static str,
@@ -313,19 +313,71 @@ fn render_setting_row(
             placeholder,
             secret,
         } => {
-            let current = desc.settings.get_str(key, default);
-            let shown = if current.is_empty() {
-                placeholder.to_owned()
-            } else if secret {
-                "Configured".to_owned()
+            let map_key = (plugin_id.to_owned(), key.to_owned());
+            if let Some(input_state) = shell.plugin_text_inputs.get(&map_key) {
+                let is_configured = shell
+                    .plugin_secret_configured
+                    .get(&map_key)
+                    .copied()
+                    .unwrap_or(false);
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .when(secret, |row| {
+                        row.child(
+                            div()
+                                .text_xs()
+                                .text_color(if is_configured {
+                                    cx.theme().primary
+                                } else {
+                                    cx.theme().muted_foreground
+                                })
+                                .child(if is_configured { "Configured" } else { "Not set" }),
+                        )
+                    })
+                    .child(
+                        div()
+                            .w(px(220.0))
+                            .min_w_0()
+                            .child(Input::new(input_state).small()),
+                    )
+                    .child(
+                        Button::new(("ps-text-save", row_key))
+                            .outline()
+                            .xsmall()
+                            .label("Save")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.save_plugin_text_setting(plugin_id, key, secret, window, cx);
+                            })),
+                    )
+                    .when(secret, |row| {
+                        row.child(
+                            Button::new(("ps-secret-clear", row_key))
+                                .outline()
+                                .xsmall()
+                                .label("Clear")
+                                .disabled(!is_configured)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.clear_plugin_secret(plugin_id, key, cx);
+                                })),
+                        )
+                    })
+                    .into_any_element()
             } else {
-                current.to_owned()
-            };
-            div()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(shown)
-                .into_any_element()
+                let current = desc.settings.get_str(key, default);
+                let shown = if current.is_empty() {
+                    placeholder.to_owned()
+                } else if secret {
+                    "Configured".to_owned()
+                } else {
+                    current.to_owned()
+                };
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(shown)
+                    .into_any_element()
+            }
         }
     };
 

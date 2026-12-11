@@ -7,6 +7,7 @@ mod theme;
 mod ui;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Context as _;
 use app::{
@@ -76,6 +77,7 @@ fn main() -> anyhow::Result<()> {
     let spectrum_analyzer = std::sync::Arc::new(std::sync::Mutex::new(
         bootstrap.deps.audio.take_spectrum_analyzer(),
     ));
+    let app_secrets = bootstrap.deps.secrets.clone();
     let data_client = UiDataClient::new(
         runtime.handle().clone(),
         Arc::clone(&bootstrap.deps.provider),
@@ -99,7 +101,7 @@ fn main() -> anyhow::Result<()> {
             // Required GPUI Kit initialization before opening any windows.
             gpui_kit::init(cx);
             register_keybindings(cx);
-            theme::configure_initial_theme(config.theme.mode, cx);
+            theme::configure_initial_theme(&config.theme, cx);
 
             let bounds = Bounds::centered(None, size(px(1360.0), px(860.0)), cx);
             let options = WindowOptions {
@@ -110,6 +112,7 @@ fn main() -> anyhow::Result<()> {
             let app_bus = bus.clone();
             let app_config = config.clone();
             let app_data = data_client.clone();
+            let app_secrets = app_secrets.clone();
             let app_dsp_tx = dsp_tx.clone();
             let app_analyzer = spectrum_analyzer
                 .lock()
@@ -121,6 +124,7 @@ fn main() -> anyhow::Result<()> {
                         app_bus,
                         app_config,
                         app_data,
+                        app_secrets,
                         Some(app_dsp_tx),
                         app_analyzer,
                         window,
@@ -132,6 +136,8 @@ fn main() -> anyhow::Result<()> {
             }
         });
 
-    let _ = shutdown_bus.send_command(pear_core::AppCommand::Stop);
+    let (ack_tx, ack_rx) = flume::bounded(1);
+    let _ = shutdown_bus.send_command(pear_core::AppCommand::Shutdown(ack_tx));
+    let _ = ack_rx.recv_timeout(Duration::from_secs(3));
     Ok(())
 }

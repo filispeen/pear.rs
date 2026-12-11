@@ -291,7 +291,11 @@ impl PearPlugin for DiscordRpcPlugin {
     }
 
     fn on_disable(&mut self, _ctx: &PluginContext) {
-        self.send_worker(RpcWorkerMsg::Clear);
+        if let Ok(mut guard) = self.worker.lock()
+            && let Some(tx) = guard.take()
+        {
+            let _ = tx.try_send(RpcWorkerMsg::Clear);
+        }
     }
 
     fn on_settings_changed(&mut self, _ctx: &PluginContext, settings: &PluginSettings) {
@@ -394,5 +398,25 @@ mod tests {
         assert_eq!(payload.start_unix_secs, None);
         assert_eq!(payload.end_unix_secs, None);
         assert_eq!(payload.button_url, None);
+    }
+
+    #[test]
+    fn on_disable_does_not_spawn_worker_and_clears_active_worker_non_blockingly() {
+        let (bus, _rx) = pear_core::EventBus::new();
+        let ctx = PluginContext::new(bus, None);
+        let mut plugin = DiscordRpcPlugin::new();
+
+        // Fresh plugin with no worker must remain None on disable.
+        plugin.on_disable(&ctx);
+        assert!(plugin.worker.lock().is_ok_and(|g| g.is_none()));
+
+        // Active worker receives Clear and its sender is taken without blocking.
+        let (tx, rx) = flume::bounded::<RpcWorkerMsg>(1);
+        if let Ok(mut guard) = plugin.worker.lock() {
+            *guard = Some(tx);
+        }
+        plugin.on_disable(&ctx);
+        assert!(plugin.worker.lock().is_ok_and(|g| g.is_none()));
+        assert!(matches!(rx.try_recv().ok(), Some(RpcWorkerMsg::Clear)));
     }
 }

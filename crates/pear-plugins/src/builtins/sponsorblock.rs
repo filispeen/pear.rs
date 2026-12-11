@@ -8,6 +8,8 @@ use crate::plugin::{DspSlot, PearPlugin, PluginCategory, PluginContext, PluginMe
 use crate::schema::{PluginSettings, SettingField, SettingKind};
 
 const SPONSORBLOCK_API_URL: &str = "https://sponsor.ajay.app/api/skipSegments";
+const SPONSORBLOCK_CATEGORIES_JSON: &str =
+    r#"["music_offtopic","intro","outro","interaction","sponsor","selfpromo"]"#;
 
 pub const SPONSORBLOCK_SCHEMA: &[SettingField] = &[
     SettingField {
@@ -142,11 +144,15 @@ impl PearPlugin for SponsorBlockPlugin {
                 let track_id = track.id.clone();
 
                 handle.spawn(async move {
-                    let url = format!(
-                        "{SPONSORBLOCK_API_URL}?videoID={}&categories=[\"music_offtopic\",\"intro\",\"outro\",\"interaction\",\"sponsor\",\"selfpromo\"]",
-                        track_id.as_str()
-                    );
-                    match client.get(&url).send().await {
+                    match client
+                        .get(SPONSORBLOCK_API_URL)
+                        .query(&[
+                            ("videoID", track_id.as_str()),
+                            ("categories", SPONSORBLOCK_CATEGORIES_JSON),
+                        ])
+                        .send()
+                        .await
+                    {
                         Ok(resp) if resp.status().is_success() => {
                             if let Ok(body) = resp.text().await {
                                 let segments = parse_sponsorblock_json(&body);

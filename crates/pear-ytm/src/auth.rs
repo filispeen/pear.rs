@@ -302,7 +302,11 @@ impl YtmAuthManager {
             token_type: raw.token_type.unwrap_or_else(|| "Bearer".to_owned()),
             expires_at_unix_secs: Timestamp::now().as_second().saturating_add(expires_in),
         };
-        self.save_oauth_token(&token)?;
+        let auth = self.clone();
+        let token_to_save = token.clone();
+        tokio::task::spawn_blocking(move || auth.save_oauth_token(&token_to_save))
+            .await
+            .map_err(|err| YtmError::Client(format!("keyring worker task failed: {err}")))??;
         info!("saved OAuth token to system keyring");
         Ok(DevicePollOutcome::Authorized(token))
     }
@@ -313,7 +317,11 @@ impl YtmAuthManager {
             .oauth
             .as_ref()
             .ok_or_else(|| YtmError::InvalidQuery("OAuth Device Flow is not configured".to_owned()))?;
-        let existing = self.load_oauth_token()?.ok_or(YtmError::AuthRequired)?;
+        let auth_load = self.clone();
+        let existing = tokio::task::spawn_blocking(move || auth_load.load_oauth_token())
+            .await
+            .map_err(|err| YtmError::Client(format!("keyring worker task failed: {err}")))??
+            .ok_or(YtmError::AuthRequired)?;
         let refresh = existing.refresh_token.clone().ok_or(YtmError::AuthRequired)?;
 
         let resp = self
@@ -348,14 +356,22 @@ impl YtmAuthManager {
             token_type: raw.token_type.unwrap_or_else(|| "Bearer".to_owned()),
             expires_at_unix_secs: Timestamp::now().as_second().saturating_add(expires_in),
         };
-        self.save_oauth_token(&updated)?;
+        let auth_save = self.clone();
+        let token_to_save = updated.clone();
+        tokio::task::spawn_blocking(move || auth_save.save_oauth_token(&token_to_save))
+            .await
+            .map_err(|err| YtmError::Client(format!("keyring worker task failed: {err}")))??;
         debug!("refreshed OAuth access token in system keyring");
         Ok(updated)
     }
 
     /// Syncs cookies stored in the keyring with the `RustyPipe` instance.
     pub async fn sync_rustypipe_session(&self, rp: &RustyPipe) -> YtmResult<()> {
-        if let Some(creds) = self.load_cookies()? {
+        let auth = self.clone();
+        let creds = tokio::task::spawn_blocking(move || auth.load_cookies())
+            .await
+            .map_err(|err| YtmError::Client(format!("keyring worker task failed: {err}")))??;
+        if let Some(creds) = creds {
             rp.user_auth_set_cookie(creds.cookie_header())
                 .await
                 .map_err(|err| YtmError::Client(err.to_string()))?;
@@ -399,6 +415,16 @@ struct RawTokenResponse {
     error: Option<String>,
 }
 
+/// Returns `true` if `domain` is an exact or subdomain match for YouTube or Google.
+#[must_use]
+pub fn is_allowed_cookie_domain(domain: &str) -> bool {
+    let domain = domain.trim().to_ascii_lowercase();
+    domain == "youtube.com"
+        || domain.ends_with(".youtube.com")
+        || domain == "google.com"
+        || domain.ends_with(".google.com")
+}
+
 /// Converts Netscape `cookies.txt` (filtering `.youtube.com` / `.google.com`) into a `Cookie` header.
 #[must_use]
 pub fn parse_netscape_cookies_txt(input: &str) -> String {
@@ -413,8 +439,8 @@ pub fn parse_netscape_cookies_txt(input: &str) -> String {
         if cols.len() < 7 {
             continue;
         }
-        let domain = cols[0].to_ascii_lowercase();
-        if !domain.ends_with("youtube.com") && !domain.ends_with("google.com") {
+        let domain = cols[0].trim();
+        if !is_allowed_cookie_domain(domain) {
             continue;
         }
         let name = cols[5].trim();
@@ -547,11 +573,25 @@ mod tests {
             "# Netscape HTTP Cookie File\n",
             "#HttpOnly_.youtube.com\tTRUE\t/\tTRUE\t0\tSAPISID\tabc123\n",
             ".google.com\tTRUE\t/\tTRUE\t0\tSID\txyz789\n",
+            "evil-youtube.com\tTRUE\t/\tTRUE\t0\tEVIL\tblocked\n",
             ".example.org\tTRUE\t/\tFALSE\t0\tOTHER\tignored\n",
         );
         let header = parse_netscape_cookies_txt(sample);
         assert_eq!(header, "SAPISID=abc123; SID=xyz789");
         assert_eq!(extract_sapisid(&header).as_deref(), Some("abc123"));
+    }
+
+    #[test]
+    fn is_allowed_cookie_domain_rejects_lookalike_domains() {
+        assert!(is_allowed_cookie_domain("youtube.com"));
+        assert!(is_allowed_cookie_domain(".youtube.com"));
+        assert!(is_allowed_cookie_domain("music.youtube.com"));
+        assert!(is_allowed_cookie_domain("google.com"));
+        assert!(is_allowed_cookie_domain(".google.com"));
+        assert!(is_allowed_cookie_domain("accounts.google.com"));
+        assert!(!is_allowed_cookie_domain("evil-youtube.com"));
+        assert!(!is_allowed_cookie_domain("notgoogle.com"));
+        assert!(!is_allowed_cookie_domain("youtube.com.evil.org"));
     }
 
     #[test]

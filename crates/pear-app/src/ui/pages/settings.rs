@@ -1,8 +1,8 @@
 use gpui_kit::component::button::Button;
 use gpui_kit::component::{ActiveTheme as _, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    Context, FontWeight, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, div, hsla, px,
+    Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
+    StatefulInteractiveElement as _, Styled as _, div, px,
 };
 use pear_core::{AppCommand, ThemeMode};
 
@@ -11,21 +11,22 @@ use crate::theme;
 
 const SPEED_PRESETS: &[f32] = &[0.75, 1.0, 1.25, 1.5, 2.0];
 
-fn accent_presets() -> [(&'static str, Hsla); 5] {
+fn accent_presets() -> [(&'static str, Option<[u8; 3]>); 5] {
     [
-        ("PEAR Red", theme::pear_brand_accent()),
-        ("Ocean", hsla(212.0 / 360.0, 0.92, 0.54, 1.0)),
-        ("Emerald", hsla(152.0 / 360.0, 0.72, 0.44, 1.0)),
-        ("Amber", hsla(38.0 / 360.0, 0.92, 0.52, 1.0)),
-        ("Violet", hsla(270.0 / 360.0, 0.78, 0.60, 1.0)),
+        ("PEAR Red", None),
+        ("Ocean", Some([28, 134, 248])),
+        ("Emerald", Some([31, 193, 117])),
+        ("Amber", Some([245, 162, 20])),
+        ("Violet", Some([153, 73, 233])),
     ]
 }
 
 /// Settings screen: theme, accent palette, Compact Sidebar, playback speed, and config options.
 pub fn render_settings(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoElement {
-    let is_dark = cx.theme().mode.is_dark();
+    let theme_mode = shell.config.theme.mode;
     let compact_sidebar = shell.compact_sidebar;
     let dynamic_accent = shell.config.theme.dynamic_accent;
+    let custom_accent_rgb = shell.config.theme.custom_accent_rgb;
     let current_speed = shell.snapshot.playback_speed;
     let buffer_kb = shell.config.audio.buffer_size_kb;
     let schema_ver = shell.config.schema_version;
@@ -80,14 +81,10 @@ pub fn render_settings(shell: &AppShell, cx: &mut Context<AppShell>) -> impl Int
                                         .outline()
                                         .small()
                                         .label("Dark")
-                                        .selected(is_dark)
-                                        .toggled(is_dark)
+                                        .selected(theme_mode == ThemeMode::Dark)
+                                        .toggled(theme_mode == ThemeMode::Dark)
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            this.config.theme.mode = ThemeMode::Dark;
-                                            let accent = cx.theme().primary;
-                                            theme::apply_theme_mode(ThemeMode::Dark, cx);
-                                            theme::apply_accent_color(accent, cx);
-                                            cx.notify();
+                                            this.set_theme_mode(ThemeMode::Dark, cx);
                                         })),
                                 )
                                 .child(
@@ -95,14 +92,10 @@ pub fn render_settings(shell: &AppShell, cx: &mut Context<AppShell>) -> impl Int
                                         .outline()
                                         .small()
                                         .label("Light")
-                                        .selected(!is_dark)
-                                        .toggled(!is_dark)
+                                        .selected(theme_mode == ThemeMode::Light)
+                                        .toggled(theme_mode == ThemeMode::Light)
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            this.config.theme.mode = ThemeMode::Light;
-                                            let accent = cx.theme().primary;
-                                            theme::apply_theme_mode(ThemeMode::Light, cx);
-                                            theme::apply_accent_color(accent, cx);
-                                            cx.notify();
+                                            this.set_theme_mode(ThemeMode::Light, cx);
                                         })),
                                 )
                                 .child(
@@ -110,12 +103,10 @@ pub fn render_settings(shell: &AppShell, cx: &mut Context<AppShell>) -> impl Int
                                         .outline()
                                         .small()
                                         .label("System")
+                                        .selected(theme_mode == ThemeMode::System)
+                                        .toggled(theme_mode == ThemeMode::System)
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            this.config.theme.mode = ThemeMode::System;
-                                            let accent = cx.theme().primary;
-                                            theme::apply_theme_mode(ThemeMode::System, cx);
-                                            theme::apply_accent_color(accent, cx);
-                                            cx.notify();
+                                            this.set_theme_mode(ThemeMode::System, cx);
                                         })),
                                 ),
                         ),
@@ -131,23 +122,32 @@ pub fn render_settings(shell: &AppShell, cx: &mut Context<AppShell>) -> impl Int
                                     div()
                                         .text_xs()
                                         .text_color(cx.theme().muted_foreground)
-                                        .child("Live preview of GPUI Theme::update accent projection"),
+                                        .child("Choose a static accent color (disables dynamic cover accent)"),
                                 ),
                         )
                         .child(
                             h_flex().gap_2().children(
-                                accent_presets().into_iter().enumerate().map(|(idx, (_name, color))| {
+                                accent_presets().into_iter().enumerate().map(|(idx, (_name, rgb))| {
+                                    let color = rgb.map_or_else(
+                                        theme::pear_brand_accent,
+                                        theme::rgb_to_accent_hsla,
+                                    );
+                                    let is_selected = !dynamic_accent && custom_accent_rgb == rgb;
                                     div()
                                         .id(("accent-swatch", idx))
                                         .size(px(24.0))
                                         .rounded_full()
                                         .bg(color)
                                         .border_2()
-                                        .border_color(cx.theme().border)
-                                        .cursor_pointer()
-                                        .on_click(move |_, _, cx| {
-                                            theme::apply_accent_color(color, cx);
+                                        .border_color(if is_selected {
+                                            cx.theme().foreground
+                                        } else {
+                                            cx.theme().border
                                         })
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.set_custom_accent(rgb, cx);
+                                        }))
                                 }),
                             ),
                         ),
@@ -222,7 +222,7 @@ pub fn render_settings(shell: &AppShell, cx: &mut Context<AppShell>) -> impl Int
                                     div()
                                         .text_xs()
                                         .text_color(cx.theme().muted_foreground)
-                                        .child("Applies to real-time DSP resampler in Stage 2"),
+                                        .child("Adjusts real-time audio playback speed"),
                                 ),
                         )
                         .child(

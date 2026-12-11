@@ -1,4 +1,5 @@
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -7,17 +8,20 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, AppContext as _, Bounds, Context, Entity, FocusHandle, Focusable, InteractiveElement as _,
-    IntoElement, ParentElement as _, Pixels, Render, Styled as _,
-    Subscription, TestSupportExt as _, Window, actions, div, px,
+    App, AppContext as _, Bounds, Context, Entity, FocusHandle, Focusable, Hsla,
+    InteractiveElement as _, IntoElement, MouseMoveEvent, ParentElement as _, Pixels, Render,
+    Styled as _, Subscription, TestSupportExt as _, Window, actions, div, px,
 };
 use pear_core::{
     Album, AlbumId, AppCommand, AppConfig, AppEvent, Artist, ArtistId, BrowseItem, BrowseSection,
     EventBus, PlayerSnapshot, Playlist, PlaylistId, PlaylistSummary, QueueEntry, SearchFilter,
-    SearchResults, ToastLevel,
+    SearchResults, ThemeMode, ToastLevel, Track,
 };
-use pear_plugins::{PluginContext, PluginManager, SharedLyricsStore, new_shared_lyrics_store};
-use pear_storage::HistoryEntry;
+use pear_plugins::{
+    PluginContext, PluginManager, SettingKind, SharedLyricsStore, new_shared_lyrics_store,
+    plugin_secret_key,
+};
+use pear_storage::{HistoryEntry, SecretVault};
 use pear_ytm::MoodCategory;
 use tracing::error;
 
@@ -133,6 +137,7 @@ pub struct AppShell {
     pub active_mood_id: Option<String>,
     pub local_playlists: Vec<PlaylistSummary>,
     pub play_history: Vec<HistoryEntry>,
+    pub liked_tracks: Vec<Track>,
     pub active_album: LoadState<Album>,
     pub active_playlist: LoadState<Playlist>,
     pub active_artist: LoadState<Artist>,
@@ -150,20 +155,29 @@ pub struct AppShell {
     pub visualizer_bars: Vec<f32>,
     spectrum_analyzer: Option<pear_audio::SpectrumAnalyzer>,
     pub expanded_plugin_id: Option<String>,
+    pub plugin_text_inputs: HashMap<(String, String), Entity<InputState>>,
+    pub plugin_secret_configured: HashMap<(String, String), bool>,
+    pub(crate) secrets: SecretVault,
     pub audio_devices: Vec<pear_audio::AudioOutputDevice>,
     pub active_toast: Option<(u64, ToastLevel, String)>,
     toast_seq: u64,
-    os_integration: OsIntegration,
+    pub(crate) os_integration: OsIntegration,
     search_gen: u64,
     suggest_gen: u64,
+    album_gen: u64,
+    playlist_gen: u64,
+    artist_gen: u64,
+    mood_gen: u64,
     _subscriptions: Vec<Subscription>,
 }
 
 impl AppShell {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         bus: EventBus,
         config: AppConfig,
         data_client: UiDataClient,
+        secrets: SecretVault,
         dsp_tx: Option<flume::Sender<pear_audio::DspCommand>>,
         spectrum_analyzer: Option<pear_audio::SpectrumAnalyzer>,
         window: &mut Window,
@@ -173,6 +187,7 @@ impl AppShell {
             bus,
             config,
             data_client,
+            secrets,
             dsp_tx,
             spectrum_analyzer,
             true,
@@ -196,6 +211,7 @@ impl AppShell {
             bus,
             config,
             data_client,
+            SecretVault::in_memory(),
             dsp_tx,
             spectrum_analyzer,
             false,
@@ -210,6 +226,7 @@ impl AppShell {
         bus: EventBus,
         config: AppConfig,
         data_client: UiDataClient,
+        secrets: SecretVault,
         dsp_tx: Option<flume::Sender<pear_audio::DspCommand>>,
         spectrum_analyzer: Option<pear_audio::SpectrumAnalyzer>,
         enable_os: bool,
@@ -283,7 +300,7 @@ impl AppShell {
             .with_http_client(data_client.http_client().clone())
             .with_ytm_provider(std::sync::Arc::clone(data_client.provider()))
             .with_db(data_client.db().clone())
-            .with_secrets(pear_storage::SecretVault::system())
+            .with_secrets(secrets.clone())
             .with_cover_cache(data_client.cover_cache().clone());
         let mut plugin_manager = PluginManager::new();
         pear_plugins::register_builtin_plugins(&mut plugin_manager, lyrics_store.clone());
@@ -316,6 +333,17 @@ impl AppShell {
             integration
         };
 
+        let weak = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |_window, cx| {
+            let _ = weak.update(cx, |s, _| s.os_integration.shutdown());
+            cx.quit();
+            true
+        });
+        let quit_sub = cx.on_app_quit(|this, _| {
+            this.os_integration.shutdown();
+            async {}
+        });
+
         let mut shell = Self {
             bus,
             data_client,
@@ -341,6 +369,7 @@ impl AppShell {
             active_mood_id: None,
             local_playlists: Vec::new(),
             play_history: Vec::new(),
+            liked_tracks: Vec::new(),
             active_album: LoadState::Idle,
             active_playlist: LoadState::Idle,
             active_artist: LoadState::Idle,
@@ -358,18 +387,24 @@ impl AppShell {
             visualizer_bars: Vec::new(),
             spectrum_analyzer,
             expanded_plugin_id: None,
-            audio_devices: if enable_os {
-                pear_audio::list_output_devices().unwrap_or_default()
-            } else {
-                Vec::new()
-            },
+            plugin_text_inputs: HashMap::new(),
+            plugin_secret_configured: HashMap::new(),
+            secrets,
+            audio_devices: Vec::new(),
             active_toast: None,
             toast_seq: 0,
             os_integration,
             search_gen: 0,
             suggest_gen: 0,
-            _subscriptions: vec![search_sub, palette_sub],
+            album_gen: 0,
+            playlist_gen: 0,
+            artist_gen: 0,
+            mood_gen: 0,
+            _subscriptions: vec![search_sub, palette_sub, quit_sub],
         };
+        if enable_os {
+            shell.refresh_audio_devices(cx);
+        }
         if autoload_home {
             shell.load_home(cx);
         }
@@ -496,6 +531,8 @@ impl AppShell {
     }
 
     pub fn load_explore(&mut self, cx: &mut Context<Self>) {
+        self.mood_gen = self.mood_gen.wrapping_add(1);
+        let generation = self.mood_gen;
         self.active_mood_id = None;
         self.explore_sections = LoadState::Loading;
         let rx = self.data_client.fetch_explore();
@@ -505,6 +542,9 @@ impl AppShell {
                 .await
                 .unwrap_or_else(|_| Err("Explore fetch cancelled".to_owned()));
             let _ = this.update(cx, |shell, cx| {
+                if shell.mood_gen != generation {
+                    return;
+                }
                 match res {
                     Ok((sections, moods)) => {
                         shell.prefetch_sections_covers(&sections, cx);
@@ -526,6 +566,8 @@ impl AppShell {
             self.load_explore(cx);
             return;
         };
+        self.mood_gen = self.mood_gen.wrapping_add(1);
+        let generation = self.mood_gen;
         self.active_mood_id = Some(id.clone());
         self.explore_sections = LoadState::Loading;
         let rx = self.data_client.fetch_mood_playlists(id);
@@ -535,6 +577,9 @@ impl AppShell {
                 .await
                 .unwrap_or_else(|_| Err("Mood fetch cancelled".to_owned()));
             let _ = this.update(cx, |shell, cx| {
+                if shell.mood_gen != generation {
+                    return;
+                }
                 match res {
                     Ok(sections) => {
                         shell.prefetch_sections_covers(&sections, cx);
@@ -554,10 +599,16 @@ impl AppShell {
     pub fn load_library(&mut self, cx: &mut Context<Self>) {
         let rx = self.data_client.fetch_library_local();
         cx.spawn(async move |this, cx| {
-            if let Ok((playlists, history)) = rx.recv_async().await {
+            if let Ok((playlists, history, liked)) = rx.recv_async().await {
                 let _ = this.update(cx, |shell, cx| {
+                    for track in &liked {
+                        if let Some(url) = track.best_thumbnail(120).map(|t| t.url.clone()) {
+                            let _ = shell.ensure_cover(&url, cx);
+                        }
+                    }
                     shell.local_playlists = playlists;
                     shell.play_history = history;
+                    shell.liked_tracks = liked;
                     cx.notify();
                 });
             }
@@ -575,8 +626,18 @@ impl AppShell {
             cx.notify();
             return;
         }
-        let rx = self.data_client.fetch_search_suggestions(trimmed);
+        let data_client = self.data_client.clone();
         cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(250))
+                .await;
+            let still_current = this
+                .update(cx, |shell, _| shell.suggest_gen == generation)
+                .unwrap_or(false);
+            if !still_current {
+                return;
+            }
+            let rx = data_client.fetch_search_suggestions(trimmed);
             if let Ok(Ok(suggestions)) = rx.recv_async().await {
                 let _ = this.update(cx, |shell, cx| {
                     if shell.suggest_gen == generation {
@@ -669,6 +730,8 @@ impl AppShell {
     }
 
     pub fn load_album(&mut self, id: AlbumId, cx: &mut Context<Self>) {
+        self.album_gen = self.album_gen.wrapping_add(1);
+        let generation = self.album_gen;
         self.active_album = LoadState::Loading;
         let rx = self.data_client.fetch_album(id);
         cx.spawn(async move |this, cx| {
@@ -677,6 +740,9 @@ impl AppShell {
                 .await
                 .unwrap_or_else(|_| Err("Album fetch cancelled".to_owned()));
             let _ = this.update(cx, |shell, cx| {
+                if shell.album_gen != generation {
+                    return;
+                }
                 match res {
                     Ok(album) => {
                         if let Some(url) = pick_thumbnail_url(&album.thumbnails, 256) {
@@ -696,6 +762,8 @@ impl AppShell {
     }
 
     pub fn load_playlist(&mut self, id: PlaylistId, cx: &mut Context<Self>) {
+        self.playlist_gen = self.playlist_gen.wrapping_add(1);
+        let generation = self.playlist_gen;
         self.active_playlist = LoadState::Loading;
         let rx = self.data_client.fetch_playlist(id);
         cx.spawn(async move |this, cx| {
@@ -704,6 +772,9 @@ impl AppShell {
                 .await
                 .unwrap_or_else(|_| Err("Playlist fetch cancelled".to_owned()));
             let _ = this.update(cx, |shell, cx| {
+                if shell.playlist_gen != generation {
+                    return;
+                }
                 match res {
                     Ok(playlist) => {
                         if let Some(url) = pick_thumbnail_url(&playlist.thumbnails, 256) {
@@ -723,6 +794,8 @@ impl AppShell {
     }
 
     pub fn load_artist(&mut self, id: ArtistId, cx: &mut Context<Self>) {
+        self.artist_gen = self.artist_gen.wrapping_add(1);
+        let generation = self.artist_gen;
         self.active_artist = LoadState::Loading;
         let rx = self.data_client.fetch_artist(id);
         cx.spawn(async move |this, cx| {
@@ -731,6 +804,9 @@ impl AppShell {
                 .await
                 .unwrap_or_else(|_| Err("Artist fetch cancelled".to_owned()));
             let _ = this.update(cx, |shell, cx| {
+                if shell.artist_gen != generation {
+                    return;
+                }
                 match res {
                     Ok(artist) => {
                         if let Some(url) = pick_thumbnail_url(&artist.thumbnails, 256) {
@@ -866,7 +942,7 @@ impl AppShell {
                 self.open_pip_window(cx);
             }
             ui::command_palette::PaletteAction::ToggleTheme => {
-                theme::toggle_theme_mode(cx);
+                self.toggle_theme_mode(cx);
             }
             ui::command_palette::PaletteAction::SearchCatalog(query) => {
                 self.navigate(Route::Search, cx);
@@ -878,9 +954,49 @@ impl AppShell {
         }
     }
 
+    #[must_use]
+    pub fn effective_static_accent(&self) -> Hsla {
+        self.config
+            .theme
+            .custom_accent_rgb
+            .map_or_else(theme::pear_brand_accent, theme::rgb_to_accent_hsla)
+    }
+
+    pub fn set_theme_mode(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
+        self.config.theme.mode = mode;
+        let accent = if self.config.theme.dynamic_accent {
+            self.current_cover_accent
+                .map_or_else(|| self.effective_static_accent(), theme::rgb_to_accent_hsla)
+        } else {
+            self.effective_static_accent()
+        };
+        theme::apply_theme_mode(mode, cx);
+        theme::apply_accent_color(accent, cx);
+        self.dispatch(AppCommand::UpdateConfig(Box::new(self.config.clone())));
+        cx.notify();
+    }
+
+    pub fn toggle_theme_mode(&mut self, cx: &mut Context<Self>) {
+        let next_mode = if cx.theme().mode.is_dark() {
+            ThemeMode::Light
+        } else {
+            ThemeMode::Dark
+        };
+        self.set_theme_mode(next_mode, cx);
+    }
+
+    pub fn set_custom_accent(&mut self, rgb: Option<[u8; 3]>, cx: &mut Context<Self>) {
+        self.config.theme.dynamic_accent = false;
+        self.config.theme.custom_accent_rgb = rgb;
+        theme::apply_accent_color(self.effective_static_accent(), cx);
+        self.dispatch(AppCommand::UpdateConfig(Box::new(self.config.clone())));
+        cx.notify();
+    }
+
     pub fn toggle_compact_sidebar(&mut self, cx: &mut Context<Self>) {
         self.compact_sidebar = !self.compact_sidebar;
         self.config.theme.compact_sidebar = self.compact_sidebar;
+        self.dispatch(AppCommand::UpdateConfig(Box::new(self.config.clone())));
         cx.notify();
     }
 
@@ -905,17 +1021,18 @@ impl AppShell {
         value: serde_json::Value,
         cx: &mut Context<Self>,
     ) {
-        if plugin_id == "equalizer" && key == "preset" {
-            if let Some(preset) = value.as_str().and_then(pear_plugins::parse_eq_preset) {
-                for (idx, gain_db) in preset.gains_db().into_iter().enumerate() {
-                    let band_key = format!("band_{idx}");
-                    let _ = self.plugin_manager.update_setting(
-                        plugin_id,
-                        &band_key,
-                        serde_json::json!(f64::from(gain_db)),
-                        &self.plugin_ctx,
-                    );
-                }
+        if plugin_id == "equalizer"
+            && key == "preset"
+            && let Some(preset) = value.as_str().and_then(pear_plugins::parse_eq_preset)
+        {
+            for (idx, gain_db) in preset.gains_db().into_iter().enumerate() {
+                let band_key = format!("band_{idx}");
+                let _ = self.plugin_manager.update_setting(
+                    plugin_id,
+                    &band_key,
+                    serde_json::json!(f64::from(gain_db)),
+                    &self.plugin_ctx,
+                );
             }
         }
         if self
@@ -937,9 +1054,206 @@ impl AppShell {
         }
     }
 
-    pub fn refresh_audio_devices(&mut self, cx: &mut Context<Self>) {
-        self.audio_devices = pear_audio::list_output_devices().unwrap_or_default();
+    pub fn open_plugin_config(
+        &mut self,
+        plugin_id: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.expanded_plugin_id.as_deref() == Some(plugin_id) {
+            self.expanded_plugin_id = None;
+            cx.notify();
+            return;
+        }
+        self.expanded_plugin_id = Some(plugin_id.to_owned());
+
+        let descriptor = self
+            .plugin_manager
+            .descriptors()
+            .into_iter()
+            .find(|d| d.meta.id == plugin_id);
+        if let Some(desc) = descriptor {
+            for field in desc.schema {
+                let SettingKind::Text {
+                    default,
+                    placeholder,
+                    secret,
+                } = field.kind
+                else {
+                    continue;
+                };
+                let key = field.key;
+                let map_key = (plugin_id.to_owned(), key.to_owned());
+                let input = if let Some(existing) = self.plugin_text_inputs.get(&map_key) {
+                    existing.clone()
+                } else {
+                    let created =
+                        cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+                    let sub = cx.subscribe_in(
+                        &created,
+                        window,
+                        move |this, _state, event, window, cx| {
+                            if matches!(event, InputEvent::PressEnter { .. }) {
+                                this.save_plugin_text_setting(plugin_id, key, secret, window, cx);
+                            }
+                        },
+                    );
+                    self._subscriptions.push(sub);
+                    self.plugin_text_inputs.insert(map_key.clone(), created.clone());
+                    created
+                };
+
+                if secret {
+                    input.update(cx, |state, cx| {
+                        state.set_value("", window, cx);
+                    });
+                    let secrets = self.secrets.clone();
+                    let secret_key = plugin_secret_key(plugin_id, key);
+                    let handle = self.data_client.runtime_handle().clone();
+                    let (tx, rx) = flume::bounded(1);
+                    handle.spawn(async move {
+                        let configured = tokio::task::spawn_blocking(move || {
+                            secrets
+                                .get(&secret_key)
+                                .ok()
+                                .flatten()
+                                .is_some_and(|v| !v.is_empty())
+                        })
+                        .await
+                        .unwrap_or(false);
+                        let _ = tx.send(configured);
+                    });
+                    cx.spawn(async move |this, cx| {
+                        if let Ok(configured) = rx.recv_async().await {
+                            let _ = this.update(cx, |shell, cx| {
+                                shell.plugin_secret_configured.insert(map_key, configured);
+                                cx.notify();
+                            });
+                        }
+                    })
+                    .detach();
+                } else {
+                    let current = desc.settings.get_str(key, default).to_owned();
+                    input.update(cx, |state, cx| {
+                        state.set_value(current, window, cx);
+                    });
+                }
+            }
+        }
         cx.notify();
+    }
+
+    pub fn save_plugin_text_setting(
+        &mut self,
+        plugin_id: &'static str,
+        key: &'static str,
+        secret: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let map_key = (plugin_id.to_owned(), key.to_owned());
+        let Some(input) = self.plugin_text_inputs.get(&map_key).cloned() else {
+            return;
+        };
+        let val = input.read(cx).value().to_string();
+        if !secret {
+            self.update_plugin_setting(plugin_id, key, serde_json::json!(val), cx);
+            return;
+        }
+        if val.is_empty() {
+            return;
+        }
+        input.update(cx, |state, cx| {
+            state.set_value("", window, cx);
+        });
+        let secrets = self.secrets.clone();
+        let secret_key = plugin_secret_key(plugin_id, key);
+        let handle = self.data_client.runtime_handle().clone();
+        let (tx, rx) = flume::bounded(1);
+        handle.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || secrets.set(&secret_key, &val))
+                .await
+                .map_err(|err| err.to_string())
+                .and_then(|inner| inner.map_err(|err| err.to_string()));
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            let res = rx
+                .recv_async()
+                .await
+                .unwrap_or_else(|_| Err("Secret save cancelled".to_owned()));
+            let _ = this.update(cx, |shell, cx| match res {
+                Ok(()) => {
+                    shell.plugin_secret_configured.insert(map_key, true);
+                    shell
+                        .plugin_manager
+                        .notify_settings_changed(plugin_id, &shell.plugin_ctx);
+                    cx.notify();
+                }
+                Err(err) => {
+                    shell.bus.publish_event(AppEvent::Toast {
+                        level: ToastLevel::Error,
+                        message: format!("Failed to save secret: {err}"),
+                    });
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn clear_plugin_secret(
+        &mut self,
+        plugin_id: &'static str,
+        key: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        let map_key = (plugin_id.to_owned(), key.to_owned());
+        let secrets = self.secrets.clone();
+        let secret_key = plugin_secret_key(plugin_id, key);
+        let handle = self.data_client.runtime_handle().clone();
+        let (tx, rx) = flume::bounded(1);
+        handle.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || secrets.delete(&secret_key))
+                .await
+                .map_err(|err| err.to_string())
+                .and_then(|inner| inner.map_err(|err| err.to_string()));
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            let res = rx
+                .recv_async()
+                .await
+                .unwrap_or_else(|_| Err("Secret clear cancelled".to_owned()));
+            let _ = this.update(cx, |shell, cx| match res {
+                Ok(()) => {
+                    shell.plugin_secret_configured.insert(map_key, false);
+                    shell
+                        .plugin_manager
+                        .notify_settings_changed(plugin_id, &shell.plugin_ctx);
+                    cx.notify();
+                }
+                Err(err) => {
+                    shell.bus.publish_event(AppEvent::Toast {
+                        level: ToastLevel::Error,
+                        message: format!("Failed to clear secret: {err}"),
+                    });
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn refresh_audio_devices(&mut self, cx: &mut Context<Self>) {
+        let rx = self.data_client.fetch_output_devices();
+        cx.spawn(async move |this, cx| {
+            if let Ok(devices) = rx.recv_async().await {
+                let _ = this.update(cx, |shell, cx| {
+                    shell.audio_devices = devices;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     pub fn select_audio_device(&mut self, device_id: Option<String>, cx: &mut Context<Self>) {
@@ -964,7 +1278,7 @@ impl AppShell {
                 theme::apply_accent_color(theme::rgb_to_accent_hsla(rgb), cx);
             }
         } else {
-            theme::apply_accent_color(theme::pear_brand_accent(), cx);
+            theme::apply_accent_color(self.effective_static_accent(), cx);
         }
         self.dispatch(AppCommand::UpdateConfig(Box::new(self.config.clone())));
         cx.notify();
@@ -993,6 +1307,13 @@ impl AppShell {
         let mut should_notify = true;
         match event {
             AppEvent::PlayerStateChanged(snapshot) => {
+                let like_status_changed =
+                    match (&self.snapshot.current_track, &snapshot.current_track) {
+                        (Some(prev), Some(next)) => {
+                            prev.id == next.id && prev.like_status != next.like_status
+                        }
+                        _ => false,
+                    };
                 if let Some(url) = snapshot
                     .current_track
                     .as_ref()
@@ -1006,6 +1327,17 @@ impl AppShell {
                 self.config.audio.playback_speed = snapshot.playback_speed;
                 self.snapshot = snapshot;
                 self.os_integration.sync_snapshot(&self.snapshot);
+                if like_status_changed
+                    && let Some(track) = self.snapshot.current_track.as_ref().cloned()
+                {
+                    self.liked_tracks.retain(|t| t.id != track.id);
+                    if track.like_status == pear_core::LikeStatus::Like {
+                        if let Some(url) = track.best_thumbnail(120).map(|t| t.url.clone()) {
+                            let _ = self.ensure_cover(&url, cx);
+                        }
+                        self.liked_tracks.insert(0, track);
+                    }
+                }
             }
             AppEvent::PlaybackPositionTick {
                 position_ms,
@@ -1087,17 +1419,25 @@ impl AppShell {
                 self.config.set_plugin_enabled(plugin_id, enabled);
             }
             AppEvent::ConfigChanged(config) => {
+                let prev_mode = self.config.theme.mode;
                 let prev_dynamic = self.config.theme.dynamic_accent;
+                let prev_custom_accent = self.config.theme.custom_accent_rgb;
                 self.compact_sidebar = config.theme.compact_sidebar;
                 self.config = *config;
-                if self.config.theme.dynamic_accent != prev_dynamic {
-                    if self.config.theme.dynamic_accent {
-                        if let Some(rgb) = self.current_cover_accent {
-                            theme::apply_accent_color(theme::rgb_to_accent_hsla(rgb), cx);
-                        }
+                let mode_changed = self.config.theme.mode != prev_mode;
+                let accent_changed = self.config.theme.dynamic_accent != prev_dynamic
+                    || self.config.theme.custom_accent_rgb != prev_custom_accent;
+                if mode_changed {
+                    theme::apply_theme_mode(self.config.theme.mode, cx);
+                }
+                if mode_changed || accent_changed {
+                    let accent = if self.config.theme.dynamic_accent {
+                        self.current_cover_accent
+                            .map_or_else(|| self.effective_static_accent(), theme::rgb_to_accent_hsla)
                     } else {
-                        theme::apply_accent_color(theme::pear_brand_accent(), cx);
-                    }
+                        self.effective_static_accent()
+                    };
+                    theme::apply_accent_color(accent, cx);
                 }
             }
             AppEvent::DownloadTrackRequested(_) => {
@@ -1138,6 +1478,11 @@ impl Render for AppShell {
             .size_full()
             .key_context("PearShell")
             .track_focus(&self.focus_handle)
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _window, cx| {
+                if this.seek_scrub_ms.is_some() {
+                    ui::seek_bar::handle_seek_scrub_move(this, event, cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &OpenCommandPalette, window, cx| {
                 if this.palette_open {
                     this.close_command_palette(window, cx);
@@ -1603,6 +1948,229 @@ mod tests {
             h.shell.update(cx, |shell, cx| {
                 shell.dismiss_toast(cx);
                 assert!(shell.active_toast.is_none());
+            });
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn headless_shell_persists_theme_mode_compact_sidebar_and_custom_accent(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::component::ActiveTheme as _;
+        use pear_core::ThemeMode;
+
+        use crate::theme;
+
+        let mut h = setup_headless_shell(cx);
+
+        h.visual_cx.update(|_window, cx| {
+            h.shell.update(cx, |shell, cx| {
+                // Switch theme mode and compact sidebar, verifying UpdateConfig dispatch.
+                shell.set_theme_mode(ThemeMode::Light, cx);
+                assert_eq!(shell.config.theme.mode, ThemeMode::Light);
+                assert!(!cx.theme().mode.is_dark());
+
+                shell.toggle_compact_sidebar(cx);
+                assert!(shell.compact_sidebar);
+                assert!(shell.config.theme.compact_sidebar);
+
+                // Select a custom static accent (disables dynamic_accent).
+                let ocean = [28, 134, 248];
+                shell.set_custom_accent(Some(ocean), cx);
+                assert!(!shell.config.theme.dynamic_accent);
+                assert_eq!(shell.config.theme.custom_accent_rgb, Some(ocean));
+                assert_eq!(cx.theme().primary, theme::rgb_to_accent_hsla(ocean));
+
+                // Toggle dynamic_accent on with a cover accent, then off back to custom accent.
+                let cover_rgb = [31, 193, 117];
+                shell.current_cover_accent = Some(cover_rgb);
+                shell.toggle_dynamic_accent(cx);
+                assert!(shell.config.theme.dynamic_accent);
+                assert_eq!(cx.theme().primary, theme::rgb_to_accent_hsla(cover_rgb));
+
+                shell.toggle_dynamic_accent(cx);
+                assert!(!shell.config.theme.dynamic_accent);
+                assert_eq!(cx.theme().primary, theme::rgb_to_accent_hsla(ocean));
+            });
+        });
+
+        let mut update_configs = Vec::new();
+        while let Ok(cmd) = h.cmd_rx.try_recv() {
+            if let AppCommand::UpdateConfig(cfg) = cmd {
+                update_configs.push(*cfg);
+            }
+        }
+        assert!(
+            update_configs.len() >= 5,
+            "theme, compact_sidebar, custom accent, and dynamic_accent toggles must dispatch UpdateConfig"
+        );
+        let Some(last_cfg) = update_configs.last() else {
+            panic!("expected at least one UpdateConfig command");
+        };
+        assert_eq!(last_cfg.theme.mode, ThemeMode::Light);
+        assert!(last_cfg.theme.compact_sidebar);
+        assert!(!last_cfg.theme.dynamic_accent);
+        assert_eq!(last_cfg.theme.custom_accent_rgb, Some([28, 134, 248]));
+
+        // Verify ConfigChanged restores mode, compact_sidebar, and custom_accent_rgb.
+        let mut restored = AppConfig::default();
+        restored.theme.mode = ThemeMode::Dark;
+        restored.theme.compact_sidebar = false;
+        restored.theme.dynamic_accent = false;
+        restored.theme.custom_accent_rgb = Some([245, 162, 20]);
+        h.bus
+            .publish_event(AppEvent::ConfigChanged(Box::new(restored)));
+        h.visual_cx.run_until_parked();
+
+        h.visual_cx.update(|_window, cx| {
+            h.shell.update(cx, |shell, cx| {
+                assert_eq!(shell.config.theme.mode, ThemeMode::Dark);
+                assert!(cx.theme().mode.is_dark());
+                assert!(!shell.compact_sidebar);
+                assert_eq!(
+                    cx.theme().primary,
+                    theme::rgb_to_accent_hsla([245, 162, 20])
+                );
+            });
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn headless_shell_edits_plugin_text_and_secret_settings(cx: &mut TestAppContext) {
+        use gpui_kit::component::input::InputEvent;
+
+        use super::plugin_secret_key;
+
+        let mut h = setup_headless_shell(cx);
+
+        h.visual_cx.update(|window, cx| {
+            h.shell.update(cx, |shell, cx| {
+                shell.open_plugin_config("scrobbler", window, cx);
+                assert_eq!(shell.expanded_plugin_id.as_deref(), Some("scrobbler"));
+                assert!(shell
+                    .plugin_text_inputs
+                    .contains_key(&("scrobbler".to_owned(), "lastfm_api_key".to_owned())));
+                assert!(shell
+                    .plugin_text_inputs
+                    .contains_key(&("scrobbler".to_owned(), "lastfm_api_secret".to_owned())));
+
+                // Non-secret text setting: Save updates plugin settings and dispatches UpdateConfig.
+                let api_key_input = shell
+                    .plugin_text_inputs
+                    .get(&("scrobbler".to_owned(), "lastfm_api_key".to_owned()))
+                    .cloned();
+                let Some(api_key_input) = api_key_input else {
+                    panic!("expected lastfm_api_key InputState");
+                };
+                api_key_input.update(cx, |state, cx| {
+                    state.set_value("test-api-key-1", window, cx);
+                });
+                shell.save_plugin_text_setting("scrobbler", "lastfm_api_key", false, window, cx);
+                assert_eq!(
+                    shell
+                        .plugin_manager
+                        .settings("scrobbler")
+                        .map(|s| s.get_str("lastfm_api_key", "")),
+                    Some("test-api-key-1")
+                );
+
+                // Non-secret text setting: PressEnter subscription also saves.
+                api_key_input.update(cx, |state, cx| {
+                    state.set_value("test-api-key-enter", window, cx);
+                    cx.emit(InputEvent::PressEnter { secondary: false, shift: false });
+                });
+            });
+        });
+        h.visual_cx.run_until_parked();
+
+        h.visual_cx.update(|window, cx| {
+            h.shell.update(cx, |shell, cx| {
+                assert_eq!(
+                    shell
+                        .plugin_manager
+                        .settings("scrobbler")
+                        .map(|s| s.get_str("lastfm_api_key", "")),
+                    Some("test-api-key-enter")
+                );
+
+                // Secret setting: empty Save is a no-op.
+                shell.save_plugin_text_setting("scrobbler", "lastfm_api_secret", true, window, cx);
+                assert_eq!(
+                    shell
+                        .secrets
+                        .get(&plugin_secret_key("scrobbler", "lastfm_api_secret"))
+                        .ok()
+                        .flatten(),
+                    None
+                );
+
+                // Secret setting: non-empty Save clears input immediately and stores in SecretVault.
+                let secret_input = shell
+                    .plugin_text_inputs
+                    .get(&("scrobbler".to_owned(), "lastfm_api_secret".to_owned()))
+                    .cloned();
+                let Some(secret_input) = secret_input else {
+                    panic!("expected lastfm_api_secret InputState");
+                };
+                secret_input.update(cx, |state, cx| {
+                    state.set_value("super-secret-value", window, cx);
+                });
+                shell.save_plugin_text_setting("scrobbler", "lastfm_api_secret", true, window, cx);
+                assert!(
+                    secret_input.read(cx).value().is_empty(),
+                    "secret InputState must be cleared immediately on Save"
+                );
+            });
+        });
+
+        // Allow Tokio spawn_blocking secret write to complete and propagate back to GPUI.
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        h.visual_cx.run_until_parked();
+
+        h.visual_cx.update(|_window, cx| {
+            h.shell.update(cx, |shell, cx| {
+                assert_eq!(
+                    shell
+                        .secrets
+                        .get(&plugin_secret_key("scrobbler", "lastfm_api_secret"))
+                        .ok()
+                        .flatten()
+                        .as_deref(),
+                    Some("super-secret-value")
+                );
+                assert_eq!(
+                    shell
+                        .plugin_secret_configured
+                        .get(&("scrobbler".to_owned(), "lastfm_api_secret".to_owned()))
+                        .copied(),
+                    Some(true)
+                );
+
+                // Clear removes the secret from SecretVault and resets configured flag.
+                shell.clear_plugin_secret("scrobbler", "lastfm_api_secret", cx);
+            });
+        });
+
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        h.visual_cx.run_until_parked();
+
+        h.visual_cx.update(|_window, cx| {
+            h.shell.update(cx, |shell, _cx| {
+                assert_eq!(
+                    shell
+                        .secrets
+                        .get(&plugin_secret_key("scrobbler", "lastfm_api_secret"))
+                        .ok()
+                        .flatten(),
+                    None
+                );
+                assert_eq!(
+                    shell
+                        .plugin_secret_configured
+                        .get(&("scrobbler".to_owned(), "lastfm_api_secret".to_owned()))
+                        .copied(),
+                    Some(false)
+                );
             });
         });
     }

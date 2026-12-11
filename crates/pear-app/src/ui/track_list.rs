@@ -213,7 +213,8 @@ pub fn render_queue_row(
                         .xsmall()
                         .icon(IconName::Close)
                         .tooltip("Remove from Queue")
-                        .on_click(cx.listener(move |this, _, _, _| {
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
                             this.dispatch(AppCommand::RemoveQueueIndex(index));
                         })),
                 ),

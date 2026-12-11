@@ -1,7 +1,10 @@
 use std::sync::{Arc, Mutex};
 
-use flume::{Receiver, Sender};
+use flume::{Receiver, Sender, TrySendError};
 use tracing::{debug, trace, warn};
+
+const EVENT_SUBSCRIBER_CAPACITY: usize = 256;
+const POSITION_TICK_HIGH_WATERMARK: usize = 192;
 
 use crate::config::AppConfig;
 use crate::error::{CoreError, CoreResult};
@@ -44,6 +47,7 @@ pub enum AppCommand {
     StartRadio(TrackId),
     SetPluginEnabled { plugin_id: String, enabled: bool },
     UpdateConfig(Box<AppConfig>),
+    Shutdown(Sender<()>),
 }
 
 /// Events broadcast to all subscribers (GPUI UI, plugins, SMTC/MPRIS, tray).
@@ -117,7 +121,7 @@ impl EventBus {
     /// and asynchronous `recv_async()` (for `cx.spawn` and Tokio tasks).
     #[must_use]
     pub fn subscribe_events(&self) -> Receiver<AppEvent> {
-        let (tx, rx) = flume::unbounded();
+        let (tx, rx) = flume::bounded(EVENT_SUBSCRIBER_CAPACITY);
         let mut subscribers = self
             .inner
             .event_subscribers
@@ -128,9 +132,10 @@ impl EventBus {
         rx
     }
 
-    /// Publishes an event to all active subscribers, automatically pruning closed channels.
+    /// Publishes an event to all active subscribers without blocking, pruning closed channels.
     pub fn publish_event(&self, event: AppEvent) {
         trace!(?event, "publishing app event");
+        let is_position_tick = matches!(event, AppEvent::PlaybackPositionTick { .. });
         let mut subscribers = self
             .inner
             .event_subscribers
@@ -138,7 +143,26 @@ impl EventBus {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
         let before = subscribers.len();
-        subscribers.retain(|tx| tx.send(event.clone()).is_ok());
+        subscribers.retain(|tx| {
+            if tx.is_disconnected() {
+                return false;
+            }
+            if is_position_tick && tx.len() >= POSITION_TICK_HIGH_WATERMARK {
+                return true;
+            }
+            match tx.try_send(event.clone()) {
+                Ok(()) => true,
+                Err(TrySendError::Full(_)) => {
+                    warn!(
+                        queue_len = tx.len(),
+                        capacity = EVENT_SUBSCRIBER_CAPACITY,
+                        "dropping event for slow subscriber"
+                    );
+                    true
+                }
+                Err(TrySendError::Disconnected(_)) => false,
+            }
+        });
         let dropped = before.saturating_sub(subscribers.len());
         if dropped > 0 {
             warn!(dropped, remaining = subscribers.len(), "pruned disconnected event subscribers");
@@ -195,5 +219,35 @@ mod tests {
         assert!(matches!(sub_a.try_recv(), Ok(AppEvent::TrackChanged(None))));
 
         Ok(())
+    }
+
+    #[test]
+    fn bounded_event_bus_reserves_slots_for_critical_events_and_never_blocks() {
+        let (bus, _cmd_rx) = EventBus::new();
+        let sub = bus.subscribe_events();
+
+        // Fill with more than 192 position ticks; ticks must stop at the 192 watermark.
+        for i in 0..220u64 {
+            bus.publish_event(AppEvent::PlaybackPositionTick {
+                position_ms: i * 250,
+                duration_ms: 180_000,
+            });
+        }
+        assert_eq!(sub.len(), POSITION_TICK_HIGH_WATERMARK);
+        assert_eq!(bus.subscriber_count(), 1);
+
+        // All 64 reserved slots accept critical events without dropping them.
+        for i in 0..(EVENT_SUBSCRIBER_CAPACITY - POSITION_TICK_HIGH_WATERMARK) {
+            bus.publish_event(AppEvent::Toast {
+                level: ToastLevel::Info,
+                message: format!("critical-{i}"),
+            });
+        }
+        assert_eq!(sub.len(), EVENT_SUBSCRIBER_CAPACITY);
+
+        // Publishing when completely full must not block and must keep the subscriber registered.
+        bus.publish_event(AppEvent::TrackChanged(None));
+        assert_eq!(sub.len(), EVENT_SUBSCRIBER_CAPACITY);
+        assert_eq!(bus.subscriber_count(), 1);
     }
 }

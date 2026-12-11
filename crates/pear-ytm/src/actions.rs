@@ -1,5 +1,6 @@
 use pear_core::{
-    ArtistId, ArtistRef, LikeStatus, PlaylistId, PlaylistSummary, Thumbnail, Track, TrackId,
+    AlbumId, AlbumRef, ArtistId, ArtistRef, LikeStatus, PlaylistId, PlaylistSummary, Thumbnail,
+    Track, TrackId,
 };
 use reqwest::{Client, header};
 use serde::{Deserialize, Serialize};
@@ -118,7 +119,11 @@ impl InnerTubeActionsClient {
     }
 
     async fn post_innertube(&self, endpoint: &str, mut body: Value) -> YtmResult<Value> {
-        let creds = self.auth.load_cookies()?.ok_or(YtmError::AuthRequired)?;
+        let auth = self.auth.clone();
+        let creds = tokio::task::spawn_blocking(move || auth.load_cookies())
+            .await
+            .map_err(|err| YtmError::Client(format!("keyring worker task failed: {err}")))??
+            .ok_or(YtmError::AuthRequired)?;
         if let Some(obj) = body.as_object_mut() {
             obj.insert("context".to_owned(), web_remix_context());
         }
@@ -381,12 +386,17 @@ fn parse_responsive_track(item: &Value, default_like: LikeStatus) -> Option<Trac
         .and_then(extract_column_text)
         .unwrap_or_else(|| video_id.to_owned());
 
-    let artist_name = columns
+    let (artists, album, mut duration_ms) = columns
         .and_then(|c| c.get(1))
-        .and_then(extract_column_text);
-    let artists = artist_name
-        .map(|name| vec![ArtistRef::new(None, name)])
+        .map(parse_metadata_column)
         .unwrap_or_default();
+
+    if duration_ms.is_none() {
+        duration_ms = item
+            .pointer("/fixedColumns/0/musicResponsiveListItemFixedColumnRenderer/text/runs/0/text")
+            .and_then(Value::as_str)
+            .and_then(parse_duration_ms);
+    }
 
     let set_video_id = item
         .pointer("/playlistItemData/playlistSetVideoId")
@@ -402,8 +412,8 @@ fn parse_responsive_track(item: &Value, default_like: LikeStatus) -> Option<Trac
         id: TrackId::new(video_id),
         title,
         artists,
-        album: None,
-        duration_ms: None,
+        album,
+        duration_ms,
         thumbnails,
         is_explicit: false,
         is_available: true,
@@ -458,6 +468,101 @@ fn parse_two_row_playlist(item: &Value) -> Option<PlaylistSummary> {
         thumbnails,
         is_local: false,
     })
+}
+
+fn parse_metadata_column(column: &Value) -> (Vec<ArtistRef>, Option<AlbumRef>, Option<u64>) {
+    let Some(runs) = column
+        .pointer("/musicResponsiveListItemFlexColumnRenderer/text/runs")
+        .and_then(Value::as_array)
+    else {
+        return (Vec::new(), None, None);
+    };
+
+    let mut artists = Vec::new();
+    let mut fallback_artists = Vec::new();
+    let mut album: Option<AlbumRef> = None;
+    let mut fallback_album: Option<AlbumRef> = None;
+    let mut duration_ms: Option<u64> = None;
+    let mut segment_idx: usize = 0;
+
+    for run in runs {
+        let Some(raw_text) = run.get("text").and_then(Value::as_str) else {
+            continue;
+        };
+        if raw_text == " • " || raw_text.trim() == "•" {
+            segment_idx += 1;
+            continue;
+        }
+        let trimmed = raw_text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        let browse_id = run
+            .pointer("/navigationEndpoint/browseEndpoint/browseId")
+            .and_then(Value::as_str);
+        let page_type = run
+            .pointer("/navigationEndpoint/browseEndpoint/browseEndpointContextSupportedConfigs/browseEndpointContextMusicConfig/pageType")
+            .and_then(Value::as_str);
+
+        match page_type {
+            Some("MUSIC_PAGE_TYPE_ARTIST" | "MUSIC_PAGE_TYPE_USER_CHANNEL") => {
+                artists.push(ArtistRef::new(browse_id.map(ArtistId::new), trimmed));
+            }
+            Some("MUSIC_PAGE_TYPE_ALBUM") => {
+                if album.is_none() {
+                    album = Some(AlbumRef::new(browse_id.map(AlbumId::new), trimmed));
+                }
+            }
+            _ => {
+                if duration_ms.is_none()
+                    && let Some(ms) = parse_duration_ms(trimmed)
+                {
+                    duration_ms = Some(ms);
+                } else if matches!(trimmed, "," | "&" | "•") {
+                    continue;
+                } else if segment_idx == 0 {
+                    fallback_artists.push(ArtistRef::new(browse_id.map(ArtistId::new), trimmed));
+                } else if segment_idx == 1 && album.is_none() && fallback_album.is_none() {
+                    fallback_album = Some(AlbumRef::new(browse_id.map(AlbumId::new), trimmed));
+                }
+            }
+        }
+    }
+
+    if artists.is_empty() {
+        artists = fallback_artists;
+    }
+    if album.is_none() {
+        album = fallback_album;
+    }
+    (artists, album, duration_ms)
+}
+
+fn parse_duration_ms(text: &str) -> Option<u64> {
+    let mut parts = text.trim().split(':');
+    let first = parts.next()?.parse::<u64>().ok()?;
+    let second = parts.next()?.parse::<u64>().ok()?;
+    let total_secs = match (parts.next(), parts.next()) {
+        (None, _) => {
+            if second >= 60 {
+                return None;
+            }
+            first.checked_mul(60)?.checked_add(second)?
+        }
+        (Some(third_str), None) => {
+            let third = third_str.parse::<u64>().ok()?;
+            if second >= 60 || third >= 60 {
+                return None;
+            }
+            first
+                .checked_mul(3_600)?
+                .checked_add(second.checked_mul(60)?)?
+                .checked_add(third)?
+        }
+        (Some(_), Some(_)) => return None,
+    };
+    total_secs.checked_mul(1_000)
 }
 
 fn extract_column_text(column: &Value) -> Option<String> {
@@ -654,5 +759,92 @@ mod tests {
         assert_eq!(paths.len(), 8);
         assert!(paths.iter().all(|p| p.ends_with("|true")));
         Ok(())
+    }
+
+    #[test]
+    fn parse_responsive_track_extracts_artists_album_and_duration() {
+        let item = json!({
+            "playlistItemData": {
+                "videoId": "track_42",
+                "playlistSetVideoId": "set_42"
+            },
+            "flexColumns": [
+                {
+                    "musicResponsiveListItemFlexColumnRenderer": {
+                        "text": { "runs": [{ "text": "Digital Love" }] }
+                    }
+                },
+                {
+                    "musicResponsiveListItemFlexColumnRenderer": {
+                        "text": {
+                            "runs": [
+                                {
+                                    "text": "Daft Punk",
+                                    "navigationEndpoint": {
+                                        "browseEndpoint": {
+                                            "browseId": "UC_daft",
+                                            "browseEndpointContextSupportedConfigs": {
+                                                "browseEndpointContextMusicConfig": {
+                                                    "pageType": "MUSIC_PAGE_TYPE_ARTIST"
+                                                }
+                                            }
+                                        }
+                                    }
+                                },
+                                { "text": " & " },
+                                {
+                                    "text": "DJ Sneak",
+                                    "navigationEndpoint": {
+                                        "browseEndpoint": {
+                                            "browseId": "UC_sneak",
+                                            "browseEndpointContextSupportedConfigs": {
+                                                "browseEndpointContextMusicConfig": {
+                                                    "pageType": "MUSIC_PAGE_TYPE_ARTIST"
+                                                }
+                                            }
+                                        }
+                                    }
+                                },
+                                { "text": " • " },
+                                {
+                                    "text": "Discovery",
+                                    "navigationEndpoint": {
+                                        "browseEndpoint": {
+                                            "browseId": "MPREb_disc",
+                                            "browseEndpointContextSupportedConfigs": {
+                                                "browseEndpointContextMusicConfig": {
+                                                    "pageType": "MUSIC_PAGE_TYPE_ALBUM"
+                                                }
+                                            }
+                                        }
+                                    }
+                                },
+                                { "text": " • " },
+                                { "text": "4:58" }
+                            ]
+                        }
+                    }
+                }
+            ]
+        });
+
+        let parsed = parse_responsive_track(&item, LikeStatus::Like);
+        assert!(parsed.is_some());
+        if let Some(track) = parsed {
+            assert_eq!(track.title, "Digital Love");
+            assert_eq!(track.artists.len(), 2);
+            assert_eq!(track.artists[0].name, "Daft Punk");
+            assert_eq!(track.artists[0].id.as_ref().map(ArtistId::as_str), Some("UC_daft"));
+            assert_eq!(track.artists[1].name, "DJ Sneak");
+            assert_eq!(track.album.as_ref().map(|a| a.title.as_str()), Some("Discovery"));
+            assert_eq!(
+                track.album.as_ref().and_then(|a| a.id.as_ref()).map(AlbumId::as_str),
+                Some("MPREb_disc")
+            );
+            assert_eq!(track.duration_ms, Some(298_000));
+        }
+
+        assert_eq!(parse_duration_ms("1:02:03"), Some(3_723_000));
+        assert_eq!(parse_duration_ms("3:75"), None);
     }
 }

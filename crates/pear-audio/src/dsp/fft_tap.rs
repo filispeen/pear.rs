@@ -36,8 +36,12 @@ impl FftTapProducer {
             if self.producer.is_full() {
                 break;
             }
-            let mono = frame.iter().copied().sum::<f32>() * inv_ch;
-            let _ = self.producer.try_push(mono);
+            let sum: f32 = frame
+                .iter()
+                .map(|&s| if s.is_finite() { s } else { 0.0 })
+                .sum();
+            let mono = sum * inv_ch;
+            let _ = self.producer.try_push(if mono.is_finite() { mono } else { 0.0 });
         }
     }
 }
@@ -74,19 +78,24 @@ impl SpectrumAnalyzer {
     /// Reads new samples, computes the FFT, and returns smoothed logarithmic bars in `0.0..=1.0`.
     pub fn update_spectrum(&mut self) -> &[f32] {
         let available = self.consumer.occupied_len();
-        if available > 0 {
-            // If more than FFT_SIZE samples accumulated, skip stale samples.
-            let skip = available.saturating_sub(FFT_SIZE);
-            if skip > 0 {
-                self.consumer.skip(skip);
+        if available == 0 {
+            for b in &mut self.smoothed_bins {
+                *b = if *b * 0.82 < 0.005 { 0.0 } else { *b * 0.82 };
             }
+            return &self.smoothed_bins;
+        }
 
-            let to_read = self.consumer.occupied_len().min(FFT_SIZE);
-            if to_read > 0 {
-                self.ring.copy_within(to_read..FFT_SIZE, 0);
-                let tail = &mut self.ring[FFT_SIZE - to_read..];
-                let _ = self.consumer.pop_slice(tail);
-            }
+        // If more than FFT_SIZE samples accumulated, skip stale samples.
+        let skip = available.saturating_sub(FFT_SIZE);
+        if skip > 0 {
+            self.consumer.skip(skip);
+        }
+
+        let to_read = self.consumer.occupied_len().min(FFT_SIZE);
+        if to_read > 0 {
+            self.ring.copy_within(to_read..FFT_SIZE, 0);
+            let tail = &mut self.ring[FFT_SIZE - to_read..];
+            let _ = self.consumer.pop_slice(tail);
         }
 
         for i in 0..FFT_SIZE {
@@ -165,5 +174,45 @@ mod tests {
         let bars = analyzer.update_spectrum();
         let max_bar = bars.iter().copied().fold(0.0_f32, f32::max);
         assert!(max_bar > 0.3, "expected clear spectrum peak, got {max_bar}");
+    }
+
+    #[test]
+    fn spectrum_analyzer_decays_to_zero_without_new_samples() {
+        let (mut tap, mut analyzer) = create_fft_tap(16);
+        tap.set_enabled(true);
+
+        let sr = 48_000.0_f32;
+        let mut stereo = Vec::with_capacity(FFT_SIZE * 2);
+        for i in 0..FFT_SIZE {
+            let s = (2.0 * PI * 1_000.0 * (i as f32) / sr).sin() * 0.8;
+            stereo.push(s);
+            stereo.push(s);
+        }
+
+        tap.tap_interleaved(&stereo, 2);
+        let initial_peak = analyzer
+            .update_spectrum()
+            .iter()
+            .copied()
+            .fold(0.0_f32, f32::max);
+        assert!(initial_peak > 0.3);
+
+        // Subsequent calls with no new samples should decay smoothly down to 0.0.
+        let after_one = analyzer
+            .update_spectrum()
+            .iter()
+            .copied()
+            .fold(0.0_f32, f32::max);
+        assert!(after_one < initial_peak);
+
+        for _ in 0..40 {
+            let _ = analyzer.update_spectrum();
+        }
+        let final_peak = analyzer
+            .update_spectrum()
+            .iter()
+            .copied()
+            .fold(0.0_f32, f32::max);
+        assert_eq!(final_peak, 0.0);
     }
 }

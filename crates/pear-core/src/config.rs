@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::error::CoreResult;
+use crate::error::{CoreError, CoreResult};
 use crate::state::PlayerSnapshot;
 
 /// Current configuration schema version.
@@ -29,6 +29,9 @@ pub struct ThemeConfig {
     pub custom_theme_name: Option<String>,
     /// Compact sidebar mode (icons only).
     pub compact_sidebar: bool,
+    /// Optional static RGB accent override used when `dynamic_accent` is disabled.
+    #[serde(default)]
+    pub custom_accent_rgb: Option<[u8; 3]>,
 }
 
 impl Default for ThemeConfig {
@@ -38,6 +41,7 @@ impl Default for ThemeConfig {
             dynamic_accent: true,
             custom_theme_name: None,
             compact_sidebar: false,
+            custom_accent_rgb: None,
         }
     }
 }
@@ -98,8 +102,17 @@ impl Default for AppConfig {
 impl AppConfig {
     /// Validates configuration invariants after loading or importing.
     pub fn validate(&self) -> CoreResult<()> {
+        if !(1..=CONFIG_SCHEMA_VERSION).contains(&self.schema_version) {
+            return Err(CoreError::UnsupportedSchemaVersion {
+                version: self.schema_version,
+                max_supported: CONFIG_SCHEMA_VERSION,
+            });
+        }
         PlayerSnapshot::validate_volume(self.audio.volume)?;
         PlayerSnapshot::validate_speed(self.audio.playback_speed)?;
+        if !(64..=65_536).contains(&self.audio.buffer_size_kb) {
+            return Err(CoreError::InvalidBufferSizeKb(self.audio.buffer_size_kb));
+        }
         Ok(())
     }
 
@@ -151,7 +164,9 @@ mod tests {
     fn toml_and_json_roundtrip_preserve_config() -> CoreResult<()> {
         let mut config = AppConfig::default();
         config.theme.mode = ThemeMode::Light;
+        config.theme.dynamic_accent = false;
         config.theme.compact_sidebar = true;
+        config.theme.custom_accent_rgb = Some([28, 134, 248]);
         config.audio.volume = 0.65;
         config.set_plugin_enabled("sponsorblock", true);
 
@@ -172,5 +187,48 @@ mod tests {
     fn from_json_rejects_invalid_volume() {
         let bad_json = r#"{"audio": {"volume": 2.5}}"#;
         assert!(AppConfig::from_json_str(bad_json).is_err());
+    }
+
+    #[test]
+    fn validate_rejects_invalid_schema_version_and_buffer_size() {
+        let zero_schema = AppConfig {
+            schema_version: 0,
+            ..Default::default()
+        };
+        assert!(matches!(
+            zero_schema.validate(),
+            Err(CoreError::UnsupportedSchemaVersion { version: 0, .. })
+        ));
+
+        let future_schema = AppConfig {
+            schema_version: CONFIG_SCHEMA_VERSION + 1,
+            ..Default::default()
+        };
+        assert!(matches!(
+            future_schema.validate(),
+            Err(CoreError::UnsupportedSchemaVersion { .. })
+        ));
+
+        let mut zero_buffer = AppConfig::default();
+        zero_buffer.audio.buffer_size_kb = 0;
+        assert!(matches!(
+            zero_buffer.validate(),
+            Err(CoreError::InvalidBufferSizeKb(0))
+        ));
+
+        let mut too_large_buffer = AppConfig::default();
+        too_large_buffer.audio.buffer_size_kb = 65_537;
+        assert!(matches!(
+            too_large_buffer.validate(),
+            Err(CoreError::InvalidBufferSizeKb(65_537))
+        ));
+
+        let mut min_valid = AppConfig::default();
+        min_valid.audio.buffer_size_kb = 64;
+        assert!(min_valid.validate().is_ok());
+
+        let mut max_valid = AppConfig::default();
+        max_valid.audio.buffer_size_kb = 65_536;
+        assert!(max_valid.validate().is_ok());
     }
 }

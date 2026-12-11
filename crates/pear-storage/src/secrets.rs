@@ -237,13 +237,24 @@ impl SecretStore for SystemSecretStore {
 #[cfg(target_os = "linux")]
 fn run_linux_oo7<F, T>(fut: F) -> StorageResult<T>
 where
-    F: std::future::Future<Output = StorageResult<T>>,
+    F: std::future::Future<Output = StorageResult<T>> + Send + 'static,
+    T: Send + 'static,
 {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(StorageError::Io)?;
-    rt.block_on(fut)
+    let run = move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(StorageError::Io)?;
+        rt.block_on(fut)
+    };
+
+    if tokio::runtime::Handle::try_current().is_ok() {
+        std::thread::spawn(run)
+            .join()
+            .map_err(|_| StorageError::Keyring("oo7 keyring worker thread panicked".to_owned()))?
+    } else {
+        run()
+    }
 }
 
 /// Isolated in-memory secret store for tests (never writes to disk).

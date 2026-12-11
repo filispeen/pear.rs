@@ -1,5 +1,6 @@
 use std::path::Path;
 use std::str::FromStr;
+use std::time::Duration;
 
 use pear_core::{
     Album, AlbumId, AlbumRef, AlbumSummary, AlbumType, Artist, ArtistId, ArtistRef, ArtistSummary,
@@ -27,13 +28,20 @@ pub struct RustyPipeYtmProvider {
     http: reqwest::Client,
 }
 
+fn build_http_client() -> Result<reqwest::Client, reqwest::Error> {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(20))
+        .build()
+}
+
 impl RustyPipeYtmProvider {
     /// Creates a client with default settings (no disk cache).
     #[must_use]
     pub fn new() -> Self {
         Self {
             client: RustyPipe::new(),
-            http: reqwest::Client::new(),
+            http: build_http_client().unwrap_or_else(|_| reqwest::Client::new()),
         }
     }
 
@@ -43,10 +51,8 @@ impl RustyPipeYtmProvider {
             .storage_dir(storage_dir.as_ref())
             .build()
             .map_err(|err| YtmError::Client(err.to_string()))?;
-        Ok(Self {
-            client,
-            http: reqwest::Client::new(),
-        })
+        let http = build_http_client().map_err(|err| YtmError::Client(err.to_string()))?;
+        Ok(Self { client, http })
     }
 
     /// Returns the inner `RustyPipe` instance for syncing authentication sessions.
@@ -65,37 +71,19 @@ impl Default for RustyPipeYtmProvider {
 impl YtmProvider for RustyPipeYtmProvider {
     fn home(&self) -> YtmFuture<'_, Vec<BrowseSection>> {
         Box::pin(async move {
-            let mut sections = Vec::new();
-            if let Ok(albums) = self.client.query().music_new_albums().await
-                && !albums.is_empty()
-            {
-                sections.push(BrowseSection {
-                    title: "New albums & singles".to_owned(),
-                    subtitle: Some("Fresh releases on YouTube Music".to_owned()),
-                    items: albums
-                        .into_iter()
-                        .map(|a| BrowseItem::Album(map_album_item(a)))
-                        .collect(),
-                    more_browse_id: None,
-                });
-            }
-            if let Ok(videos) = self.client.query().music_new_videos().await
-                && !videos.is_empty()
-            {
-                sections.push(BrowseSection {
-                    title: "New music videos".to_owned(),
-                    subtitle: None,
-                    items: videos
-                        .into_iter()
-                        .map(|t| BrowseItem::Track(map_track_item(t)))
-                        .collect(),
-                    more_browse_id: None,
-                });
-            }
-            if let Ok(charts) = self.client.query().music_charts(None).await {
-                sections.extend(map_charts_to_sections(charts));
-            }
-            Ok(sections)
+            let q_albums = self.client.query();
+            let q_videos = self.client.query();
+            let q_charts = self.client.query();
+            let (albums_res, videos_res, charts_res) = tokio::join!(
+                q_albums.music_new_albums(),
+                q_videos.music_new_videos(),
+                q_charts.music_charts(None),
+            );
+            assemble_home_sections(
+                albums_res.map_err(map_rp_error),
+                videos_res.map_err(map_rp_error),
+                charts_res.map_err(map_rp_error),
+            )
         })
     }
 
@@ -599,6 +587,78 @@ impl YtmProvider for RustyPipeYtmProvider {
     }
 }
 
+fn assemble_home_sections(
+    albums_res: YtmResult<Vec<rp::AlbumItem>>,
+    videos_res: YtmResult<Vec<rp::TrackItem>>,
+    charts_res: YtmResult<rp::MusicCharts>,
+) -> YtmResult<Vec<BrowseSection>> {
+    let mut sections = Vec::new();
+    let mut first_err: Option<YtmError> = None;
+    let mut any_ok = false;
+
+    match albums_res {
+        Ok(albums) => {
+            any_ok = true;
+            if !albums.is_empty() {
+                sections.push(BrowseSection {
+                    title: "New albums & singles".to_owned(),
+                    subtitle: Some("Fresh releases on YouTube Music".to_owned()),
+                    items: albums
+                        .into_iter()
+                        .map(|a| BrowseItem::Album(map_album_item(a)))
+                        .collect(),
+                    more_browse_id: None,
+                });
+            }
+        }
+        Err(err) => {
+            first_err = Some(err);
+        }
+    }
+
+    match videos_res {
+        Ok(videos) => {
+            any_ok = true;
+            if !videos.is_empty() {
+                sections.push(BrowseSection {
+                    title: "New music videos".to_owned(),
+                    subtitle: None,
+                    items: videos
+                        .into_iter()
+                        .map(|t| BrowseItem::Track(map_track_item(t)))
+                        .collect(),
+                    more_browse_id: None,
+                });
+            }
+        }
+        Err(err) => {
+            if first_err.is_none() {
+                first_err = Some(err);
+            }
+        }
+    }
+
+    match charts_res {
+        Ok(charts) => {
+            any_ok = true;
+            sections.extend(map_charts_to_sections(charts));
+        }
+        Err(err) => {
+            if first_err.is_none() {
+                first_err = Some(err);
+            }
+        }
+    }
+
+    if !any_ok {
+        return Err(first_err.unwrap_or_else(|| {
+            YtmError::Client("all home feed sources failed".to_owned())
+        }));
+    }
+
+    Ok(sections)
+}
+
 fn map_rp_error(err: rustypipe::error::Error) -> YtmError {
     YtmError::Client(err.to_string())
 }
@@ -975,5 +1035,22 @@ mod tests {
             assert!(!s.is_opus);
             assert!(s.url.contains("itag=18"));
         }
+    }
+
+    #[test]
+    fn assemble_home_sections_returns_first_error_when_all_sources_fail() {
+        let res = assemble_home_sections(
+            Err(YtmError::Client("albums failed".to_owned())),
+            Err(YtmError::Client("videos failed".to_owned())),
+            Err(YtmError::Client("charts failed".to_owned())),
+        );
+        assert!(matches!(res, Err(YtmError::Client(msg)) if msg == "albums failed"));
+
+        let partial = assemble_home_sections(
+            Ok(Vec::new()),
+            Err(YtmError::Client("videos failed".to_owned())),
+            Err(YtmError::Client("charts failed".to_owned())),
+        );
+        assert!(partial.is_ok());
     }
 }
