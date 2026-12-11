@@ -324,6 +324,21 @@ impl AppController {
             .publish_event(AppEvent::PlayerStateChanged(self.snapshot.clone()));
     }
 
+    fn sync_live_position(&mut self) {
+        if self.active_loaded_track.is_some()
+            && matches!(
+                self.snapshot.status,
+                PlaybackStatus::Playing | PlaybackStatus::Paused | PlaybackStatus::Buffering
+            )
+        {
+            self.snapshot.position_ms = self.deps.audio.position_ms();
+            let live_duration = self.deps.audio.duration_ms();
+            if live_duration > 0 {
+                self.snapshot.duration_ms = live_duration;
+            }
+        }
+    }
+
     fn publish_state(&self) {
         self.bus
             .publish_event(AppEvent::PlayerStateChanged(self.snapshot.clone()));
@@ -520,6 +535,7 @@ impl AppController {
                 }
             }
             AppCommand::PreviousTrack => {
+                self.sync_live_position();
                 if self.snapshot.position_ms > 3_000 && self.active_loaded_track.is_some() {
                     if let Err(err) = self.deps.audio.seek(0) {
                         self.report_error(err.to_string());
@@ -557,11 +573,13 @@ impl AppController {
                         self.config.audio.muted = false;
                         let _ = self.deps.audio.set_muted(false);
                     }
+                    self.sync_live_position();
                     self.persist_config_async();
                     self.publish_state();
                 }
             }
             AppCommand::ToggleMute => {
+                self.sync_live_position();
                 self.snapshot.muted = !self.snapshot.muted;
                 self.config.audio.muted = self.snapshot.muted;
                 let _ = self.deps.audio.set_muted(self.snapshot.muted);
@@ -570,6 +588,7 @@ impl AppController {
             }
             AppCommand::SetPlaybackSpeed(speed) => {
                 if let Ok(valid) = PlayerSnapshot::validate_speed(speed) {
+                    self.sync_live_position();
                     self.snapshot.playback_speed = valid;
                     self.config.audio.playback_speed = valid;
                     let _ = self.deps.audio.set_playback_speed(valid);
@@ -652,6 +671,7 @@ impl AppController {
                     && track.id == track_id
                 {
                     track.like_status = status;
+                    self.sync_live_position();
                     self.publish_state();
                 }
             }
@@ -712,6 +732,7 @@ impl AppController {
                         }
                     }
                 }
+                self.sync_live_position();
                 self.persist_config_async();
                 self.bus
                     .publish_event(AppEvent::ConfigChanged(Box::new(self.config.clone())));
@@ -821,6 +842,7 @@ impl AppController {
                     .as_ref()
                     .is_some_and(|t| track_id.as_ref() == Some(&t.id));
                 if matches_current {
+                    self.sync_live_position();
                     self.snapshot.buffered = ranges;
                     self.publish_state();
                 }

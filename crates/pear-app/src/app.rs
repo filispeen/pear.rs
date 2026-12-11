@@ -905,11 +905,32 @@ impl AppShell {
         value: serde_json::Value,
         cx: &mut Context<Self>,
     ) {
+        if plugin_id == "equalizer" && key == "preset" {
+            if let Some(preset) = value.as_str().and_then(pear_plugins::parse_eq_preset) {
+                for (idx, gain_db) in preset.gains_db().into_iter().enumerate() {
+                    let band_key = format!("band_{idx}");
+                    let _ = self.plugin_manager.update_setting(
+                        plugin_id,
+                        &band_key,
+                        serde_json::json!(f64::from(gain_db)),
+                        &self.plugin_ctx,
+                    );
+                }
+            }
+        }
         if self
             .plugin_manager
             .update_setting(plugin_id, key, value, &self.plugin_ctx)
             .is_ok()
         {
+            if plugin_id == "equalizer" && key.starts_with("band_") {
+                let _ = self.plugin_manager.update_setting(
+                    plugin_id,
+                    "preset",
+                    serde_json::json!("Custom"),
+                    &self.plugin_ctx,
+                );
+            }
             self.config.plugins = self.plugin_manager.export_config();
             self.dispatch(AppCommand::UpdateConfig(Box::new(self.config.clone())));
             cx.notify();
@@ -980,6 +1001,9 @@ impl AppShell {
                 {
                     let _ = self.ensure_cover(&url, cx);
                 }
+                self.config.audio.volume = snapshot.volume;
+                self.config.audio.muted = snapshot.muted;
+                self.config.audio.playback_speed = snapshot.playback_speed;
                 self.snapshot = snapshot;
                 self.os_integration.sync_snapshot(&self.snapshot);
             }
