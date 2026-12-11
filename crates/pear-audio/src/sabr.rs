@@ -325,6 +325,11 @@ impl Read for SabrAudioStream {
             }
             if state.download_complete {
                 if self.pos >= state.received_end {
+                    debug!(
+                        pos = self.pos,
+                        received_end = state.received_end,
+                        "SABR stream read reached EOF"
+                    );
                     return Ok(0);
                 }
                 return Err(io::Error::other(AudioError::Network(format!(
@@ -367,7 +372,7 @@ impl Seek for SabrAudioStream {
 
 impl MediaSource for SabrAudioStream {
     fn is_seekable(&self) -> bool {
-        true
+        false
     }
 
     fn byte_len(&self) -> Option<u64> {
@@ -421,6 +426,61 @@ struct BufferedRangeProto {
     start_segment_index: u64,
     end_segment_index: u64,
     time_range: Option<TimeRange>,
+}
+
+impl BufferedRangeProto {
+    fn end_time_ms(&self) -> u64 {
+        self.start_time_ms.saturating_add(self.duration_ms)
+    }
+}
+
+fn build_ebml_void_padding(gap_len: u64) -> Option<Bytes> {
+    let total = usize::try_from(gap_len).ok()?;
+    let mut buf = vec![0u8; total];
+    match gap_len {
+        2..=128 => {
+            let payload_len = (gap_len - 2) as u8;
+            buf[0] = 0xEC;
+            buf[1] = 0x80 | payload_len;
+        }
+        129..=16_385 => {
+            let payload_len = gap_len - 3;
+            buf[0] = 0xEC;
+            buf[1] = 0x40 | ((payload_len >> 8) as u8);
+            buf[2] = (payload_len & 0xFF) as u8;
+        }
+        16_386..=2_097_154 => {
+            let payload_len = gap_len - 4;
+            buf[0] = 0xEC;
+            buf[1] = 0x20 | ((payload_len >> 16) as u8);
+            buf[2] = ((payload_len >> 8) & 0xFF) as u8;
+            buf[3] = (payload_len & 0xFF) as u8;
+        }
+        _ => return None,
+    }
+    Some(Bytes::from(buf))
+}
+
+fn build_mp4_free_box_padding(gap_len: u64) -> Option<Bytes> {
+    if gap_len < 8 || gap_len > u64::from(u32::MAX) {
+        return None;
+    }
+    let total = usize::try_from(gap_len).ok()?;
+    let mut buf = vec![0u8; total];
+    buf[0..4].copy_from_slice(&(gap_len as u32).to_be_bytes());
+    buf[4..8].copy_from_slice(b"free");
+    Some(Bytes::from(buf))
+}
+
+fn build_container_gap_padding(mime_type: Option<&str>, gap_len: u64) -> Option<Bytes> {
+    let mime = mime_type?.to_ascii_lowercase();
+    if mime.contains("webm") {
+        build_ebml_void_padding(gap_len)
+    } else if mime.contains("mp4") || mime.contains("m4a") {
+        build_mp4_free_box_padding(gap_len)
+    } else {
+        None
+    }
 }
 
 fn compute_contiguous_buffered_range(
@@ -501,7 +561,10 @@ async fn run_sabr_fetch_loop(
     let mut active_sabr_context_types: BTreeSet<i32> = BTreeSet::new();
     let mut buffered_segments: BTreeMap<u64, SegmentTiming> = BTreeMap::new();
     let mut init_received = false;
+    let mut init_end_offset: Option<u64> = None;
+    let mut gap_bridged = false;
     let mut end_segment_number: Option<u64> = None;
+    let mut end_time_ms: Option<u64> = None;
     let mut redirects_used: usize = 0;
     let mut empty_responses: usize = 0;
     let mut backoff_only_responses: usize = 0;
@@ -513,6 +576,9 @@ async fn run_sabr_fetch_loop(
         }
 
         let buffered_range = compute_contiguous_buffered_range(&buffered_segments);
+        let player_time_ms = buffered_range
+            .as_ref()
+            .map_or(0, BufferedRangeProto::end_time_ms);
         let request_body = encode_abr_request(
             &params,
             &ustreamer_config,
@@ -522,6 +588,7 @@ async fn run_sabr_fetch_loop(
             &active_sabr_context_types,
             buffered_range.as_ref(),
             init_received,
+            player_time_ms,
         );
         let request_url = append_request_number(&current_url, request_num);
         let user_agent = effective_stream_user_agent(&current_url, &config.user_agent);
@@ -545,6 +612,7 @@ async fn run_sabr_fetch_loop(
             track_id = %track_id,
             request_num,
             itag = params.itag,
+            player_time_ms,
             buffered_end_seg = ?buffered_range.as_ref().map(|r| r.end_segment_index),
             "sending SABR UMP POST request"
         );
@@ -719,11 +787,17 @@ async fn run_sabr_fetch_loop(
         }
 
         for meta in parsed.format_init_metadata {
-            if (meta.itag == 0 || meta.itag == params.itag)
-                && let Some(end_seg) = meta.end_segment_number
-                && end_seg > 0
-            {
-                end_segment_number = Some(end_seg);
+            if meta.itag == 0 || meta.itag == params.itag {
+                if let Some(end_seg) = meta.end_segment_number
+                    && end_seg > 0
+                {
+                    end_segment_number = Some(end_seg);
+                }
+                if let Some(et) = meta.end_time_ms
+                    && et > 0
+                {
+                    end_time_ms = Some(et);
+                }
             }
         }
 
@@ -824,9 +898,16 @@ async fn run_sabr_fetch_loop(
                 continue;
             }
 
+            let seg_len = seg.data.len();
+            let head_hex = if seg.header.is_init_seg || seg.header.sequence_number <= 1 {
+                Some(format_hex_preview(&seg.data, 16))
+            } else {
+                None
+            };
+            let offset: u64;
             {
                 let mut state = shared.lock();
-                if state.cached_bytes.saturating_add(seg.data.len()) > MAX_SABR_BYTES {
+                if state.cached_bytes.saturating_add(seg_len) > MAX_SABR_BYTES {
                     warn!(
                         track_id = %track_id,
                         cached_bytes = state.cached_bytes,
@@ -841,18 +922,59 @@ async fn run_sabr_fetch_loop(
                 {
                     state.declared_len = Some(cl);
                 }
-                let seg_len = seg.data.len();
-                let offset = match seg.header.start_range {
+                offset = match seg.header.start_range {
                     Some(r) if seg.header.is_init_seg || r > 0 || seg.header.sequence_number == 0 => r,
                     _ => state.received_end,
                 };
+
+                if !seg.header.is_init_seg
+                    && !gap_bridged
+                    && let Some(init_end) = init_end_offset
+                {
+                    gap_bridged = true;
+                    if let Some(first_media_start) = seg.header.start_range
+                        && first_media_start > init_end
+                    {
+                        let gap_len = first_media_start - init_end;
+                        let projected_bytes = (state.cached_bytes.saturating_add(seg_len) as u64)
+                            .saturating_add(gap_len);
+                        if projected_bytes <= MAX_SABR_BYTES as u64
+                            && let Some(padding) =
+                                build_container_gap_padding(state.mime_type.as_deref(), gap_len)
+                        {
+                            state.insert_chunk(init_end, padding);
+                            debug!(
+                                track_id = %track_id,
+                                init_end,
+                                first_media_start,
+                                gap_len,
+                                "bridged missing index_range gap between init and first media segment"
+                            );
+                        }
+                    }
+                }
+
                 state.insert_chunk(offset, seg.data);
                 response_media_bytes = response_media_bytes.saturating_add(seg_len);
             }
             shared.ready_cv.notify_all();
 
+            debug!(
+                track_id = %track_id,
+                header_id = seg.header.header_id,
+                is_init_seg = seg.header.is_init_seg,
+                sequence_number = seg.header.sequence_number,
+                start_range = ?seg.header.start_range,
+                start_ms = seg.header.start_ms,
+                duration_ms = seg.header.duration_ms,
+                bytes_written = seg_len,
+                head_hex = ?head_hex,
+                "committed SABR media segment"
+            );
+
             if seg.header.is_init_seg {
                 init_received = true;
+                init_end_offset = Some(offset.saturating_add(seg_len as u64));
             } else if seg.header.sequence_number > 0 {
                 buffered_segments
                     .entry(seg.header.sequence_number)
@@ -885,15 +1007,21 @@ async fn run_sabr_fetch_loop(
                 _ => false,
             }
         };
-        let done_by_segments = match (
-            end_segment_number,
-            compute_contiguous_buffered_range(&buffered_segments),
-        ) {
+        let updated_buffered_range = compute_contiguous_buffered_range(&buffered_segments);
+        let done_by_segments = match (end_segment_number, updated_buffered_range.as_ref()) {
             (Some(end_seg), Some(range)) if end_seg > 0 => range.end_segment_index >= end_seg,
             _ => false,
         };
+        let done_by_time = match (
+            end_segment_number,
+            end_time_ms,
+            updated_buffered_range.as_ref(),
+        ) {
+            (None, Some(end_ms), Some(range)) if end_ms > 0 => range.end_time_ms() >= end_ms,
+            _ => false,
+        };
 
-        if done_by_length || done_by_segments {
+        if done_by_length || done_by_segments || done_by_time {
             let mut state = shared.lock();
             state.download_complete = true;
             debug!(
@@ -1320,13 +1448,14 @@ fn encode_abr_request(
     active_sabr_context_types: &BTreeSet<i32>,
     buffered_range: Option<&BufferedRangeProto>,
     init_received: bool,
+    player_time_ms: u64,
 ) -> Vec<u8> {
     let mut req = Vec::new();
 
     // Field 1: ClientAbrState
     let mut client_abr_state = Vec::new();
     pb_write_varint_field(&mut client_abr_state, 23, DEFAULT_BANDWIDTH_ESTIMATE);
-    pb_write_varint_field(&mut client_abr_state, 28, 0);
+    pb_write_varint_field(&mut client_abr_state, 28, player_time_ms);
     pb_write_varint_field(&mut client_abr_state, 40, ENABLED_TRACK_TYPES_AUDIO_ONLY);
     pb_write_varint_field(&mut client_abr_state, 44, 0);
     pb_write_varint_field(&mut client_abr_state, 46, 0);
@@ -2010,6 +2139,7 @@ mod tests {
             &empty_active,
             None,
             false,
+            0,
         );
         let (abr, init_fmt, audio_fmt, buf, ustr, ctx) = parse_fields(&initial);
         assert!(abr);
@@ -2029,6 +2159,7 @@ mod tests {
             &empty_active,
             Some(&buffered),
             true,
+            buffered.end_time_ms(),
         );
         let (abr, init_fmt, audio_fmt, buf, ustr, ctx) = parse_fields(&follow_up);
         assert!(abr);
@@ -2318,7 +2449,7 @@ mod tests {
             cancel,
         )?;
         let handle = stream.buffer_handle();
-        assert!(stream.is_seekable());
+        assert!(!stream.is_seekable());
         assert_eq!(handle.mime_type().as_deref(), Some("audio/webm"));
 
         let mut all = Vec::new();
@@ -2454,6 +2585,7 @@ mod tests {
             &active,
             None,
             false,
+            0,
         );
 
         // Extract field 19 (StreamerContext) and decode repeated field 5 (SabrContext)
@@ -2530,5 +2662,307 @@ mod tests {
                 (5, b"ctx-beta".to_vec()),
             ]
         );
+    }
+
+    fn extract_player_time_ms(request_body: &[u8]) -> Option<u64> {
+        let mut offset = 0usize;
+        while offset < request_body.len() {
+            let tag = pb_read_varint(request_body, &mut offset)?;
+            let field = (tag >> 3) as u32;
+            let wire = (tag & 0x07) as u8;
+            if field == 1 && wire == 2 {
+                let state_bytes = pb_read_bytes(request_body, &mut offset)?;
+                let mut s_off = 0usize;
+                while s_off < state_bytes.len() {
+                    let s_tag = pb_read_varint(state_bytes, &mut s_off)?;
+                    let s_field = (s_tag >> 3) as u32;
+                    let s_wire = (s_tag & 0x07) as u8;
+                    if s_field == 28 && s_wire == 0 {
+                        return pb_read_varint(state_bytes, &mut s_off);
+                    }
+                    pb_skip_field(state_bytes, &mut s_off, s_wire)?;
+                }
+                return None;
+            }
+            pb_skip_field(request_body, &mut offset, wire)?;
+        }
+        None
+    }
+
+    #[test]
+    fn ebml_void_padding_has_exact_length_and_valid_vint() -> AudioResult<()> {
+        assert!(build_ebml_void_padding(0).is_none());
+        assert!(build_ebml_void_padding(1).is_none());
+        assert!(build_ebml_void_padding(2_097_155).is_none());
+
+        let cases: &[(u64, &[u8])] = &[
+            (2, &[0xEC, 0x80]),
+            (128, &[0xEC, 0xFE]),
+            (129, &[0xEC, 0x40, 0x7E]),
+            (371, &[0xEC, 0x41, 0x70]),
+            (16_385, &[0xEC, 0x7F, 0xFE]),
+            (16_386, &[0xEC, 0x20, 0x3F, 0xFE]),
+        ];
+
+        for &(size, expected_header) in cases {
+            let chunk = build_ebml_void_padding(size).ok_or_else(|| {
+                AudioError::Network(format!("expected EBML Void padding for size {size}"))
+            })?;
+            assert_eq!(chunk.len() as u64, size);
+            assert_eq!(&chunk[..expected_header.len()], expected_header);
+            assert!(chunk[expected_header.len()..].iter().all(|&b| b == 0));
+
+            let lead = chunk[1];
+            let (vint_len, payload_len) = if (lead & 0x80) != 0 {
+                (1usize, u64::from(lead & 0x7F))
+            } else if (lead & 0x40) != 0 {
+                (2usize, (u64::from(lead & 0x3F) << 8) | u64::from(chunk[2]))
+            } else if (lead & 0x20) != 0 {
+                (
+                    3usize,
+                    (u64::from(lead & 0x1F) << 16)
+                        | (u64::from(chunk[2]) << 8)
+                        | u64::from(chunk[3]),
+                )
+            } else {
+                return Err(AudioError::Network(format!(
+                    "unexpected EBML VINT lead byte 0x{lead:02x}"
+                )));
+            };
+            assert_eq!(1 + vint_len, expected_header.len());
+            assert_eq!(1 + (vint_len as u64) + payload_len, size);
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn mp4_free_box_padding_has_exact_length() -> AudioResult<()> {
+        assert!(build_mp4_free_box_padding(0).is_none());
+        assert!(build_mp4_free_box_padding(7).is_none());
+
+        for size in [8u64, 256u64] {
+            let chunk = build_mp4_free_box_padding(size).ok_or_else(|| {
+                AudioError::Network(format!("expected MP4 free box padding for size {size}"))
+            })?;
+            assert_eq!(chunk.len() as u64, size);
+            assert_eq!(&chunk[0..4], &(size as u32).to_be_bytes());
+            assert_eq!(&chunk[4..8], b"free");
+            assert!(chunk[8..].iter().all(|&b| b == 0));
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn sabr_stream_advances_player_time_ms_and_bridges_index_gap() -> AudioResult<()> {
+        let init_bytes: Vec<u8> = (0u8..64).collect();
+        let seg1_start: u64 = 200;
+        let gap_len = seg1_start - init_bytes.len() as u64;
+        let expected_void = build_ebml_void_padding(gap_len)
+            .ok_or_else(|| AudioError::Network("expected EBML Void gap chunk".to_owned()))?;
+        let seg1_bytes: Vec<u8> = (64u8..192).collect();
+        let seg2_bytes: Vec<u8> = (192u8..=255).collect();
+        let seg2_start = seg1_start + seg1_bytes.len() as u64;
+        let total_len = seg2_start + seg2_bytes.len() as u64;
+
+        let build_ump_segment = |header_id: u32,
+                                 start_range: u64,
+                                 is_init: bool,
+                                 seq: u64,
+                                 start_ms: u64,
+                                 duration_ms: u64,
+                                 payload: &[u8]|
+         -> Vec<u8> {
+            let mut ump = Vec::new();
+            let mut mh = Vec::new();
+            pb_write_varint_field(&mut mh, 1, u64::from(header_id));
+            pb_write_varint_field(&mut mh, 3, 251);
+            pb_write_varint_field(&mut mh, 6, start_range);
+            if is_init {
+                pb_write_varint_field(&mut mh, 8, 1);
+            }
+            pb_write_varint_field(&mut mh, 9, seq);
+            pb_write_varint_field(&mut mh, 11, start_ms);
+            pb_write_varint_field(&mut mh, 12, duration_ms);
+            pb_write_varint_field(&mut mh, 14, total_len);
+            write_ump_part(&mut ump, UMP_PART_MEDIA_HEADER, &mh);
+
+            let mut media = Vec::new();
+            write_ump_varint(&mut media, header_id);
+            media.extend_from_slice(payload);
+            write_ump_part(&mut ump, UMP_PART_MEDIA, &media);
+
+            let mut mend = Vec::new();
+            write_ump_varint(&mut mend, header_id);
+            write_ump_part(&mut ump, UMP_PART_MEDIA_END, &mend);
+            ump
+        };
+
+        let resp0 = {
+            let mut r = Vec::new();
+            let mut fmt_id = Vec::new();
+            pb_write_varint_field(&mut fmt_id, 1, 251);
+            let mut fim = Vec::new();
+            pb_write_bytes_field(&mut fim, 2, &fmt_id);
+            pb_write_varint_field(&mut fim, 3, 10_000);
+            pb_write_varint_field(&mut fim, 4, 2);
+            write_ump_part(&mut r, UMP_PART_FORMAT_INIT_METADATA, &fim);
+            r.extend_from_slice(&build_ump_segment(1, 0, true, 0, 0, 0, &init_bytes));
+            r.extend_from_slice(&build_ump_segment(
+                2,
+                seg1_start,
+                false,
+                1,
+                0,
+                5_000,
+                &seg1_bytes,
+            ));
+            r
+        };
+        let resp1 = {
+            let mut r = build_ump_segment(3, seg2_start, false, 2, 5_000, 5_000, &seg2_bytes);
+            let mut nrp = Vec::new();
+            pb_write_varint_field(&mut nrp, 4, 5_000);
+            write_ump_part(&mut r, UMP_PART_NEXT_REQUEST_POLICY, &nrp);
+            r
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        listener.set_nonblocking(true)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let req_count = Arc::new(AtomicUsize::new(0));
+        let req_count_srv = Arc::clone(&req_count);
+        let captured_bodies: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_srv = Arc::clone(&captured_bodies);
+
+        let srv = thread::spawn(move || {
+            while !stop_srv.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut conn, _)) => {
+                        let _ = conn.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut req_buf = Vec::new();
+                        let mut tmp = [0u8; 1024];
+                        let mut header_end = None;
+                        while header_end.is_none() {
+                            match conn.read(&mut tmp) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => {
+                                    req_buf.extend_from_slice(&tmp[..n]);
+                                    if let Some(pos) =
+                                        req_buf.windows(4).position(|w| w == b"\r\n\r\n")
+                                    {
+                                        header_end = Some(pos + 4);
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(h_end) = header_end {
+                            let hdr_text = String::from_utf8_lossy(&req_buf[..h_end]);
+                            let content_len = hdr_text
+                                .lines()
+                                .find_map(|line| {
+                                    let (k, v) = line.split_once(':')?;
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        v.trim().parse::<usize>().ok()
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or(0);
+                            while req_buf.len().saturating_sub(h_end) < content_len {
+                                match conn.read(&mut tmp) {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(n) => req_buf.extend_from_slice(&tmp[..n]),
+                                }
+                            }
+                            let body_end = h_end.saturating_add(content_len).min(req_buf.len());
+                            captured_srv
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .push(req_buf[h_end..body_end].to_vec());
+                        }
+
+                        let idx = req_count_srv.fetch_add(1, Ordering::AcqRel);
+                        let body = match idx {
+                            0 => &resp0[..],
+                            1 => &resp1[..],
+                            _ => &[][..],
+                        };
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.yt-ump\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = conn.write_all(header.as_bytes());
+                        let _ = conn.write_all(body);
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .map_err(AudioError::Io)?;
+        let client = Client::builder()
+            .no_proxy()
+            .build()
+            .map_err(|e| AudioError::Network(e.to_string()))?;
+
+        let params = SabrStreamParams {
+            abr_url: format!("http://{addr}/videoplayback?sabr=1"),
+            ustreamer_config: "AQID".to_owned(),
+            po_token: Some("BAUG".to_owned()),
+            itag: 251,
+            last_modified: 0,
+            xtags: None,
+            duration_ms: Some(10_000),
+            client_name: 1,
+            client_version: "2.20261001.00.00".to_owned(),
+        };
+
+        let cancel = StreamCancelToken::new(1, Arc::new(AtomicBool::new(false)));
+        let mut stream = SabrAudioStream::open_with_cancel(
+            TrackId::new("sabr-gap-test"),
+            params,
+            Some(total_len),
+            Some("audio/webm; codecs=\"opus\"".to_owned()),
+            client,
+            rt.handle().clone(),
+            StreamConfig::default(),
+            cancel,
+        )?;
+        let handle = stream.buffer_handle();
+
+        let mut all = Vec::new();
+        stream.read_to_end(&mut all)?;
+        assert_eq!(all.len() as u64, total_len);
+        assert_eq!(&all[..init_bytes.len()], &init_bytes[..]);
+        assert_eq!(&all[init_bytes.len()..seg1_start as usize], &expected_void[..]);
+        assert_eq!(
+            &all[seg1_start as usize..seg2_start as usize],
+            &seg1_bytes[..]
+        );
+        assert_eq!(&all[seg2_start as usize..], &seg2_bytes[..]);
+        assert_eq!(handle.buffered_byte_ranges(), vec![(0, total_len)]);
+
+        stop.store(true, Ordering::Release);
+        let _ = srv.join();
+
+        let bodies = captured_bodies
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(extract_player_time_ms(&bodies[0]), Some(0));
+        assert_eq!(extract_player_time_ms(&bodies[1]), Some(5_000));
+
+        Ok(())
     }
 }
