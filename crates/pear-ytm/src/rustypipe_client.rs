@@ -1,5 +1,7 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use pear_core::{
@@ -7,17 +9,69 @@ use pear_core::{
     BrowseItem, BrowseSection, LikeStatus, Playlist, PlaylistId, PlaylistSummary, SearchFilter,
     SearchResults, Thumbnail, Track, TrackId,
 };
+use pear_storage::BOTGUARD_BIN_NAME;
 use rustypipe::client::{ClientType, RustyPipe};
 use rustypipe::model as rp;
 use rustypipe::model::richtext::ToPlaintext as _;
 use rustypipe::param::Country;
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::error::{YtmError, YtmResult};
 use crate::provider::{LyricsResult, MoodCategory, YtmFuture, YtmProvider};
 use crate::stream_select::{
     AudioQuality, ResolvedAudioStream, StreamCandidate, select_best_audio_stream,
 };
+
+/// Resolves the `rustypipe-botguard` binary path by priority:
+/// 1. Explicit `configured` path override (if it points to an existing file).
+/// 2. Sibling binary next to the current executable (`exe_dir`).
+/// 3. Binary inside the local application data `bin` directory (`data_bin_path`).
+#[must_use]
+pub fn resolve_botguard_bin_path(
+    configured: Option<&str>,
+    exe_dir: Option<&Path>,
+    data_bin_path: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(path_str) = configured.map(str::trim).filter(|s| !s.is_empty()) {
+        let path = Path::new(path_str);
+        if path.is_file() {
+            return Some(path.to_path_buf());
+        }
+        warn!(
+            path = path_str,
+            "configured botguard_bin path does not point to an existing file, falling back"
+        );
+    }
+
+    if let Some(dir) = exe_dir {
+        let candidate = dir.join(BOTGUARD_BIN_NAME);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+
+    if let Some(path) = data_bin_path
+        && path.is_file()
+    {
+        return Some(path.to_path_buf());
+    }
+
+    None
+}
+
+fn stream_client_order(botguard_active: bool) -> &'static [ClientType] {
+    if botguard_active {
+        &[
+            ClientType::Desktop,
+            ClientType::Mobile,
+            ClientType::Ios,
+            ClientType::Android,
+            ClientType::Tv,
+        ]
+    } else {
+        &[ClientType::Ios, ClientType::Android, ClientType::Tv]
+    }
+}
 
 /// [`YtmProvider`] implementation backed by the native `rustypipe 0.11` InnerTube client.
 ///
@@ -26,6 +80,7 @@ use crate::stream_select::{
 pub struct RustyPipeYtmProvider {
     client: RustyPipe,
     http: reqwest::Client,
+    botguard_active: Arc<AtomicBool>,
 }
 
 fn build_http_client() -> Result<reqwest::Client, reqwest::Error> {
@@ -42,17 +97,57 @@ impl RustyPipeYtmProvider {
         Self {
             client: RustyPipe::new(),
             http: build_http_client().unwrap_or_else(|_| reqwest::Client::new()),
+            botguard_active: Arc::new(AtomicBool::new(false)),
         }
     }
 
     /// Creates a client with a cache directory for client versions and JS deobfuscation.
     pub fn with_storage_dir(storage_dir: impl AsRef<Path>) -> YtmResult<Self> {
-        let client = RustyPipe::builder()
-            .storage_dir(storage_dir.as_ref())
+        Self::with_storage_and_botguard(storage_dir, None)
+    }
+
+    /// Creates a client with a disk cache directory and optional `rustypipe-botguard` sidecar path.
+    pub fn with_storage_and_botguard(
+        storage_dir: impl AsRef<Path>,
+        botguard_bin: Option<&Path>,
+    ) -> YtmResult<Self> {
+        let mut builder = RustyPipe::builder().storage_dir(storage_dir.as_ref());
+        if let Some(bin) = botguard_bin {
+            builder = builder.botguard_bin(bin.to_path_buf());
+        }
+        let client = builder
             .build()
             .map_err(|err| YtmError::Client(err.to_string()))?;
         let http = build_http_client().map_err(|err| YtmError::Client(err.to_string()))?;
-        Ok(Self { client, http })
+        Ok(Self {
+            client,
+            http,
+            botguard_active: Arc::new(AtomicBool::new(botguard_bin.is_some())),
+        })
+    }
+
+    /// Creates an in-memory client with an optional `rustypipe-botguard` sidecar path.
+    pub fn with_botguard(botguard_bin: Option<&Path>) -> YtmResult<Self> {
+        let mut builder = RustyPipe::builder();
+        if let Some(bin) = botguard_bin {
+            builder = builder.botguard_bin(bin.to_path_buf());
+        }
+        let client = builder
+            .build()
+            .map_err(|err| YtmError::Client(err.to_string()))?;
+        let http = build_http_client().map_err(|err| YtmError::Client(err.to_string()))?;
+        Ok(Self {
+            client,
+            http,
+            botguard_active: Arc::new(AtomicBool::new(botguard_bin.is_some())),
+        })
+    }
+
+    /// Probes the `rustypipe-botguard` sidecar binary and updates the active flag.
+    pub async fn probe_botguard(&self) -> Option<String> {
+        let ver = self.client.version_botguard().await;
+        self.botguard_active.store(ver.is_some(), Ordering::Relaxed);
+        ver
     }
 
     /// Returns the inner `RustyPipe` instance for syncing authentication sessions.
@@ -480,15 +575,11 @@ impl YtmProvider for RustyPipeYtmProvider {
     ) -> YtmFuture<'a, ResolvedAudioStream> {
         let id = track_id.as_str().to_owned();
         Box::pin(async move {
-            const STREAM_CLIENTS: &[ClientType] = &[
-                ClientType::Ios,
-                ClientType::Android,
-                ClientType::Mobile,
-                ClientType::Desktop,
-                ClientType::Tv,
-            ];
+            let botguard_active = self.botguard_active.load(Ordering::Relaxed);
+            let stream_clients = stream_client_order(botguard_active);
             let mut last_err: Option<YtmError> = None;
-            for &client_type in STREAM_CLIENTS {
+            let mut unauthenticated_fallback: Option<ResolvedAudioStream> = None;
+            for &client_type in stream_clients {
                 let player = match self
                     .client
                     .query()
@@ -524,26 +615,48 @@ impl YtmProvider for RustyPipeYtmProvider {
                         let has_pot = chosen.url.contains("pot=");
                         let exceeds_unauthenticated_limit =
                             chosen.content_length.is_none_or(|len| len > 1_000_000);
-                        if !has_pot && exceeds_unauthenticated_limit {
+                        if has_pot || !exceeds_unauthenticated_limit {
+                            debug!(
+                                track_id = %id,
+                                client = ?player.client_type,
+                                codec = %chosen.codec,
+                                bitrate_bps = chosen.bitrate_bps,
+                                content_length = ?chosen.content_length,
+                                has_pot,
+                                "selected YouTube Music audio stream"
+                            );
+                            return Ok(chosen);
+                        }
+                        if botguard_active {
                             debug!(
                                 track_id = %id,
                                 client = ?player.client_type,
                                 content_length = ?chosen.content_length,
-                                "adaptive stream lacks PO token above 1 MiB limit, trying progressive format 18"
+                                "adaptive stream lacks PO token above 1 MiB limit, trying next client"
                             );
-                            if let Some((progressive, prog_client)) =
-                                resolve_progressive_innertube_stream(&self.http, &id).await
-                            {
-                                debug!(
-                                    track_id = %id,
-                                    client = prog_client,
-                                    codec = %progressive.codec,
-                                    bitrate_bps = progressive.bitrate_bps,
-                                    content_length = ?progressive.content_length,
-                                    "selected progressive YouTube audio stream"
-                                );
-                                return Ok(progressive);
+                            if unauthenticated_fallback.is_none() {
+                                unauthenticated_fallback = Some(chosen);
                             }
+                            continue;
+                        }
+                        debug!(
+                            track_id = %id,
+                            client = ?player.client_type,
+                            content_length = ?chosen.content_length,
+                            "adaptive stream lacks PO token above 1 MiB limit, trying progressive format 18"
+                        );
+                        if let Some((progressive, prog_client)) =
+                            resolve_progressive_innertube_stream(&self.http, &id).await
+                        {
+                            debug!(
+                                track_id = %id,
+                                client = prog_client,
+                                codec = %progressive.codec,
+                                bitrate_bps = progressive.bitrate_bps,
+                                content_length = ?progressive.content_length,
+                                "selected progressive YouTube audio stream"
+                            );
+                            return Ok(progressive);
                         }
                         debug!(
                             track_id = %id,
@@ -580,10 +693,24 @@ impl YtmProvider for RustyPipeYtmProvider {
                 );
                 return Ok(progressive);
             }
+            if let Some(fallback) = unauthenticated_fallback {
+                debug!(
+                    track_id = %id,
+                    codec = %fallback.codec,
+                    bitrate_bps = fallback.bitrate_bps,
+                    content_length = ?fallback.content_length,
+                    "returning unauthenticated adaptive fallback stream"
+                );
+                return Ok(fallback);
+            }
             Err(last_err.unwrap_or_else(|| {
                 YtmError::Client("no InnerTube client returned playable audio streams".to_owned())
             }))
         })
+    }
+
+    fn is_botguard_active(&self) -> bool {
+        self.botguard_active.load(Ordering::Relaxed)
     }
 }
 
@@ -808,7 +935,7 @@ async fn resolve_progressive_innertube_stream(
     http: &reqwest::Client,
     video_id: &str,
 ) -> Option<(ResolvedAudioStream, &'static str)> {
-    let clients: [(&'static str, &'static str, serde_json::Value); 4] = [
+    let clients: [(&'static str, &'static str, serde_json::Value); 3] = [
         (
             "ANDROID",
             "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip",
@@ -841,28 +968,6 @@ async fn resolve_progressive_innertube_stream(
                         "osName": "Android",
                         "osVersion": "15",
                         "androidSdkVersion": 35,
-                        "hl": "en",
-                        "gl": "US"
-                    }
-                },
-                "racyCheckOk": true,
-                "contentCheckOk": true
-            }),
-        ),
-        (
-            "ANDROID_VR",
-            "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
-            serde_json::json!({
-                "videoId": video_id,
-                "context": {
-                    "client": {
-                        "clientName": "ANDROID_VR",
-                        "clientVersion": "1.65.10",
-                        "deviceMake": "Oculus",
-                        "deviceModel": "Quest 3",
-                        "osName": "Android",
-                        "osVersion": "12L",
-                        "androidSdkVersion": 32,
                         "hl": "en",
                         "gl": "US"
                     }
@@ -1052,5 +1157,90 @@ mod tests {
             Err(YtmError::Client("charts failed".to_owned())),
         );
         assert!(partial.is_ok());
+    }
+
+    #[test]
+    fn resolve_botguard_bin_path_honors_priority_trim_and_file_checks() -> std::io::Result<()> {
+        let unique = format!(
+            "pear-ytm-bg-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        );
+        let root = std::env::temp_dir().join(unique);
+        let exe_dir = root.join("exe");
+        let data_dir = root.join("data");
+        let custom_dir = root.join("custom");
+        std::fs::create_dir_all(&exe_dir)?;
+        std::fs::create_dir_all(&data_dir)?;
+        std::fs::create_dir_all(&custom_dir)?;
+
+        let custom_file = custom_dir.join(BOTGUARD_BIN_NAME);
+        let exe_file = exe_dir.join(BOTGUARD_BIN_NAME);
+        let data_file = data_dir.join(BOTGUARD_BIN_NAME);
+        std::fs::write(&custom_file, b"custom")?;
+        std::fs::write(&exe_file, b"exe")?;
+        std::fs::write(&data_file, b"data")?;
+
+        // Priority 1: configured path wins (with surrounding whitespace trimmed).
+        let padded = format!("  {}  ", custom_file.display());
+        assert_eq!(
+            resolve_botguard_bin_path(Some(&padded), Some(&exe_dir), Some(&data_file)),
+            Some(custom_file.clone())
+        );
+
+        // Directories are rejected via is_file(), falling through to exe_dir.
+        let custom_dir_str = custom_dir.to_string_lossy().into_owned();
+        assert_eq!(
+            resolve_botguard_bin_path(Some(&custom_dir_str), Some(&exe_dir), Some(&data_file)),
+            Some(exe_file.clone())
+        );
+
+        // Missing configured path falls through to exe_dir.
+        let missing = root.join("does-not-exist").to_string_lossy().into_owned();
+        assert_eq!(
+            resolve_botguard_bin_path(Some(&missing), Some(&exe_dir), Some(&data_file)),
+            Some(exe_file.clone())
+        );
+
+        // Priority 2 -> 3: when exe_dir has no binary, data_bin_path wins.
+        std::fs::remove_file(&exe_file)?;
+        assert_eq!(
+            resolve_botguard_bin_path(None, Some(&exe_dir), Some(&data_file)),
+            Some(data_file.clone())
+        );
+
+        // Priority 4: when data_bin_path is a directory or missing, returns None.
+        assert_eq!(
+            resolve_botguard_bin_path(Some("   "), Some(&exe_dir), Some(&data_dir)),
+            None
+        );
+        std::fs::remove_file(&data_file)?;
+        assert_eq!(
+            resolve_botguard_bin_path(None, Some(&exe_dir), Some(&data_file)),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn stream_client_order_reflects_botguard_availability() {
+        assert_eq!(
+            stream_client_order(true),
+            &[
+                ClientType::Desktop,
+                ClientType::Mobile,
+                ClientType::Ios,
+                ClientType::Android,
+                ClientType::Tv,
+            ]
+        );
+        assert_eq!(
+            stream_client_order(false),
+            &[ClientType::Ios, ClientType::Android, ClientType::Tv]
+        );
     }
 }

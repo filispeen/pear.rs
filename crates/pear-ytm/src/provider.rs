@@ -81,6 +81,11 @@ pub trait YtmProvider: Send + Sync {
         track_id: &'a TrackId,
         quality: AudioQuality,
     ) -> YtmFuture<'a, ResolvedAudioStream>;
+
+    /// Returns whether the `rustypipe-botguard` sidecar is active for PO token generation.
+    fn is_botguard_active(&self) -> bool {
+        false
+    }
 }
 
 /// Adapter from [`YtmProvider`] to [`pear_audio::StreamUrlResolver`] for automatic

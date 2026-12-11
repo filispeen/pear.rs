@@ -86,6 +86,9 @@ pub struct AppConfig {
     pub theme: ThemeConfig,
     pub audio: AudioConfig,
     pub plugins: PluginsConfig,
+    /// Optional path override for the `rustypipe-botguard` sidecar binary.
+    #[serde(default)]
+    pub botguard_bin: Option<String>,
 }
 
 impl Default for AppConfig {
@@ -95,11 +98,18 @@ impl Default for AppConfig {
             theme: ThemeConfig::default(),
             audio: AudioConfig::default(),
             plugins: PluginsConfig::default(),
+            botguard_bin: None,
         }
     }
 }
 
 impl AppConfig {
+    fn normalize(&mut self) {
+        if self.botguard_bin.as_deref().is_some_and(|s| s.trim().is_empty()) {
+            self.botguard_bin = None;
+        }
+    }
+
     /// Validates configuration invariants after loading or importing.
     pub fn validate(&self) -> CoreResult<()> {
         if !(1..=CONFIG_SCHEMA_VERSION).contains(&self.schema_version) {
@@ -112,6 +122,9 @@ impl AppConfig {
         PlayerSnapshot::validate_speed(self.audio.playback_speed)?;
         if !(64..=65_536).contains(&self.audio.buffer_size_kb) {
             return Err(CoreError::InvalidBufferSizeKb(self.audio.buffer_size_kb));
+        }
+        if self.botguard_bin.as_deref().is_some_and(|s| s.trim().is_empty()) {
+            return Err(CoreError::InvalidBotguardBin);
         }
         Ok(())
     }
@@ -138,7 +151,8 @@ impl AppConfig {
 
     /// Loads and validates the configuration from TOML.
     pub fn from_toml_str(input: &str) -> CoreResult<Self> {
-        let config: Self = toml::from_str(input)?;
+        let mut config: Self = toml::from_str(input)?;
+        config.normalize();
         config.validate()?;
         Ok(config)
     }
@@ -150,7 +164,8 @@ impl AppConfig {
 
     /// Imports and validates the configuration from JSON (`settings.json`).
     pub fn from_json_str(input: &str) -> CoreResult<Self> {
-        let config: Self = serde_json::from_str(input)?;
+        let mut config: Self = serde_json::from_str(input)?;
+        config.normalize();
         config.validate()?;
         Ok(config)
     }
@@ -230,5 +245,38 @@ mod tests {
         let mut max_valid = AppConfig::default();
         max_valid.audio.buffer_size_kb = 65_536;
         assert!(max_valid.validate().is_ok());
+    }
+
+    #[test]
+    fn botguard_bin_defaults_normalizes_and_validates() -> CoreResult<()> {
+        let from_toml_absent = AppConfig::from_toml_str("schema_version = 1\n")?;
+        assert_eq!(from_toml_absent.botguard_bin, None);
+
+        let from_json_absent = AppConfig::from_json_str(r#"{"schema_version": 1}"#)?;
+        assert_eq!(from_json_absent.botguard_bin, None);
+
+        let from_toml_empty =
+            AppConfig::from_toml_str("schema_version = 1\nbotguard_bin = \"\"\n")?;
+        assert_eq!(from_toml_empty.botguard_bin, None);
+
+        let from_json_empty =
+            AppConfig::from_json_str(r#"{"schema_version": 1, "botguard_bin": ""}"#)?;
+        assert_eq!(from_json_empty.botguard_bin, None);
+
+        let whitespace_cfg = AppConfig {
+            botguard_bin: Some("   ".to_owned()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            whitespace_cfg.validate(),
+            Err(CoreError::InvalidBotguardBin)
+        ));
+
+        let valid_cfg = AppConfig {
+            botguard_bin: Some("/usr/local/bin/rustypipe-botguard".to_owned()),
+            ..Default::default()
+        };
+        assert!(valid_cfg.validate().is_ok());
+        Ok(())
     }
 }

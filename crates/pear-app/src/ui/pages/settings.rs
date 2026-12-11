@@ -4,7 +4,7 @@ use gpui_kit::{
     Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, div, px,
 };
-use pear_core::{AppCommand, ThemeMode};
+use pear_core::{AppCommand, BotguardStatus, ThemeMode};
 
 use crate::app::AppShell;
 use crate::theme;
@@ -30,6 +30,25 @@ pub fn render_settings(shell: &AppShell, cx: &mut Context<AppShell>) -> impl Int
     let current_speed = shell.snapshot.playback_speed;
     let buffer_kb = shell.config.audio.buffer_size_kb;
     let schema_ver = shell.config.schema_version;
+    let botguard_label = match &shell.botguard_status {
+        BotguardStatus::Checking => "Checking...".to_owned(),
+        BotguardStatus::Active(ver) => {
+            let clean = ver
+                .trim()
+                .strip_prefix("rustypipe-botguard ")
+                .unwrap_or(ver.trim())
+                .lines()
+                .next()
+                .unwrap_or("")
+                .trim();
+            if clean.is_empty() {
+                "Active".to_owned()
+            } else {
+                format!("Active ({clean})")
+            }
+        }
+        BotguardStatus::NotFound => "Not found".to_owned(),
+    };
 
     v_flex()
         .id("page-settings-scroll")
@@ -304,6 +323,27 @@ pub fn render_settings(shell: &AppShell, cx: &mut Context<AppShell>) -> impl Int
                             }
                             row
                         }),
+                )
+                .child(
+                    h_flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            v_flex()
+                                .child(div().text_sm().child("PO Token (BotGuard)"))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child("Uses rustypipe-botguard sidecar for anonymous YouTube Music playback (changing botguard_bin in config.toml requires restart)"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(botguard_label),
+                        ),
                 )
                 .child(
                     h_flex()

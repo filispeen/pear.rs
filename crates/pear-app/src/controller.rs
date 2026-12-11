@@ -1,5 +1,6 @@
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::path::Path;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use anyhow::Context as _;
@@ -8,14 +9,14 @@ use pear_audio::{
     NullAudioSink, PreparedTrack, StreamUrlResolver,
 };
 use pear_core::{
-    AppCommand, AppConfig, AppEvent, BrowseItem, EventBus, LikeStatus, PlaybackQueue,
-    PlaybackStatus, PlayerSnapshot, RepeatMode, ToastLevel, Track, TrackId,
+    AppCommand, AppConfig, AppEvent, BotguardStatus, BrowseItem, EventBus, LikeStatus,
+    PlaybackQueue, PlaybackStatus, PlayerSnapshot, RepeatMode, ToastLevel, Track, TrackId,
 };
 use pear_plugins::{builtin_secret_setting_keys, plugin_secret_key};
 use pear_storage::{AppPaths, ConfigStore, CoverCache, SecretVault, StorageDb};
 use pear_ytm::{
     AudioQuality, InnerTubeActionsClient, ResolvedAudioStream, RustyPipeYtmProvider, YtmActions,
-    YtmAuthManager, YtmError, YtmProvider, YtmStreamUrlResolver,
+    YtmAuthManager, YtmError, YtmProvider, YtmStreamUrlResolver, resolve_botguard_bin_path,
 };
 use reqwest::Client;
 use tokio::runtime::Handle;
@@ -41,6 +42,7 @@ pub struct ControllerDeps {
 pub struct AppBootstrap {
     pub config: AppConfig,
     pub deps: ControllerDeps,
+    pub botguard_status: Arc<RwLock<BotguardStatus>>,
 }
 
 /// Initializes local storage, configuration, InnerTube provider, and audio engine.
@@ -85,14 +87,61 @@ pub fn bootstrap_production(bus: &EventBus, handle: &Handle) -> anyhow::Result<A
 
     let rp_cache_dir = paths.cache_dir.join("rustypipe");
     let _ = std::fs::create_dir_all(&rp_cache_dir);
-    let provider_impl = match RustyPipeYtmProvider::with_storage_dir(&rp_cache_dir) {
-        Ok(client) => client,
-        Err(err) => {
-            warn!(%err, "failed to initialize RustyPipe storage cache, using in-memory client");
-            RustyPipeYtmProvider::new()
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let botguard_bin = resolve_botguard_bin_path(
+        config.botguard_bin.as_deref(),
+        exe_dir.as_deref(),
+        Some(&paths.botguard_bin_path()),
+    );
+    let provider_impl = Arc::new(
+        match RustyPipeYtmProvider::with_storage_and_botguard(
+            &rp_cache_dir,
+            botguard_bin.as_deref(),
+        ) {
+            Ok(client) => client,
+            Err(err) => {
+                warn!(
+                    %err,
+                    "failed to initialize RustyPipe storage cache, falling back to in-memory client"
+                );
+                match RustyPipeYtmProvider::with_botguard(botguard_bin.as_deref()) {
+                    Ok(client) => client,
+                    Err(fallback_err) => {
+                        warn!(
+                            %fallback_err,
+                            "failed to initialize RustyPipe client with botguard, using default client"
+                        );
+                        RustyPipeYtmProvider::new()
+                    }
+                }
+            }
+        },
+    );
+    let provider: Arc<dyn YtmProvider> = Arc::clone(&provider_impl) as Arc<dyn YtmProvider>;
+
+    let botguard_status = Arc::new(RwLock::new(BotguardStatus::Checking));
+    let probe_provider = Arc::clone(&provider_impl);
+    let probe_status = Arc::clone(&botguard_status);
+    let probe_bus = bus.clone();
+    handle.spawn(async move {
+        let status = match probe_provider.probe_botguard().await {
+            Some(ver) => {
+                info!(version = %ver, "rustypipe-botguard sidecar detected");
+                BotguardStatus::Active(ver)
+            }
+            None => {
+                warn!("rustypipe-botguard sidecar not found; playback will use unauthenticated fallback");
+                BotguardStatus::NotFound
+            }
+        };
+        {
+            let mut guard = probe_status.write().unwrap_or_else(|e| e.into_inner());
+            *guard = status.clone();
         }
-    };
-    let provider: Arc<dyn YtmProvider> = Arc::new(provider_impl);
+        probe_bus.publish_event(AppEvent::BotguardStatusChanged(status));
+    });
     let ytm_actions: Arc<dyn YtmActions> = Arc::new(InnerTubeActionsClient::new(
         YtmAuthManager::new(secrets.clone(), http_client.clone()),
         http_client.clone(),
@@ -144,6 +193,7 @@ pub fn bootstrap_production(bus: &EventBus, handle: &Handle) -> anyhow::Result<A
             http_client,
             audio,
         },
+        botguard_status,
     })
 }
 
@@ -1113,7 +1163,18 @@ impl AppController {
             AudioEngineEvent::Error(msg) => {
                 self.pending_load_track = None;
                 self.active_loaded_track = None;
-                self.report_error(msg);
+                let lower = msg.to_ascii_lowercase();
+                let is_403 = lower.contains("http 403") || lower.contains("403 forbidden");
+                let final_msg = if is_403 && !self.deps.provider.is_botguard_active() {
+                    debug!(
+                        raw_error = %msg,
+                        "enriching HTTP 403 playback error with BotGuard hint"
+                    );
+                    "YouTube blocked the stream (HTTP 403). Place rustypipe-botguard next to pear-app or in PATH to enable PO Tokens.".to_owned()
+                } else {
+                    msg
+                };
+                self.report_error(final_msg);
             }
             AudioEngineEvent::CrossfadePrepareNext { remaining_ms } => {
                 debug!(remaining_ms, "crossfade prepare-next signal received");
@@ -1424,6 +1485,7 @@ mod tests {
         radio_tracks: Vec<Track>,
         resolve_calls: Arc<AtomicUsize>,
         resolve_delay: Option<Duration>,
+        botguard_active: bool,
     }
 
     impl YtmProvider for StubYtmProvider {
@@ -1499,6 +1561,9 @@ mod tests {
                 Err(YtmError::NoAudioStream)
             })
         }
+        fn is_botguard_active(&self) -> bool {
+            self.botguard_active
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1527,6 +1592,7 @@ mod tests {
                 radio_tracks,
                 resolve_calls,
                 resolve_delay,
+                botguard_active: false,
             }),
             ytm_actions,
             db: db.clone(),
@@ -2209,6 +2275,73 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn controller_enriches_http_403_only_when_botguard_inactive() -> anyhow::Result<()> {
+        let root_inactive = temp_test_dir("http-403-inactive");
+        let (bus_inactive, _cmd_rx_a) = EventBus::new();
+        let events_inactive = bus_inactive.subscribe_events();
+        let handle = Handle::current();
+        let (deps_inactive, _db_a, _store_a) =
+            make_test_deps(&bus_inactive, &handle, &root_inactive, Vec::new())?;
+        let (tx_a, _rx_a) = flume::unbounded();
+        let mut ctrl_inactive = AppController::new(
+            handle.clone(),
+            bus_inactive,
+            AppConfig::default(),
+            deps_inactive,
+            tx_a,
+        );
+
+        let raw_403 = "network error: HTTP 403 Forbidden from googlevideo".to_owned();
+        ctrl_inactive.handle_audio_event(AudioEngineEvent::Error(raw_403.clone()));
+
+        let mut inactive_toasts = Vec::new();
+        while let Ok(ev) = events_inactive.try_recv() {
+            if let AppEvent::Toast { level, message } = ev {
+                inactive_toasts.push((level, message));
+            }
+        }
+        assert_eq!(inactive_toasts.len(), 1);
+        assert_eq!(inactive_toasts[0].0, ToastLevel::Error);
+        assert_eq!(
+            inactive_toasts[0].1,
+            "YouTube blocked the stream (HTTP 403). Place rustypipe-botguard next to pear-app or in PATH to enable PO Tokens."
+        );
+        ctrl_inactive.deps.audio.shutdown();
+        let _ = std::fs::remove_dir_all(&root_inactive);
+
+        let root_active = temp_test_dir("http-403-active");
+        let (bus_active, _cmd_rx_b) = EventBus::new();
+        let events_active = bus_active.subscribe_events();
+        let (mut deps_active, _db_b, _store_b) =
+            make_test_deps(&bus_active, &handle, &root_active, Vec::new())?;
+        deps_active.provider = Arc::new(StubYtmProvider {
+            radio_tracks: Vec::new(),
+            resolve_calls: Arc::new(AtomicUsize::new(0)),
+            resolve_delay: None,
+            botguard_active: true,
+        });
+        let (tx_b, _rx_b) = flume::unbounded();
+        let mut ctrl_active =
+            AppController::new(handle, bus_active, AppConfig::default(), deps_active, tx_b);
+
+        ctrl_active.handle_audio_event(AudioEngineEvent::Error(raw_403.clone()));
+
+        let mut active_toasts = Vec::new();
+        while let Ok(ev) = events_active.try_recv() {
+            if let AppEvent::Toast { level, message } = ev {
+                active_toasts.push((level, message));
+            }
+        }
+        assert_eq!(active_toasts.len(), 1);
+        assert_eq!(active_toasts[0].0, ToastLevel::Error);
+        assert_eq!(active_toasts[0].1, raw_403);
+        ctrl_active.deps.audio.shutdown();
+        let _ = std::fs::remove_dir_all(&root_active);
+
         Ok(())
     }
 }

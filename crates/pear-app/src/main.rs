@@ -73,6 +73,7 @@ fn main() -> anyhow::Result<()> {
     let (bus, cmd_rx) = EventBus::new();
     let bootstrap = controller::bootstrap_production(&bus, runtime.handle())?;
     let config = bootstrap.config;
+    let botguard_status = bootstrap.botguard_status;
     let dsp_tx = bootstrap.deps.audio.dsp_sender();
     let spectrum_analyzer = std::sync::Arc::new(std::sync::Mutex::new(
         bootstrap.deps.audio.take_spectrum_analyzer(),
@@ -118,6 +119,7 @@ fn main() -> anyhow::Result<()> {
                 .lock()
                 .ok()
                 .and_then(|mut g| g.take());
+            let app_botguard_status = Arc::clone(&botguard_status);
             if let Err(err) = gpui_kit::open_window(options, cx, move |window, cx| {
                 cx.new(|cx| {
                     AppShell::new(
@@ -127,6 +129,7 @@ fn main() -> anyhow::Result<()> {
                         app_secrets,
                         Some(app_dsp_tx),
                         app_analyzer,
+                        app_botguard_status,
                         window,
                         cx,
                     )

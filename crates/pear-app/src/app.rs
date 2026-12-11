@@ -2,6 +2,7 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::{Arc, RwLock};
 
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -13,9 +14,9 @@ use gpui_kit::{
     Styled as _, Subscription, TestSupportExt as _, Window, actions, div, px,
 };
 use pear_core::{
-    Album, AlbumId, AppCommand, AppConfig, AppEvent, Artist, ArtistId, BrowseItem, BrowseSection,
-    EventBus, PlayerSnapshot, Playlist, PlaylistId, PlaylistSummary, QueueEntry, SearchFilter,
-    SearchResults, ThemeMode, ToastLevel, Track,
+    Album, AlbumId, AppCommand, AppConfig, AppEvent, Artist, ArtistId, BotguardStatus, BrowseItem,
+    BrowseSection, EventBus, PlayerSnapshot, Playlist, PlaylistId, PlaylistSummary, QueueEntry,
+    SearchFilter, SearchResults, ThemeMode, ToastLevel, Track,
 };
 use pear_plugins::{
     PluginContext, PluginManager, SettingKind, SharedLyricsStore, new_shared_lyrics_store,
@@ -159,6 +160,7 @@ pub struct AppShell {
     pub plugin_secret_configured: HashMap<(String, String), bool>,
     pub(crate) secrets: SecretVault,
     pub audio_devices: Vec<pear_audio::AudioOutputDevice>,
+    pub botguard_status: BotguardStatus,
     pub active_toast: Option<(u64, ToastLevel, String)>,
     toast_seq: u64,
     pub(crate) os_integration: OsIntegration,
@@ -180,6 +182,7 @@ impl AppShell {
         secrets: SecretVault,
         dsp_tx: Option<flume::Sender<pear_audio::DspCommand>>,
         spectrum_analyzer: Option<pear_audio::SpectrumAnalyzer>,
+        botguard_status: Arc<RwLock<BotguardStatus>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -190,6 +193,7 @@ impl AppShell {
             secrets,
             dsp_tx,
             spectrum_analyzer,
+            botguard_status,
             true,
             true,
             window,
@@ -214,6 +218,7 @@ impl AppShell {
             SecretVault::in_memory(),
             dsp_tx,
             spectrum_analyzer,
+            Arc::new(RwLock::new(BotguardStatus::NotFound)),
             false,
             false,
             window,
@@ -229,6 +234,7 @@ impl AppShell {
         secrets: SecretVault,
         dsp_tx: Option<flume::Sender<pear_audio::DspCommand>>,
         spectrum_analyzer: Option<pear_audio::SpectrumAnalyzer>,
+        botguard_status: Arc<RwLock<BotguardStatus>>,
         enable_os: bool,
         autoload_home: bool,
         window: &mut Window,
@@ -236,6 +242,10 @@ impl AppShell {
     ) -> Self {
         let compact_sidebar = config.theme.compact_sidebar;
         let event_rx = bus.subscribe_events();
+        let initial_botguard_status = botguard_status
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
 
         // Non-blocking event subscriber from the background Tokio runtime on the GPUI foreground thread.
         cx.spawn(async move |this, cx| {
@@ -391,6 +401,7 @@ impl AppShell {
             plugin_secret_configured: HashMap::new(),
             secrets,
             audio_devices: Vec::new(),
+            botguard_status: initial_botguard_status,
             active_toast: None,
             toast_seq: 0,
             os_integration,
@@ -1459,6 +1470,9 @@ impl AppShell {
                     });
                 })
                 .detach();
+            }
+            AppEvent::BotguardStatusChanged(status) => {
+                self.botguard_status = status;
             }
         }
         should_notify

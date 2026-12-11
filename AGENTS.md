@@ -32,7 +32,7 @@ This file defines the technical constraints, verified API patterns, pair-develop
 
 5. InnerTube and secrets (`pear-ytm`, `pear-storage`):
    - Selected client: Option A, `rustypipe` (`0.11`) plus a thin authenticated mutations module (`like/dislike`, `edit_playlist`), isolated behind the `YtmProvider` trait (returning only `pear-core` types).
-   - No external subprocesses (`yt-dlp`, Python, Node.js).
+   - No external subprocesses (`yt-dlp`, Python, Node.js), except the optional native Rust sidecar `rustypipe-botguard` for YouTube BotGuard PO token generation.
    - Store tokens and cookies exclusively in the system keyring (`keyring` on Windows/macOS, `oo7` on Linux).
 
 ## 2. Pair-development workflow and `.patch` format
