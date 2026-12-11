@@ -495,6 +495,7 @@ async fn run_sabr_fetch_loop(
     let mut current_url = params.abr_url.clone();
     let mut playback_cookie: Vec<u8> = Vec::new();
     let mut buffered_segments: BTreeMap<u64, SegmentTiming> = BTreeMap::new();
+    let mut init_received = false;
     let mut end_segment_number: Option<u64> = None;
     let mut redirects_used: usize = 0;
     let mut empty_responses: usize = 0;
@@ -512,6 +513,7 @@ async fn run_sabr_fetch_loop(
             po_token.as_deref(),
             &playback_cookie,
             buffered_range.as_ref(),
+            init_received,
         );
         let request_url = append_request_number(&current_url, request_num);
         let user_agent = effective_stream_user_agent(&current_url, &config.user_agent);
@@ -639,6 +641,7 @@ async fn run_sabr_fetch_loop(
         };
 
         let parsed = parse_ump_response(&body_bytes);
+        let ump_part_ids = parsed.ump_part_ids;
 
         if let Some(protection_status) = parsed.stream_protection_status
             && protection_status == 3
@@ -651,6 +654,14 @@ async fn run_sabr_fetch_loop(
             let mut state = shared.lock();
             state.last_expired_status = Some(403);
             state.fatal_error = Some(SabrFatalError::Expired(403));
+            debug!(
+                track_id = %track_id,
+                request_num,
+                body_len = body_bytes.len(),
+                ?ump_part_ids,
+                media_bytes = 0usize,
+                "processed SABR UMP response"
+            );
             break;
         }
 
@@ -660,6 +671,14 @@ async fn run_sabr_fetch_loop(
                 "SABR server error (type={}, code={})",
                 sabr_err.error_type, sabr_err.code
             )));
+            debug!(
+                track_id = %track_id,
+                request_num,
+                body_len = body_bytes.len(),
+                ?ump_part_ids,
+                media_bytes = 0usize,
+                "processed SABR UMP response"
+            );
             break;
         }
 
@@ -708,6 +727,14 @@ async fn run_sabr_fetch_loop(
             }
             debug!(
                 track_id = %track_id,
+                request_num,
+                body_len = body_bytes.len(),
+                ?ump_part_ids,
+                media_bytes = 0usize,
+                "processed SABR UMP response"
+            );
+            debug!(
+                track_id = %track_id,
                 redirects_used,
                 "following SABR redirect URL"
             );
@@ -715,7 +742,7 @@ async fn run_sabr_fetch_loop(
             continue;
         }
 
-        let mut received_media_bytes = false;
+        let mut response_media_bytes: usize = 0;
         let mut hit_fatal_or_cap = false;
 
         for seg in parsed.segments {
@@ -752,16 +779,19 @@ async fn run_sabr_fetch_loop(
                 {
                     state.declared_len = Some(cl);
                 }
+                let seg_len = seg.data.len();
                 let offset = match seg.header.start_range {
                     Some(r) if seg.header.is_init_seg || r > 0 || seg.header.sequence_number == 0 => r,
                     _ => state.received_end,
                 };
                 state.insert_chunk(offset, seg.data);
+                response_media_bytes = response_media_bytes.saturating_add(seg_len);
             }
             shared.ready_cv.notify_all();
-            received_media_bytes = true;
 
-            if !seg.header.is_init_seg && seg.header.sequence_number > 0 {
+            if seg.header.is_init_seg {
+                init_received = true;
+            } else if seg.header.sequence_number > 0 {
                 buffered_segments
                     .entry(seg.header.sequence_number)
                     .or_insert(SegmentTiming {
@@ -771,6 +801,15 @@ async fn run_sabr_fetch_loop(
                     });
             }
         }
+
+        debug!(
+            track_id = %track_id,
+            request_num,
+            body_len = body_bytes.len(),
+            ?ump_part_ids,
+            media_bytes = response_media_bytes,
+            "processed SABR UMP response"
+        );
 
         if hit_fatal_or_cap {
             break;
@@ -803,7 +842,7 @@ async fn run_sabr_fetch_loop(
             break;
         }
 
-        if received_media_bytes {
+        if response_media_bytes > 0 {
             empty_responses = 0;
         } else {
             empty_responses = empty_responses.saturating_add(1);
@@ -978,6 +1017,7 @@ struct CompletedMediaSegment {
 
 #[derive(Debug, Default)]
 struct ParsedUmpResponse {
+    ump_part_ids: Vec<u32>,
     segments: Vec<CompletedMediaSegment>,
     next_request_policy: Option<NextRequestPolicy>,
     format_init_metadata: Vec<FormatInitializationMetadata>,
@@ -1006,6 +1046,7 @@ fn parse_ump_response(buf: &[u8]) -> ParsedUmpResponse {
             break;
         };
         offset = part_end;
+        parsed.ump_part_ids.push(part_type);
 
         match part_type {
             UMP_PART_MEDIA_HEADER => {
@@ -1135,6 +1176,7 @@ fn encode_abr_request(
     po_token: Option<&[u8]>,
     playback_cookie: &[u8],
     buffered_range: Option<&BufferedRangeProto>,
+    init_received: bool,
 ) -> Vec<u8> {
     let mut req = Vec::new();
 
@@ -1147,9 +1189,12 @@ fn encode_abr_request(
     pb_write_varint_field(&mut client_abr_state, 46, 0);
     pb_write_bytes_field(&mut req, 1, &client_abr_state);
 
-    // Field 2: selected_format_ids
     let format_id = encode_format_id(params);
-    pb_write_bytes_field(&mut req, 2, &format_id);
+
+    // Field 2: initialization_format_ids (only after init segment has been received)
+    if init_received {
+        pb_write_bytes_field(&mut req, 2, &format_id);
+    }
 
     // Field 3: buffered_ranges
     if let Some(br) = buffered_range
@@ -1174,6 +1219,9 @@ fn encode_abr_request(
     if !ustreamer_config.is_empty() {
         pb_write_bytes_field(&mut req, 5, ustreamer_config);
     }
+
+    // Field 16: selected_audio_format_ids / preferred_audio_format_ids
+    pb_write_bytes_field(&mut req, 16, &format_id);
 
     // Field 19: StreamerContext
     let mut client_info = Vec::new();
@@ -1636,61 +1684,89 @@ mod tests {
                 timescale: 48_000,
             }),
         };
-        let encoded = encode_abr_request(
+        let parse_fields = |encoded: &[u8]| {
+            let mut offset = 0usize;
+            let mut saw_abr_state = false;
+            let mut saw_init_format_id = false;
+            let mut saw_audio_format_id = false;
+            let mut saw_buffered = false;
+            let mut saw_ustreamer = false;
+            let mut saw_streamer_ctx = false;
+
+            while offset < encoded.len() {
+                let Some(tag) = pb_read_varint(encoded, &mut offset) else {
+                    break;
+                };
+                let field = (tag >> 3) as u32;
+                let wire = (tag & 0x07) as u8;
+                assert_eq!(wire, 2);
+                let Some(raw) = pb_read_bytes(encoded, &mut offset) else {
+                    break;
+                };
+                match field {
+                    1 => {
+                        saw_abr_state = true;
+                        assert!(!raw.is_empty());
+                    }
+                    2 => {
+                        saw_init_format_id = true;
+                        assert_eq!(decode_format_id_itag(raw), 251);
+                    }
+                    3 => {
+                        saw_buffered = true;
+                        assert!(!raw.is_empty());
+                    }
+                    5 => {
+                        saw_ustreamer = true;
+                        assert_eq!(raw, &[1, 2, 3]);
+                    }
+                    16 => {
+                        saw_audio_format_id = true;
+                        assert_eq!(decode_format_id_itag(raw), 251);
+                    }
+                    19 => {
+                        saw_streamer_ctx = true;
+                        assert!(!raw.is_empty());
+                    }
+                    _ => {}
+                }
+            }
+            (
+                saw_abr_state,
+                saw_init_format_id,
+                saw_audio_format_id,
+                saw_buffered,
+                saw_ustreamer,
+                saw_streamer_ctx,
+            )
+        };
+
+        // Before init segment: field 16 carries the audio FormatId and field 2 is omitted.
+        let initial = encode_abr_request(&params, &[1, 2, 3], Some(&[4, 5, 6]), &[], None, false);
+        let (abr, init_fmt, audio_fmt, buf, ustr, ctx) = parse_fields(&initial);
+        assert!(abr);
+        assert!(!init_fmt);
+        assert!(audio_fmt);
+        assert!(!buf);
+        assert!(ustr);
+        assert!(ctx);
+
+        // After init segment: both field 16 and field 2 carry the audio FormatId.
+        let follow_up = encode_abr_request(
             &params,
             &[1, 2, 3],
             Some(&[4, 5, 6]),
             &[9, 8, 7],
             Some(&buffered),
+            true,
         );
-
-        let mut offset = 0usize;
-        let mut saw_abr_state = false;
-        let mut saw_format_id = false;
-        let mut saw_buffered = false;
-        let mut saw_ustreamer = false;
-        let mut saw_streamer_ctx = false;
-
-        while offset < encoded.len() {
-            let Some(tag) = pb_read_varint(&encoded, &mut offset) else {
-                break;
-            };
-            let field = (tag >> 3) as u32;
-            let wire = (tag & 0x07) as u8;
-            assert_eq!(wire, 2);
-            let Some(raw) = pb_read_bytes(&encoded, &mut offset) else {
-                break;
-            };
-            match field {
-                1 => {
-                    saw_abr_state = true;
-                    assert!(!raw.is_empty());
-                }
-                2 => {
-                    saw_format_id = true;
-                    assert_eq!(decode_format_id_itag(raw), 251);
-                }
-                3 => {
-                    saw_buffered = true;
-                    assert!(!raw.is_empty());
-                }
-                5 => {
-                    saw_ustreamer = true;
-                    assert_eq!(raw, &[1, 2, 3]);
-                }
-                19 => {
-                    saw_streamer_ctx = true;
-                    assert!(!raw.is_empty());
-                }
-                _ => {}
-            }
-        }
-
-        assert!(saw_abr_state);
-        assert!(saw_format_id);
-        assert!(saw_buffered);
-        assert!(saw_ustreamer);
-        assert!(saw_streamer_ctx);
+        let (abr, init_fmt, audio_fmt, buf, ustr, ctx) = parse_fields(&follow_up);
+        assert!(abr);
+        assert!(init_fmt);
+        assert!(audio_fmt);
+        assert!(buf);
+        assert!(ustr);
+        assert!(ctx);
     }
 
     #[test]
