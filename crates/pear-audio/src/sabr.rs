@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -33,7 +33,9 @@ const UMP_PART_NEXT_REQUEST_POLICY: u32 = 35;
 const UMP_PART_FORMAT_INIT_METADATA: u32 = 42;
 const UMP_PART_SABR_REDIRECT: u32 = 43;
 const UMP_PART_SABR_ERROR: u32 = 44;
+const UMP_PART_SABR_CONTEXT_UPDATE: u32 = 57;
 const UMP_PART_STREAM_PROTECTION_STATUS: u32 = 58;
+const UMP_PART_SABR_CONTEXT_SENDING_POLICY: u32 = 59;
 
 const DEFAULT_BANDWIDTH_ESTIMATE: u64 = 20_000_000;
 const ENABLED_TRACK_TYPES_AUDIO_ONLY: u64 = 1;
@@ -494,6 +496,8 @@ async fn run_sabr_fetch_loop(
 ) {
     let mut current_url = params.abr_url.clone();
     let mut playback_cookie: Vec<u8> = Vec::new();
+    let mut sabr_contexts: BTreeMap<i32, Vec<u8>> = BTreeMap::new();
+    let mut active_sabr_context_types: BTreeSet<i32> = BTreeSet::new();
     let mut buffered_segments: BTreeMap<u64, SegmentTiming> = BTreeMap::new();
     let mut init_received = false;
     let mut end_segment_number: Option<u64> = None;
@@ -512,6 +516,8 @@ async fn run_sabr_fetch_loop(
             &ustreamer_config,
             po_token.as_deref(),
             &playback_cookie,
+            &sabr_contexts,
+            &active_sabr_context_types,
             buffered_range.as_ref(),
             init_received,
         );
@@ -708,6 +714,48 @@ async fn run_sabr_fetch_loop(
             }
         }
 
+        let mut updated_sabr_contexts = false;
+        for update in parsed.sabr_context_updates {
+            debug!(
+                track_id = %track_id,
+                context_type = update.context_type,
+                scope = update.scope,
+                value_len = update.value.len(),
+                send_by_default = update.send_by_default,
+                write_policy = update.write_policy,
+                "received SABR_CONTEXT_UPDATE"
+            );
+            if !update.value.is_empty()
+                && (update.write_policy != 2 || !sabr_contexts.contains_key(&update.context_type))
+            {
+                sabr_contexts.insert(update.context_type, update.value);
+                updated_sabr_contexts = true;
+            }
+            if update.send_by_default && active_sabr_context_types.insert(update.context_type) {
+                updated_sabr_contexts = true;
+            }
+        }
+        for policy in parsed.sabr_context_sending_policies {
+            for t in policy.start_policy {
+                if active_sabr_context_types.insert(t) {
+                    updated_sabr_contexts = true;
+                }
+            }
+            for t in policy.stop_policy {
+                if active_sabr_context_types.remove(&t) {
+                    updated_sabr_contexts = true;
+                }
+            }
+            for t in policy.discard_policy {
+                if active_sabr_context_types.remove(&t) {
+                    updated_sabr_contexts = true;
+                }
+                if sabr_contexts.remove(&t).is_some() {
+                    updated_sabr_contexts = true;
+                }
+            }
+        }
+
         if let Some(redirect) = parsed.sabr_redirect {
             let trimmed = redirect.url.trim();
             if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
@@ -844,7 +892,7 @@ async fn run_sabr_fetch_loop(
 
         if response_media_bytes > 0 {
             empty_responses = 0;
-        } else {
+        } else if !updated_sabr_contexts {
             empty_responses = empty_responses.saturating_add(1);
             if empty_responses >= MAX_EMPTY_RESPONSES {
                 debug!(
@@ -1003,6 +1051,22 @@ struct SabrError {
     code: i32,
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct SabrContextUpdate {
+    context_type: i32,
+    scope: i32,
+    value: Vec<u8>,
+    send_by_default: bool,
+    write_policy: i32,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct SabrContextSendingPolicy {
+    start_policy: Vec<i32>,
+    stop_policy: Vec<i32>,
+    discard_policy: Vec<i32>,
+}
+
 #[derive(Debug)]
 struct ActiveSegment {
     header: MediaHeader,
@@ -1023,6 +1087,8 @@ struct ParsedUmpResponse {
     format_init_metadata: Vec<FormatInitializationMetadata>,
     sabr_redirect: Option<SabrRedirect>,
     sabr_error: Option<SabrError>,
+    sabr_context_updates: Vec<SabrContextUpdate>,
+    sabr_context_sending_policies: Vec<SabrContextSendingPolicy>,
     stream_protection_status: Option<i32>,
 }
 
@@ -1093,8 +1159,18 @@ fn parse_ump_response(buf: &[u8]) -> ParsedUmpResponse {
             UMP_PART_SABR_ERROR => {
                 parsed.sabr_error = Some(decode_sabr_error(payload));
             }
+            UMP_PART_SABR_CONTEXT_UPDATE => {
+                parsed
+                    .sabr_context_updates
+                    .push(decode_sabr_context_update(payload));
+            }
             UMP_PART_STREAM_PROTECTION_STATUS => {
                 parsed.stream_protection_status = Some(decode_stream_protection_status(payload));
+            }
+            UMP_PART_SABR_CONTEXT_SENDING_POLICY => {
+                parsed
+                    .sabr_context_sending_policies
+                    .push(decode_sabr_context_sending_policy(payload));
             }
             _ => {}
         }
@@ -1170,11 +1246,14 @@ fn encode_time_range(tr: TimeRange) -> Vec<u8> {
     buf
 }
 
+#[allow(clippy::too_many_arguments)]
 fn encode_abr_request(
     params: &SabrStreamParams,
     ustreamer_config: &[u8],
     po_token: Option<&[u8]>,
     playback_cookie: &[u8],
+    sabr_contexts: &BTreeMap<i32, Vec<u8>>,
+    active_sabr_context_types: &BTreeSet<i32>,
     buffered_range: Option<&BufferedRangeProto>,
     init_received: bool,
 ) -> Vec<u8> {
@@ -1238,6 +1317,14 @@ fn encode_abr_request(
     }
     if !playback_cookie.is_empty() {
         pb_write_bytes_field(&mut streamer_context, 3, playback_cookie);
+    }
+    for &context_type in active_sabr_context_types {
+        if let Some(value) = sabr_contexts.get(&context_type) {
+            let mut ctx_buf = Vec::new();
+            pb_write_varint_field(&mut ctx_buf, 1, context_type as u64);
+            pb_write_bytes_field(&mut ctx_buf, 2, value);
+            pb_write_bytes_field(&mut streamer_context, 5, &ctx_buf);
+        }
     }
     pb_write_bytes_field(&mut req, 19, &streamer_context);
 
@@ -1563,6 +1650,111 @@ fn decode_sabr_error(buf: &[u8]) -> SabrError {
     err
 }
 
+fn pb_read_packed_i32s(buf: &[u8], out: &mut Vec<i32>) {
+    let mut offset = 0usize;
+    while offset < buf.len() {
+        let Some(v) = pb_read_varint(buf, &mut offset) else {
+            break;
+        };
+        out.push(v as i32);
+    }
+}
+
+fn decode_sabr_context_update(buf: &[u8]) -> SabrContextUpdate {
+    let mut update = SabrContextUpdate::default();
+    let mut offset = 0usize;
+    while offset < buf.len() {
+        let Some(tag) = pb_read_varint(buf, &mut offset) else {
+            break;
+        };
+        let field = (tag >> 3) as u32;
+        let wire = (tag & 0x07) as u8;
+        match (field, wire) {
+            (1, 0) => {
+                if let Some(v) = pb_read_varint(buf, &mut offset) {
+                    update.context_type = v as i32;
+                }
+            }
+            (2, 0) => {
+                if let Some(v) = pb_read_varint(buf, &mut offset) {
+                    update.scope = v as i32;
+                }
+            }
+            (3, 2) => {
+                if let Some(raw) = pb_read_bytes(buf, &mut offset) {
+                    update.value = raw.to_vec();
+                }
+            }
+            (4, 0) => {
+                if let Some(v) = pb_read_varint(buf, &mut offset) {
+                    update.send_by_default = v != 0;
+                }
+            }
+            (5, 0) => {
+                if let Some(v) = pb_read_varint(buf, &mut offset) {
+                    update.write_policy = v as i32;
+                }
+            }
+            _ => {
+                if pb_skip_field(buf, &mut offset, wire).is_none() {
+                    break;
+                }
+            }
+        }
+    }
+    update
+}
+
+fn decode_sabr_context_sending_policy(buf: &[u8]) -> SabrContextSendingPolicy {
+    let mut policy = SabrContextSendingPolicy::default();
+    let mut offset = 0usize;
+    while offset < buf.len() {
+        let Some(tag) = pb_read_varint(buf, &mut offset) else {
+            break;
+        };
+        let field = (tag >> 3) as u32;
+        let wire = (tag & 0x07) as u8;
+        match (field, wire) {
+            (1, 0) => {
+                if let Some(v) = pb_read_varint(buf, &mut offset) {
+                    policy.start_policy.push(v as i32);
+                }
+            }
+            (1, 2) => {
+                if let Some(raw) = pb_read_bytes(buf, &mut offset) {
+                    pb_read_packed_i32s(raw, &mut policy.start_policy);
+                }
+            }
+            (2, 0) => {
+                if let Some(v) = pb_read_varint(buf, &mut offset) {
+                    policy.stop_policy.push(v as i32);
+                }
+            }
+            (2, 2) => {
+                if let Some(raw) = pb_read_bytes(buf, &mut offset) {
+                    pb_read_packed_i32s(raw, &mut policy.stop_policy);
+                }
+            }
+            (3, 0) => {
+                if let Some(v) = pb_read_varint(buf, &mut offset) {
+                    policy.discard_policy.push(v as i32);
+                }
+            }
+            (3, 2) => {
+                if let Some(raw) = pb_read_bytes(buf, &mut offset) {
+                    pb_read_packed_i32s(raw, &mut policy.discard_policy);
+                }
+            }
+            _ => {
+                if pb_skip_field(buf, &mut offset, wire).is_none() {
+                    break;
+                }
+            }
+        }
+    }
+    policy
+}
+
 fn decode_stream_protection_status(buf: &[u8]) -> i32 {
     let mut status = 0i32;
     let mut offset = 0usize;
@@ -1741,8 +1933,20 @@ mod tests {
             )
         };
 
+        let empty_contexts = BTreeMap::new();
+        let empty_active = BTreeSet::new();
+
         // Before init segment: field 16 carries the audio FormatId and field 2 is omitted.
-        let initial = encode_abr_request(&params, &[1, 2, 3], Some(&[4, 5, 6]), &[], None, false);
+        let initial = encode_abr_request(
+            &params,
+            &[1, 2, 3],
+            Some(&[4, 5, 6]),
+            &[],
+            &empty_contexts,
+            &empty_active,
+            None,
+            false,
+        );
         let (abr, init_fmt, audio_fmt, buf, ustr, ctx) = parse_fields(&initial);
         assert!(abr);
         assert!(!init_fmt);
@@ -1757,6 +1961,8 @@ mod tests {
             &[1, 2, 3],
             Some(&[4, 5, 6]),
             &[9, 8, 7],
+            &empty_contexts,
+            &empty_active,
             Some(&buffered),
             true,
         );
@@ -2068,5 +2274,192 @@ mod tests {
         stop.store(true, Ordering::Release);
         let _ = srv.join();
         Ok(())
+    }
+
+    #[test]
+    fn sabr_context_update_and_sending_policy_roundtrip() {
+        let mut ump = Vec::new();
+
+        // Part 57: SabrContextUpdate (type=2, send_by_default=false, write_policy=1 OVERWRITE)
+        let mut upd1 = Vec::new();
+        pb_write_varint_field(&mut upd1, 1, 2);
+        pb_write_varint_field(&mut upd1, 2, 1);
+        pb_write_bytes_field(&mut upd1, 3, b"ctx-alpha");
+        pb_write_varint_field(&mut upd1, 4, 0);
+        pb_write_varint_field(&mut upd1, 5, 1);
+        write_ump_part(&mut ump, UMP_PART_SABR_CONTEXT_UPDATE, &upd1);
+
+        // Part 57: SabrContextUpdate (type=5, send_by_default=true, write_policy=1 OVERWRITE)
+        let mut upd2 = Vec::new();
+        pb_write_varint_field(&mut upd2, 1, 5);
+        pb_write_varint_field(&mut upd2, 2, 2);
+        pb_write_bytes_field(&mut upd2, 3, b"ctx-beta");
+        pb_write_varint_field(&mut upd2, 4, 1);
+        pb_write_varint_field(&mut upd2, 5, 1);
+        write_ump_part(&mut ump, UMP_PART_SABR_CONTEXT_UPDATE, &upd2);
+
+        // Part 57: SabrContextUpdate (type=5, write_policy=2 KEEP_EXISTING must not overwrite)
+        let mut upd3 = Vec::new();
+        pb_write_varint_field(&mut upd3, 1, 5);
+        pb_write_varint_field(&mut upd3, 2, 2);
+        pb_write_bytes_field(&mut upd3, 3, b"ignored-overwrite");
+        pb_write_varint_field(&mut upd3, 4, 0);
+        pb_write_varint_field(&mut upd3, 5, 2);
+        write_ump_part(&mut ump, UMP_PART_SABR_CONTEXT_UPDATE, &upd3);
+
+        // Part 59: SabrContextSendingPolicy (unpacked start_policy=[2], packed stop_policy=[9, 10], packed discard_policy=[7])
+        let mut pol = Vec::new();
+        pb_write_varint_field(&mut pol, 1, 2);
+        let mut packed_stop = Vec::new();
+        pb_write_varint(&mut packed_stop, 9);
+        pb_write_varint(&mut packed_stop, 10);
+        pb_write_bytes_field(&mut pol, 2, &packed_stop);
+        let mut packed_discard = Vec::new();
+        pb_write_varint(&mut packed_discard, 7);
+        pb_write_bytes_field(&mut pol, 3, &packed_discard);
+        write_ump_part(&mut ump, UMP_PART_SABR_CONTEXT_SENDING_POLICY, &pol);
+
+        let parsed = parse_ump_response(&ump);
+        assert_eq!(parsed.ump_part_ids, vec![57, 57, 57, 59]);
+        assert_eq!(parsed.sabr_context_updates.len(), 3);
+        assert_eq!(parsed.sabr_context_sending_policies.len(), 1);
+        assert_eq!(parsed.sabr_context_sending_policies[0].start_policy, vec![2]);
+        assert_eq!(
+            parsed.sabr_context_sending_policies[0].stop_policy,
+            vec![9, 10]
+        );
+        assert_eq!(
+            parsed.sabr_context_sending_policies[0].discard_policy,
+            vec![7]
+        );
+
+        let mut sabr_contexts: BTreeMap<i32, Vec<u8>> = BTreeMap::new();
+        sabr_contexts.insert(7, b"stale".to_vec());
+        let mut active: BTreeSet<i32> = BTreeSet::from([7, 9]);
+
+        for update in parsed.sabr_context_updates {
+            if !update.value.is_empty()
+                && (update.write_policy != 2 || !sabr_contexts.contains_key(&update.context_type))
+            {
+                sabr_contexts.insert(update.context_type, update.value);
+            }
+            if update.send_by_default {
+                active.insert(update.context_type);
+            }
+        }
+        for policy in parsed.sabr_context_sending_policies {
+            for t in policy.start_policy {
+                active.insert(t);
+            }
+            for t in policy.stop_policy {
+                active.remove(&t);
+            }
+            for t in policy.discard_policy {
+                active.remove(&t);
+                sabr_contexts.remove(&t);
+            }
+        }
+
+        assert!(!sabr_contexts.contains_key(&7));
+        assert_eq!(sabr_contexts.get(&2).map(Vec::as_slice), Some(&b"ctx-alpha"[..]));
+        assert_eq!(sabr_contexts.get(&5).map(Vec::as_slice), Some(&b"ctx-beta"[..]));
+        assert_eq!(active, BTreeSet::from([2, 5]));
+
+        let params = SabrStreamParams {
+            abr_url: "https://example.invalid/videoplayback".to_owned(),
+            ustreamer_config: "AQID".to_owned(),
+            po_token: None,
+            itag: 251,
+            last_modified: 0,
+            xtags: None,
+            duration_ms: None,
+            client_name: 1,
+            client_version: "2.20261001.00.00".to_owned(),
+        };
+        let encoded = encode_abr_request(
+            &params,
+            &[1, 2, 3],
+            None,
+            &[],
+            &sabr_contexts,
+            &active,
+            None,
+            false,
+        );
+
+        // Extract field 19 (StreamerContext) and decode repeated field 5 (SabrContext)
+        let mut offset = 0usize;
+        let mut streamer_ctx_bytes: Option<&[u8]> = None;
+        while offset < encoded.len() {
+            let Some(tag) = pb_read_varint(&encoded, &mut offset) else {
+                break;
+            };
+            let field = (tag >> 3) as u32;
+            let wire = (tag & 0x07) as u8;
+            if wire == 2
+                && let Some(raw) = pb_read_bytes(&encoded, &mut offset)
+            {
+                if field == 19 {
+                    streamer_ctx_bytes = Some(raw);
+                }
+            } else if pb_skip_field(&encoded, &mut offset, wire).is_none() {
+                break;
+            }
+        }
+
+        let mut decoded_contexts: Vec<(i32, Vec<u8>)> = Vec::new();
+        if let Some(ctx_bytes) = streamer_ctx_bytes {
+            let mut c_off = 0usize;
+            while c_off < ctx_bytes.len() {
+                let Some(tag) = pb_read_varint(ctx_bytes, &mut c_off) else {
+                    break;
+                };
+                let field = (tag >> 3) as u32;
+                let wire = (tag & 0x07) as u8;
+                if field == 5
+                    && wire == 2
+                    && let Some(raw) = pb_read_bytes(ctx_bytes, &mut c_off)
+                {
+                    let mut sc_off = 0usize;
+                    let mut sc_type = 0i32;
+                    let mut sc_val = Vec::new();
+                    while sc_off < raw.len() {
+                        let Some(sc_tag) = pb_read_varint(raw, &mut sc_off) else {
+                            break;
+                        };
+                        let sc_field = (sc_tag >> 3) as u32;
+                        let sc_wire = (sc_tag & 0x07) as u8;
+                        match (sc_field, sc_wire) {
+                            (1, 0) => {
+                                if let Some(v) = pb_read_varint(raw, &mut sc_off) {
+                                    sc_type = v as i32;
+                                }
+                            }
+                            (2, 2) => {
+                                if let Some(v) = pb_read_bytes(raw, &mut sc_off) {
+                                    sc_val = v.to_vec();
+                                }
+                            }
+                            _ => {
+                                if pb_skip_field(raw, &mut sc_off, sc_wire).is_none() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    decoded_contexts.push((sc_type, sc_val));
+                } else if pb_skip_field(ctx_bytes, &mut c_off, wire).is_none() {
+                    break;
+                }
+            }
+        }
+
+        assert_eq!(
+            decoded_contexts,
+            vec![
+                (2, b"ctx-alpha".to_vec()),
+                (5, b"ctx-beta".to_vec()),
+            ]
+        );
     }
 }
