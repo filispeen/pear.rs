@@ -13,6 +13,7 @@ pear-audio.workspace = true
 pear-core.workspace = true
 pear-storage.workspace = true
 reqwest.workspace = true
+rusqlite.workspace = true
 rustypipe.workspace = true
 serde.workspace = true
 serde_json.workspace = true

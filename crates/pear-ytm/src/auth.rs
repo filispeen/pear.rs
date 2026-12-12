@@ -455,6 +455,29 @@ pub fn is_allowed_cookie_domain(domain: &str) -> bool {
         || domain.ends_with(".google.com")
 }
 
+/// Priority for deduplicating cookies with the same name:
+/// `music.youtube.com` (3) > `.youtube.com` (2) > other YouTube subdomains (1) > `.google.com` (0).
+#[must_use]
+pub(crate) fn cookie_domain_priority(domain: &str) -> u8 {
+    let normalized = domain.trim().to_ascii_lowercase();
+    if normalized == "music.youtube.com" || normalized == ".music.youtube.com" {
+        3
+    } else if normalized == "youtube.com" || normalized == ".youtube.com" {
+        2
+    } else if normalized.ends_with(".youtube.com") {
+        1
+    } else {
+        0
+    }
+}
+
+/// Returns `true` if `domain` is YouTube or a subdomain of YouTube.
+#[must_use]
+pub(crate) fn is_youtube_domain(domain: &str) -> bool {
+    let normalized = domain.trim().to_ascii_lowercase();
+    normalized == "youtube.com" || normalized.ends_with(".youtube.com")
+}
+
 /// Converts Netscape `cookies.txt` (filtering `.youtube.com` / `.google.com`) into a `Cookie` header.
 #[must_use]
 pub fn parse_netscape_cookies_txt(input: &str) -> String {

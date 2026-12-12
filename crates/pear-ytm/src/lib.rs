@@ -4,6 +4,7 @@ pub mod actions;
 pub mod auth;
 pub mod browser_auth;
 pub mod error;
+pub mod firefox_cookies;
 pub mod provider;
 pub mod rustypipe_client;
 pub mod stream_select;
@@ -20,6 +21,10 @@ pub use browser_auth::{
     sign_in_with_browser_config,
 };
 pub use error::{YtmError, YtmResult};
+pub use firefox_cookies::{
+    FirefoxCookiesError, FirefoxImportOutcome, FirefoxProfile, discover_firefox_profiles,
+    import_firefox_cookies, parse_profiles_ini, read_firefox_cookies_from_profile,
+};
 pub use provider::{LyricsResult, MoodCategory, YtmFuture, YtmProvider, YtmStreamUrlResolver};
 pub use rustypipe_client::{RustyPipeYtmProvider, resolve_botguard_bin_path};
 pub use stream_select::{

@@ -17,7 +17,7 @@ use tokio::sync::watch;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
-use crate::auth::{is_allowed_cookie_domain, sha1_digest};
+use crate::auth::{cookie_domain_priority, is_allowed_cookie_domain, is_youtube_domain, sha1_digest};
 
 /// Google sign-in URL that redirects straight into YouTube Music after login.
 pub const YTM_SIGN_IN_URL: &str = "https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fmusic.youtube.com%2F";
@@ -515,24 +515,6 @@ pub fn parse_devtools_active_port(content: &str) -> Result<(u16, String), Browse
         ));
     }
     Ok((port, path_line.to_owned()))
-}
-
-fn cookie_domain_priority(domain: &str) -> u8 {
-    let normalized = domain.trim().to_ascii_lowercase();
-    if normalized == "music.youtube.com" || normalized == ".music.youtube.com" {
-        3
-    } else if normalized == "youtube.com" || normalized == ".youtube.com" {
-        2
-    } else if normalized.ends_with(".youtube.com") {
-        1
-    } else {
-        0
-    }
-}
-
-fn is_youtube_domain(domain: &str) -> bool {
-    let normalized = domain.trim().to_ascii_lowercase();
-    normalized == "youtube.com" || normalized.ends_with(".youtube.com")
 }
 
 /// Filters, deduplicates, and formats CDP cookies into an HTTP `Cookie` header.
