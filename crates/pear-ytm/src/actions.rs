@@ -389,11 +389,14 @@ fn extract_tracks_recursive(value: &Value, default_like: LikeStatus, out: &mut V
     }
 }
 
-fn parse_responsive_track(item: &Value, default_like: LikeStatus) -> Option<Track> {
+pub(crate) fn parse_responsive_track(item: &Value, default_like: LikeStatus) -> Option<Track> {
     let video_id = item
         .pointer("/playlistItemData/videoId")
         .or_else(|| item.pointer("/overlay/musicItemThumbnailOverlayRenderer/content/musicPlayButtonRenderer/playNavigationEndpoint/watchEndpoint/videoId"))
-        .and_then(Value::as_str)?;
+        .or_else(|| item.pointer("/flexColumns/0/musicResponsiveListItemFlexColumnRenderer/text/runs/0/navigationEndpoint/watchEndpoint/videoId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())?;
 
     let columns = item.get("flexColumns").and_then(Value::as_array);
     let title = columns
@@ -459,16 +462,23 @@ fn extract_playlists_recursive(value: &Value, out: &mut Vec<PlaylistSummary>) {
     }
 }
 
-fn parse_two_row_playlist(item: &Value) -> Option<PlaylistSummary> {
+pub(crate) fn parse_two_row_playlist(item: &Value) -> Option<PlaylistSummary> {
     let browse_id = item
         .pointer("/navigationEndpoint/browseEndpoint/browseId")
-        .and_then(Value::as_str)?;
-    let title = item
-        .pointer("/title/runs/0/text")
-        .and_then(Value::as_str)?;
-    let subtitle = item
-        .pointer("/subtitle/runs/0/text")
         .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())?;
+    let title = extract_text_value(item.get("title")?)?;
+    let subtitle = extract_text_value(item.get("subtitle").unwrap_or(&Value::Null))
+        .map(|raw| {
+            raw.strip_prefix("Playlist • ")
+                .or_else(|| raw.strip_prefix("Playlist •"))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(raw.as_str())
+                .to_owned()
+        })
+        .filter(|s| s != "Playlist")
         .map(|s| ArtistRef::new(None::<ArtistId>, s));
     let thumbnails = item
         .pointer("/thumbnailRenderer/musicThumbnailRenderer/thumbnail/thumbnails")
@@ -477,7 +487,7 @@ fn parse_two_row_playlist(item: &Value) -> Option<PlaylistSummary> {
 
     Some(PlaylistSummary {
         id: PlaylistId::new(normalize_playlist_id(browse_id)),
-        title: title.to_owned(),
+        title,
         author: subtitle,
         track_count: None,
         thumbnails,
@@ -649,7 +659,7 @@ fn find_key_recursive<'a>(value: &'a Value, target: &str) -> Option<&'a Value> {
     }
 }
 
-fn extract_text_value(value: &Value) -> Option<String> {
+pub(crate) fn extract_text_value(value: &Value) -> Option<String> {
     if let Some(simple) = value.get("simpleText").and_then(Value::as_str) {
         let trimmed = simple.trim();
         if !trimmed.is_empty() {
@@ -679,7 +689,7 @@ fn normalize_thumbnail_url(raw: &str) -> Option<String> {
     }
 }
 
-fn parse_thumbnails(value: &Value) -> Vec<Thumbnail> {
+pub(crate) fn parse_thumbnails(value: &Value) -> Vec<Thumbnail> {
     value
         .as_array()
         .map(|arr| {

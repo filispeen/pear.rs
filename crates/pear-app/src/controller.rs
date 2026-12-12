@@ -282,9 +282,18 @@ enum InternalMessage {
     },
     InitialFeedLoaded(Vec<Track>),
     RadioLoaded {
+        generation: u64,
         tracks: Vec<Track>,
     },
-    RadioFailed(String),
+    RadioFailed {
+        generation: u64,
+        message: String,
+    },
+    AutoplayRadioLoaded {
+        generation: u64,
+        seed_track_id: TrackId,
+        result: Result<Vec<Track>, String>,
+    },
     PluginSecretQueried {
         plugin_id: String,
         key: String,
@@ -381,6 +390,8 @@ struct AppController {
     pending_load_track: Option<TrackId>,
     load_generation: u64,
     crossfade_generation: u64,
+    radio_generation: u64,
+    autoplay_generation: u64,
     library_sync_gen: u64,
     plugin_manager: PluginManager,
     plugin_ctx: PluginContext,
@@ -556,6 +567,8 @@ impl AppController {
             pending_load_track: None,
             load_generation: 0,
             crossfade_generation: 0,
+            radio_generation: 0,
+            autoplay_generation: 0,
             library_sync_gen: 0,
             plugin_manager,
             plugin_ctx,
@@ -1145,6 +1158,11 @@ impl AppController {
         self.deps.audio.cancel_crossfade();
     }
 
+    fn invalidate_pending_radio_and_autoplay(&mut self) {
+        self.radio_generation = self.radio_generation.wrapping_add(1);
+        self.autoplay_generation = self.autoplay_generation.wrapping_add(1);
+    }
+
     fn spawn_initial_feed_fetch(&self) {
         let provider = Arc::clone(&self.deps.provider);
         let tx = self.internal_tx.clone();
@@ -1297,6 +1315,8 @@ impl AppController {
 
     fn start_loading_current_track(&mut self) {
         self.invalidate_crossfade();
+        self.load_generation = self.load_generation.wrapping_add(1);
+        self.autoplay_generation = self.autoplay_generation.wrapping_add(1);
 
         let Some(track) = self.queue.current_track().cloned() else {
             let _ = self.deps.audio.stop();
@@ -1314,7 +1334,6 @@ impl AppController {
             return;
         };
 
-        self.load_generation = self.load_generation.wrapping_add(1);
         let generation = self.load_generation;
 
         // Stop any active track before resolving the next stream URL.
@@ -1364,6 +1383,7 @@ impl AppController {
                     && self.active_loaded_track == current_id
                     && matches!(self.snapshot.status, PlaybackStatus::Paused)
                 {
+                    self.autoplay_generation = self.autoplay_generation.wrapping_add(1);
                     if let Err(err) = self.deps.audio.play() {
                         self.report_error(err.to_string());
                     }
@@ -1389,6 +1409,7 @@ impl AppController {
                         && self.active_loaded_track == current_id
                         && matches!(self.snapshot.status, PlaybackStatus::Paused)
                     {
+                        self.autoplay_generation = self.autoplay_generation.wrapping_add(1);
                         if let Err(err) = self.deps.audio.play() {
                             self.report_error(err.to_string());
                         }
@@ -1399,6 +1420,7 @@ impl AppController {
             }
             AppCommand::Stop => {
                 self.invalidate_crossfade();
+                self.invalidate_pending_radio_and_autoplay();
                 self.load_generation = self.load_generation.wrapping_add(1);
                 self.active_loaded_track = None;
                 self.pending_load_track = None;
@@ -1411,6 +1433,7 @@ impl AppController {
             }
             AppCommand::NextTrack => {
                 self.invalidate_crossfade();
+                self.invalidate_pending_radio_and_autoplay();
                 if self.queue.advance_next(true).is_some() {
                     self.persist_queue_async();
                     self.start_loading_current_track();
@@ -1418,6 +1441,7 @@ impl AppController {
             }
             AppCommand::PreviousTrack => {
                 self.invalidate_crossfade();
+                self.invalidate_pending_radio_and_autoplay();
                 self.sync_live_position();
                 if self.snapshot.position_ms > 3_000 && self.active_loaded_track.is_some() {
                     if let Err(err) = self.deps.audio.seek(0) {
@@ -1482,6 +1506,7 @@ impl AppController {
             }
             AppCommand::SetRepeatMode(mode) => {
                 self.invalidate_crossfade();
+                self.autoplay_generation = self.autoplay_generation.wrapping_add(1);
                 self.queue.set_repeat_mode(mode);
                 self.sync_snapshot_from_queue();
                 self.persist_queue_async();
@@ -1489,6 +1514,7 @@ impl AppController {
             }
             AppCommand::CycleRepeatMode => {
                 self.invalidate_crossfade();
+                self.autoplay_generation = self.autoplay_generation.wrapping_add(1);
                 self.queue.cycle_repeat_mode();
                 self.sync_snapshot_from_queue();
                 self.persist_queue_async();
@@ -1496,6 +1522,7 @@ impl AppController {
             }
             AppCommand::ToggleShuffle => {
                 self.invalidate_crossfade();
+                self.autoplay_generation = self.autoplay_generation.wrapping_add(1);
                 self.queue.toggle_shuffle();
                 self.sync_snapshot_from_queue();
                 self.persist_queue_async();
@@ -1506,6 +1533,7 @@ impl AppController {
                 start_index,
             } => {
                 self.invalidate_crossfade();
+                self.invalidate_pending_radio_and_autoplay();
                 if self.queue.replace_with(tracks, start_index).is_ok() {
                     self.queue.hydrate_ratings(&self.ratings_cache);
                     self.persist_queue_async();
@@ -1514,6 +1542,7 @@ impl AppController {
             }
             AppCommand::EnqueueNext(mut track) => {
                 self.invalidate_crossfade();
+                self.invalidate_pending_radio_and_autoplay();
                 self.hydrate_track_rating(&mut track);
                 self.queue.insert_next(track);
                 self.sync_snapshot_from_queue();
@@ -1522,6 +1551,7 @@ impl AppController {
             }
             AppCommand::EnqueueBack(mut track) => {
                 self.invalidate_crossfade();
+                self.invalidate_pending_radio_and_autoplay();
                 self.hydrate_track_rating(&mut track);
                 self.queue.push_back(track);
                 self.sync_snapshot_from_queue();
@@ -1530,6 +1560,7 @@ impl AppController {
             }
             AppCommand::JumpToQueueIndex(idx) => {
                 self.invalidate_crossfade();
+                self.invalidate_pending_radio_and_autoplay();
                 if self.queue.jump_to(idx).is_ok() {
                     self.persist_queue_async();
                     self.start_loading_current_track();
@@ -1537,6 +1568,7 @@ impl AppController {
             }
             AppCommand::RemoveQueueIndex(idx) => {
                 self.invalidate_crossfade();
+                self.invalidate_pending_radio_and_autoplay();
                 let removing_current = self.queue.current_index() == Some(idx);
                 let was_playing = self.snapshot.is_playing();
                 let was_buffering = matches!(self.snapshot.status, PlaybackStatus::Buffering);
@@ -1568,6 +1600,7 @@ impl AppController {
             }
             AppCommand::MoveQueueEntry { from, to } => {
                 self.invalidate_crossfade();
+                self.invalidate_pending_radio_and_autoplay();
                 if self.queue.move_entry(from, to).is_ok() {
                     self.sync_snapshot_from_queue();
                     self.persist_queue_async();
@@ -1576,6 +1609,7 @@ impl AppController {
             }
             AppCommand::ClearQueue => {
                 self.invalidate_crossfade();
+                self.invalidate_pending_radio_and_autoplay();
                 self.queue.clear();
                 self.persist_queue_async();
                 self.start_loading_current_track();
@@ -1656,15 +1690,20 @@ impl AppController {
                 });
             }
             AppCommand::StartRadio(track_id) => {
+                self.invalidate_pending_radio_and_autoplay();
+                let generation = self.radio_generation;
                 let provider = Arc::clone(&self.deps.provider);
                 let tx = self.internal_tx.clone();
                 self.handle.spawn(async move {
                     match provider.radio(&track_id).await {
                         Ok(tracks) => {
-                            let _ = tx.send(InternalMessage::RadioLoaded { tracks });
+                            let _ = tx.send(InternalMessage::RadioLoaded { generation, tracks });
                         }
                         Err(err) => {
-                            let _ = tx.send(InternalMessage::RadioFailed(err.to_string()));
+                            let _ = tx.send(InternalMessage::RadioFailed {
+                                generation,
+                                message: err.to_string(),
+                            });
                         }
                     }
                 });
@@ -1919,7 +1958,11 @@ impl AppController {
                     self.publish_queue_and_state();
                 }
             }
-            InternalMessage::RadioLoaded { tracks } => {
+            InternalMessage::RadioLoaded { generation, tracks } => {
+                if generation != self.radio_generation {
+                    debug!(generation, "ignoring stale manual radio result");
+                    return;
+                }
                 if tracks.is_empty() {
                     self.bus.publish_event(AppEvent::Toast {
                         level: ToastLevel::Info,
@@ -1933,11 +1976,59 @@ impl AppController {
                     self.start_loading_current_track();
                 }
             }
-            InternalMessage::RadioFailed(err_msg) => {
+            InternalMessage::RadioFailed {
+                generation,
+                message,
+            } => {
+                if generation != self.radio_generation {
+                    debug!(generation, "ignoring stale manual radio error");
+                    return;
+                }
                 self.bus.publish_event(AppEvent::Toast {
                     level: ToastLevel::Error,
-                    message: format!("Failed to start radio: {err_msg}"),
+                    message: format!("Failed to start radio: {message}"),
                 });
+            }
+            InternalMessage::AutoplayRadioLoaded {
+                generation,
+                seed_track_id,
+                result,
+            } => {
+                if generation != self.autoplay_generation {
+                    debug!(generation, "ignoring stale autoplay radio result");
+                    return;
+                }
+                if self.plugin_manager.is_enabled("disable-autoplay") {
+                    debug!("ignoring autoplay radio result because disable-autoplay is enabled");
+                    return;
+                }
+                match result {
+                    Ok(tracks) => {
+                        let mut seen: std::collections::HashSet<TrackId> = self
+                            .queue
+                            .entries()
+                            .iter()
+                            .map(|entry| entry.track.id.clone())
+                            .collect();
+                        seen.insert(seed_track_id.clone());
+                        let mut appended = 0usize;
+                        for mut track in tracks {
+                            if !seen.insert(track.id.clone()) {
+                                continue;
+                            }
+                            self.hydrate_track_rating(&mut track);
+                            self.queue.push_back(track);
+                            appended += 1;
+                        }
+                        if appended > 0 && self.queue.advance_next(false).is_some() {
+                            self.persist_queue_async();
+                            self.start_loading_current_track();
+                        }
+                    }
+                    Err(err) => {
+                        warn!(%seed_track_id, %err, "end-of-queue autoplay radio fetch failed");
+                    }
+                }
             }
             InternalMessage::PluginSecretQueried {
                 plugin_id,
@@ -2086,9 +2177,10 @@ impl AppController {
                 }
             }
             AudioEngineEvent::TrackEnded => {
-                if let Some(finished) = self.snapshot.current_track.clone() {
+                let finished = self.snapshot.current_track.clone();
+                if let Some(track) = finished.clone() {
                     let played_ms = self.snapshot.duration_ms.max(self.snapshot.position_ms);
-                    self.record_history_async(finished, played_ms);
+                    self.record_history_async(track, played_ms);
                 }
                 if self.queue.advance_next(false).is_some() {
                     self.persist_queue_async();
@@ -2098,6 +2190,27 @@ impl AppController {
                     self.snapshot.status = PlaybackStatus::Paused;
                     self.snapshot.position_ms = self.snapshot.duration_ms;
                     self.publish_state();
+
+                    if !self.plugin_manager.is_enabled("disable-autoplay")
+                        && let Some(seed_track) = finished
+                    {
+                        self.autoplay_generation = self.autoplay_generation.wrapping_add(1);
+                        let generation = self.autoplay_generation;
+                        let seed_track_id = seed_track.id;
+                        let provider = Arc::clone(&self.deps.provider);
+                        let tx = self.internal_tx.clone();
+                        self.handle.spawn(async move {
+                            let result = provider
+                                .radio(&seed_track_id)
+                                .await
+                                .map_err(|err| err.to_string());
+                            let _ = tx.send(InternalMessage::AutoplayRadioLoaded {
+                                generation,
+                                seed_track_id,
+                                result,
+                            });
+                        });
+                    }
                 }
             }
             AudioEngineEvent::Error(msg) => {
@@ -4272,6 +4385,238 @@ mod tests {
             .map(|g| g.clone())
             .unwrap_or_default();
         assert_eq!(seen, vec![AudioQuality::Best]);
+
+        let (done_tx, done_rx) = flume::bounded(1);
+        bus.send_command(AppCommand::Shutdown(done_tx))?;
+        let _ = tokio::time::timeout(Duration::from_secs(2), done_rx.recv_async()).await;
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn track_ended_triggers_autoplay_radio_and_respects_disable_autoplay() -> anyhow::Result<()> {
+        let root = temp_test_dir("autoplay-radio");
+        std::fs::create_dir_all(&root)?;
+        let (bus, _cmd_rx) = EventBus::new();
+        let events = bus.subscribe_events();
+        let db = StorageDb::open(root.join("pear.db"))?;
+        let radio_tracks = vec![
+            Track::new(TrackId::new("seed_1"), "Seed Duplicate"),
+            Track::new(TrackId::new("auto_2"), "Autoplay Next"),
+            Track::new(TrackId::new("auto_3"), "Autoplay Third"),
+        ];
+        let (deps, _db, _cfg) = make_test_deps_full(
+            &bus,
+            &Handle::current(),
+            &root,
+            radio_tracks,
+            Arc::new(AtomicUsize::new(0)),
+            None,
+            Arc::new(MockYtmActions::new(MockLikeOutcome::Ok)),
+            db,
+        )?;
+        let (internal_tx, internal_rx) = flume::unbounded();
+        let mut controller = AppController::new(
+            Handle::current(),
+            bus.clone(),
+            AppConfig::default(),
+            deps,
+            internal_tx,
+        );
+
+        let seed = Track::new(TrackId::new("seed_1"), "Seed Song");
+        controller.handle_command(AppCommand::PlayTracks {
+            tracks: vec![seed],
+            start_index: 0,
+        });
+        assert_eq!(controller.queue.len(), 1);
+        assert_eq!(controller.queue.current_index(), Some(0));
+
+        // End of queue with disable-autoplay OFF -> triggers radio fetch and appends deduplicated tracks.
+        controller.handle_audio_event(AudioEngineEvent::TrackEnded);
+        let msg = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(m) = internal_rx.recv_async().await
+                    && matches!(m, InternalMessage::AutoplayRadioLoaded { .. })
+                {
+                    break m;
+                }
+            }
+        })
+        .await?;
+        controller.handle_internal(msg);
+
+        assert_eq!(controller.queue.len(), 3);
+        assert_eq!(controller.queue.current_index(), Some(1));
+        assert_eq!(
+            controller.queue.current_track().map(|t| t.id.as_str()),
+            Some("auto_2")
+        );
+
+        // Stale autoplay result is ignored if user cleared queue in the meantime.
+        controller.handle_command(AppCommand::JumpToQueueIndex(2));
+        controller.handle_audio_event(AudioEngineEvent::TrackEnded);
+        let stale_msg = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(m) = internal_rx.recv_async().await
+                    && matches!(m, InternalMessage::AutoplayRadioLoaded { .. })
+                {
+                    break m;
+                }
+            }
+        })
+        .await?;
+        let load_gen_before_clear = controller.load_generation;
+        controller.handle_command(AppCommand::ClearQueue);
+        assert_ne!(controller.load_generation, load_gen_before_clear);
+        controller.handle_internal(stale_msg);
+        assert!(controller.queue.is_empty());
+
+        // Race between StartRadio and TrackEnded: applying RadioLoaded invalidates in-flight autoplay.
+        controller.handle_command(AppCommand::PlayTracks {
+            tracks: vec![Track::new(TrackId::new("race_1"), "Race Track")],
+            start_index: 0,
+        });
+        controller.handle_command(AppCommand::StartRadio(TrackId::new("race_seed")));
+        let radio_gen = controller.radio_generation;
+        controller.handle_audio_event(AudioEngineEvent::TrackEnded);
+        let race_autoplay = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(m) = internal_rx.recv_async().await
+                    && matches!(m, InternalMessage::AutoplayRadioLoaded { .. })
+                {
+                    break m;
+                }
+            }
+        })
+        .await?;
+        controller.handle_internal(InternalMessage::RadioLoaded {
+            generation: radio_gen,
+            tracks: vec![Track::new(TrackId::new("manual_rad_1"), "Manual Radio")],
+        });
+        controller.handle_internal(race_autoplay);
+        assert_eq!(controller.queue.len(), 1);
+        assert_eq!(
+            controller.queue.current_track().map(|t| t.id.as_str()),
+            Some("manual_rad_1")
+        );
+
+        // With disable-autoplay plugin enabled -> TrackEnded does NOT spawn autoplay radio.
+        controller.handle_command(AppCommand::SetPluginEnabled {
+            plugin_id: "disable-autoplay".to_owned(),
+            enabled: true,
+        });
+        controller.handle_command(AppCommand::PlayTracks {
+            tracks: vec![Track::new(TrackId::new("seed_2"), "No Autoplay")],
+            start_index: 0,
+        });
+        // Drain any pending stream-resolve messages.
+        while internal_rx.try_recv().is_ok() {}
+        controller.handle_audio_event(AudioEngineEvent::TrackEnded);
+        let got_autoplay = tokio::time::timeout(Duration::from_millis(120), async {
+            loop {
+                if let Ok(m) = internal_rx.recv_async().await
+                    && matches!(m, InternalMessage::AutoplayRadioLoaded { .. })
+                {
+                    break true;
+                }
+            }
+        })
+        .await
+        .is_ok();
+        assert!(!got_autoplay);
+        assert_eq!(controller.queue.len(), 1);
+        drop(events);
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn queue_commands_enqueue_next_back_clear_and_start_radio_work_cleanly()
+    -> anyhow::Result<()> {
+        let root = temp_test_dir("queue-cmds");
+        std::fs::create_dir_all(&root)?;
+        let (bus, cmd_rx) = EventBus::new();
+        let events = bus.subscribe_events();
+        let db = StorageDb::open(root.join("pear.db"))?;
+        let radio_tracks = vec![
+            Track::new(TrackId::new("rad_1"), "Radio 1"),
+            Track::new(TrackId::new("rad_2"), "Radio 2"),
+        ];
+        let (deps, _db, _cfg) = make_test_deps_full(
+            &bus,
+            &Handle::current(),
+            &root,
+            radio_tracks,
+            Arc::new(AtomicUsize::new(0)),
+            None,
+            Arc::new(MockYtmActions::new(MockLikeOutcome::Ok)),
+            db,
+        )?;
+
+        spawn_app_controller(&Handle::current(), bus.clone(), cmd_rx, AppConfig::default(), deps);
+
+        bus.send_command(AppCommand::PlayTracks {
+            tracks: vec![Track::new(TrackId::new("t1"), "Track 1")],
+            start_index: 0,
+        })?;
+        bus.send_command(AppCommand::EnqueueBack(Track::new(TrackId::new("t3"), "Track 3")))?;
+        bus.send_command(AppCommand::EnqueueNext(Track::new(TrackId::new("t2"), "Track 2")))?;
+
+        let order = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(AppEvent::QueueChanged {
+                    entries,
+                    current_index,
+                }) = events.recv_async().await
+                    && entries.len() == 3
+                {
+                    let ids: Vec<String> = entries.into_iter().map(|e| e.track.id.as_str().to_owned()).collect();
+                    break (ids, current_index);
+                }
+            }
+        })
+        .await?;
+        assert_eq!(
+            order,
+            (
+                vec!["t1".to_owned(), "t2".to_owned(), "t3".to_owned()],
+                Some(0)
+            )
+        );
+
+        bus.send_command(AppCommand::ClearQueue)?;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(AppEvent::QueueChanged {
+                    entries,
+                    current_index,
+                }) = events.recv_async().await
+                    && entries.is_empty()
+                    && current_index.is_none()
+                {
+                    break;
+                }
+            }
+        })
+        .await?;
+
+        bus.send_command(AppCommand::StartRadio(TrackId::new("t1")))?;
+        let radio_ids = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(AppEvent::QueueChanged {
+                    entries,
+                    current_index,
+                }) = events.recv_async().await
+                    && entries.len() == 2
+                    && current_index == Some(0)
+                {
+                    break entries.into_iter().map(|e| e.track.id.as_str().to_owned()).collect::<Vec<_>>();
+                }
+            }
+        })
+        .await?;
+        assert_eq!(radio_ids, vec!["rad_1".to_owned(), "rad_2".to_owned()]);
 
         let (done_tx, done_rx) = flume::bounded(1);
         bus.send_command(AppCommand::Shutdown(done_tx))?;

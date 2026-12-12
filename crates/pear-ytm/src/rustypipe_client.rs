@@ -525,27 +525,43 @@ impl Default for RustyPipeYtmProvider {
     }
 }
 
+impl RustyPipeYtmProvider {
+    async fn guest_home_sections(&self) -> YtmResult<Vec<BrowseSection>> {
+        let q_albums = self.client.query();
+        let q_videos = self.client.query();
+        let q_charts = self.client.query();
+        let (albums_res, videos_res, charts_res) = tokio::join!(
+            q_albums.music_new_albums(),
+            q_videos.music_new_videos(),
+            q_charts.music_charts(None),
+        );
+        assemble_home_sections(
+            albums_res.map_err(map_rp_error),
+            videos_res.map_err(map_rp_error),
+            charts_res.map_err(map_rp_error),
+        )
+    }
+}
+
 impl YtmProvider for RustyPipeYtmProvider {
     fn home(&self) -> YtmFuture<'_, Vec<BrowseSection>> {
         Box::pin(async move {
-            let q_albums = self.client.query();
-            let q_videos = self.client.query();
-            let q_charts = self.client.query();
-            let (albums_res, videos_res, charts_res) = tokio::join!(
-                q_albums.music_new_albums(),
-                q_videos.music_new_videos(),
-                q_charts.music_charts(None),
-            );
-            assemble_home_sections(
-                albums_res.map_err(map_rp_error),
-                videos_res.map_err(map_rp_error),
-                charts_res.map_err(map_rp_error),
-            )
+            if let Some(value) = self
+                .post_authenticated_web_remix_browse("FEmusic_home")
+                .await
+            {
+                let sections = parse_home_browse_sections(&value);
+                if !sections.is_empty() {
+                    return Ok(sections);
+                }
+                debug!("authenticated FEmusic_home returned no sections; falling back to guest feed");
+            }
+            self.guest_home_sections().await
         })
     }
 
     fn explore(&self) -> YtmFuture<'_, Vec<BrowseSection>> {
-        self.home()
+        Box::pin(async move { self.guest_home_sections().await })
     }
 
     fn charts<'a>(&'a self, country_code: Option<&'a str>) -> YtmFuture<'a, Vec<BrowseSection>> {
@@ -1340,6 +1356,302 @@ fn apply_playlist_set_video_ids(tracks: &mut [Track], pairs: &[(String, String)]
             track.playlist_set_video_id = Some(set_id.to_owned());
         }
     }
+}
+
+fn join_runs_text(node: Option<&serde_json::Value>) -> Option<String> {
+    crate::actions::extract_text_value(node?)
+}
+
+fn build_two_row_track(
+    item: &serde_json::Value,
+    video_id: &str,
+    title: String,
+    thumbnails: Vec<Thumbnail>,
+) -> BrowseItem {
+    let mut artists = Vec::new();
+    if let Some(runs) = item.pointer("/subtitle/runs").and_then(serde_json::Value::as_array) {
+        for run in runs {
+            let Some(text) = run.get("text").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            let trimmed = text.trim();
+            if trimmed.is_empty() || matches!(trimmed, "•" | "," | "&") {
+                continue;
+            }
+            let page_type = run
+                .pointer("/navigationEndpoint/browseEndpoint/browseEndpointContextSupportedConfigs/browseEndpointContextMusicConfig/pageType")
+                .and_then(serde_json::Value::as_str);
+            let browse_id = run
+                .pointer("/navigationEndpoint/browseEndpoint/browseId")
+                .and_then(serde_json::Value::as_str);
+            if matches!(
+                page_type,
+                Some("MUSIC_PAGE_TYPE_ARTIST" | "MUSIC_PAGE_TYPE_USER_CHANNEL")
+            ) || browse_id.is_some_and(|id| id.starts_with("UC"))
+            {
+                artists.push(ArtistRef::new(browse_id.map(ArtistId::new), trimmed));
+            }
+        }
+    }
+    if artists.is_empty()
+        && let Some(sub) = join_runs_text(item.get("subtitle"))
+    {
+        for part in sub.split('•').map(str::trim).filter(|s| !s.is_empty()) {
+            let lower = part.to_ascii_lowercase();
+            if matches!(lower.as_str(), "song" | "video" | "episode")
+                || lower.ends_with(" views")
+                || lower.ends_with(" plays")
+            {
+                continue;
+            }
+            artists.push(ArtistRef::new(None::<ArtistId>, part));
+            break;
+        }
+    }
+    BrowseItem::Track(Track {
+        id: TrackId::new(video_id),
+        title,
+        artists,
+        album: None,
+        duration_ms: None,
+        thumbnails,
+        is_explicit: false,
+        is_available: true,
+        like_status: LikeStatus::Indifferent,
+        playlist_set_video_id: None,
+    })
+}
+
+fn parse_two_row_browse_item(item: &serde_json::Value) -> Option<BrowseItem> {
+    let title = join_runs_text(item.get("title"))?;
+    let thumbnails = item
+        .pointer("/thumbnailRenderer/musicThumbnailRenderer/thumbnail/thumbnails")
+        .map(crate::actions::parse_thumbnails)
+        .unwrap_or_default();
+
+    // 1. Primary watchEndpoint on navigationEndpoint -> Track card (Quick Picks / Songs / Videos).
+    if let Some(video_id) = item
+        .pointer("/navigationEndpoint/watchEndpoint/videoId")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        return Some(build_two_row_track(item, video_id, title, thumbnails));
+    }
+
+    // 2. Primary browseEndpoint -> Album / Artist / Playlist (must be checked BEFORE thumbnailOverlay!).
+    if let Some(browse_id) = item
+        .pointer("/navigationEndpoint/browseEndpoint/browseId")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        let page_type = item
+            .pointer("/navigationEndpoint/browseEndpoint/browseEndpointContextSupportedConfigs/browseEndpointContextMusicConfig/pageType")
+            .and_then(serde_json::Value::as_str);
+
+        let is_album = matches!(page_type, Some("MUSIC_PAGE_TYPE_ALBUM"))
+            || browse_id.starts_with("MPREb_");
+        let is_artist = matches!(
+            page_type,
+            Some("MUSIC_PAGE_TYPE_ARTIST" | "MUSIC_PAGE_TYPE_USER_CHANNEL")
+        ) || browse_id.starts_with("UC");
+        let is_playlist = matches!(page_type, Some("MUSIC_PAGE_TYPE_PLAYLIST"))
+            || browse_id.starts_with("VL")
+            || browse_id.starts_with("PL")
+            || browse_id.starts_with("RDCLAK");
+
+        if is_album {
+            let mut artists = Vec::new();
+            let mut year = None;
+            let mut album_type = AlbumType::Unknown;
+            if let Some(runs) = item.pointer("/subtitle/runs").and_then(serde_json::Value::as_array) {
+                for run in runs {
+                    let Some(text) = run.get("text").and_then(serde_json::Value::as_str) else {
+                        continue;
+                    };
+                    let trimmed = text.trim();
+                    if trimmed.is_empty() || matches!(trimmed, "•" | "," | "&") {
+                        continue;
+                    }
+                    let artist_id = run
+                        .pointer("/navigationEndpoint/browseEndpoint/browseId")
+                        .and_then(serde_json::Value::as_str)
+                        .map(ArtistId::new);
+                    match trimmed {
+                        "Album" => album_type = AlbumType::Album,
+                        "Single" => album_type = AlbumType::Single,
+                        "EP" => album_type = AlbumType::Ep,
+                        other
+                            if artist_id.is_none()
+                                && other.len() == 4
+                                && other.chars().all(|c| c.is_ascii_digit()) =>
+                        {
+                            year = other.parse::<u16>().ok();
+                        }
+                        other => {
+                            artists.push(ArtistRef::new(artist_id, other));
+                        }
+                    }
+                }
+            }
+            return Some(BrowseItem::Album(AlbumSummary {
+                id: AlbumId::new(browse_id),
+                title,
+                artists,
+                year,
+                album_type,
+                thumbnails,
+            }));
+        }
+
+        if is_artist {
+            let subscribers = join_runs_text(item.get("subtitle"));
+            return Some(BrowseItem::Artist(ArtistSummary {
+                id: ArtistId::new(browse_id),
+                name: title,
+                subscribers,
+                thumbnails,
+            }));
+        }
+
+        if is_playlist {
+            return crate::actions::parse_two_row_playlist(item).map(BrowseItem::Playlist);
+        }
+
+        return None;
+    }
+
+    // 3. Primary watchPlaylistEndpoint -> Mix / Radio playlist card (e.g. Supermix / My Mix).
+    if let Some(playlist_id) = item
+        .pointer("/navigationEndpoint/watchPlaylistEndpoint/playlistId")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        let subtitle = join_runs_text(item.get("subtitle"));
+        return Some(BrowseItem::Playlist(PlaylistSummary {
+            id: PlaylistId::new(playlist_id),
+            title,
+            author: subtitle.map(|name| ArtistRef::new(None, name)),
+            track_count: None,
+            thumbnails,
+            is_local: false,
+        }));
+    }
+
+    // 4. Fallback: thumbnailOverlay watchEndpoint only when no browse/watchPlaylist endpoint is present.
+    if let Some(video_id) = item
+        .pointer(
+            "/thumbnailOverlay/musicItemThumbnailOverlayRenderer/content/musicPlayButtonRenderer/playNavigationEndpoint/watchEndpoint/videoId",
+        )
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        return Some(build_two_row_track(item, video_id, title, thumbnails));
+    }
+
+    None
+}
+
+fn parse_home_browse_sections(value: &serde_json::Value) -> Vec<BrowseSection> {
+    fn parse_shelf_items(contents: &[serde_json::Value]) -> Vec<BrowseItem> {
+        let mut items = Vec::new();
+        for entry in contents {
+            if let Some(track_node) = entry.get("musicResponsiveListItemRenderer") {
+                if let Some(track) =
+                    crate::actions::parse_responsive_track(track_node, LikeStatus::Indifferent)
+                {
+                    items.push(BrowseItem::Track(track));
+                }
+            } else if let Some(card_node) = entry.get("musicTwoRowItemRenderer")
+                && let Some(item) = parse_two_row_browse_item(card_node)
+            {
+                items.push(item);
+            }
+        }
+        items
+    }
+
+    fn visit(node: &serde_json::Value, out: &mut Vec<BrowseSection>) {
+        match node {
+            serde_json::Value::Object(map) => {
+                if let Some(carousel) = map.get("musicCarouselShelfRenderer") {
+                    let header = carousel
+                        .pointer("/header/musicCarouselShelfBasicHeaderRenderer");
+                    let title = join_runs_text(header.and_then(|h| h.get("title")))
+                        .unwrap_or_else(|| "Recommended".to_owned());
+                    let subtitle = join_runs_text(header.and_then(|h| h.get("strapline")));
+                    let more_browse_id = header
+                        .and_then(|h| {
+                            h.pointer(
+                                "/moreContentButton/buttonRenderer/navigationEndpoint/browseEndpoint/browseId",
+                            )
+                            .or_else(|| {
+                                h.pointer("/title/runs/0/navigationEndpoint/browseEndpoint/browseId")
+                            })
+                        })
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|id| !id.is_empty())
+                        .map(str::to_owned);
+                    let items = carousel
+                        .get("contents")
+                        .and_then(serde_json::Value::as_array)
+                        .map(|c| parse_shelf_items(c))
+                        .unwrap_or_default();
+                    if !items.is_empty() {
+                        out.push(BrowseSection {
+                            title,
+                            subtitle,
+                            items,
+                            more_browse_id,
+                        });
+                    }
+                    return;
+                }
+                if let Some(shelf) = map.get("musicShelfRenderer") {
+                    let title = join_runs_text(shelf.get("title"))
+                        .unwrap_or_else(|| "Listen again".to_owned());
+                    let subtitle = join_runs_text(shelf.get("strapline"));
+                    let more_browse_id = shelf
+                        .pointer("/bottomEndpoint/browseEndpoint/browseId")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|id| !id.is_empty())
+                        .map(str::to_owned);
+                    let items = shelf
+                        .get("contents")
+                        .and_then(serde_json::Value::as_array)
+                        .map(|c| parse_shelf_items(c))
+                        .unwrap_or_default();
+                    if !items.is_empty() {
+                        out.push(BrowseSection {
+                            title,
+                            subtitle,
+                            items,
+                            more_browse_id,
+                        });
+                    }
+                    return;
+                }
+                for child in map.values() {
+                    visit(child, out);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for child in items {
+                    visit(child, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut sections = Vec::new();
+    visit(value, &mut sections);
+    sections
 }
 
 fn map_album_item(item: rp::AlbumItem) -> AlbumSummary {
@@ -2226,5 +2538,121 @@ mod tests {
         assert_eq!(tracks[0].playlist_set_video_id.as_deref(), Some("set_1"));
         assert_eq!(tracks[1].playlist_set_video_id.as_deref(), Some("set_2"));
         assert_eq!(tracks[2].playlist_set_video_id.as_deref(), Some("set_3"));
+    }
+
+    #[test]
+    fn parse_home_browse_sections_extracts_carousel_and_shelf_items() {
+        let payload = serde_json::json!({
+            "contents": {
+                "singleColumnBrowseResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "content": {
+                                "sectionListRenderer": {
+                                    "contents": [
+                                        {
+                                            "musicCarouselShelfRenderer": {
+                                                "header": {
+                                                    "musicCarouselShelfBasicHeaderRenderer": {
+                                                        "title": { "runs": [{ "text": "Listen again" }] },
+                                                        "strapline": { "runs": [{ "text": "Your favorites" }] },
+                                                        "moreContentButton": {
+                                                            "buttonRenderer": {
+                                                                "navigationEndpoint": {
+                                                                    "browseEndpoint": { "browseId": "FEmusic_listen_again" }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                },
+                                                "contents": [
+                                                    {
+                                                        "musicTwoRowItemRenderer": {
+                                                            "title": { "runs": [{ "text": "Song One" }] },
+                                                            "subtitle": { "runs": [{ "text": "Artist A", "navigationEndpoint": { "browseEndpoint": { "browseId": "UCartistA" } } }] },
+                                                            "navigationEndpoint": { "watchEndpoint": { "videoId": "vid1" } },
+                                                            "thumbnailRenderer": { "musicThumbnailRenderer": { "thumbnail": { "thumbnails": [{ "url": "https://img/1.jpg", "width": 226, "height": 226 }] } } }
+                                                        }
+                                                    },
+                                                    {
+                                                        "musicTwoRowItemRenderer": {
+                                                            "title": { "runs": [{ "text": "Album One" }] },
+                                                            "subtitle": { "runs": [{ "text": "Album" }, { "text": " • " }, { "text": "Artist A", "navigationEndpoint": { "browseEndpoint": { "browseId": "UCartistA" } } }, { "text": " & " }, { "text": "Artist B" }, { "text": " • " }, { "text": "2024" }] },
+                                                            "navigationEndpoint": { "browseEndpoint": { "browseId": "MPREb_alb1", "browseEndpointContextSupportedConfigs": { "browseEndpointContextMusicConfig": { "pageType": "MUSIC_PAGE_TYPE_ALBUM" } } } },
+                                                            "thumbnailOverlay": { "musicItemThumbnailOverlayRenderer": { "content": { "musicPlayButtonRenderer": { "playNavigationEndpoint": { "watchEndpoint": { "videoId": "hover_vid_ignored" } } } } } }
+                                                        }
+                                                    },
+                                                    {
+                                                        "musicTwoRowItemRenderer": {
+                                                            "title": { "runs": [{ "text": "Mix " }, { "text": "One" }] },
+                                                            "subtitle": { "runs": [{ "text": "Playlist" }, { "text": " • " }, { "text": "YouTube Music" }] },
+                                                            "navigationEndpoint": { "browseEndpoint": { "browseId": "VLRDCLAK5uy_test", "browseEndpointContextSupportedConfigs": { "browseEndpointContextMusicConfig": { "pageType": "MUSIC_PAGE_TYPE_PLAYLIST" } } } },
+                                                            "thumbnailOverlay": { "musicItemThumbnailOverlayRenderer": { "content": { "musicPlayButtonRenderer": { "playNavigationEndpoint": { "watchEndpoint": { "videoId": "hover_pl_ignored" } } } } } }
+                                                        }
+                                                    },
+                                                    {
+                                                        "musicTwoRowItemRenderer": {
+                                                            "title": { "runs": [{ "text": "Artist Two" }] },
+                                                            "subtitle": { "runs": [{ "text": "1M subscribers" }] },
+                                                            "navigationEndpoint": { "browseEndpoint": { "browseId": "UCartist2", "browseEndpointContextSupportedConfigs": { "browseEndpointContextMusicConfig": { "pageType": "MUSIC_PAGE_TYPE_ARTIST" } } } }
+                                                        }
+                                                    }
+                                                ]
+                                            }
+                                        },
+                                        {
+                                            "musicShelfRenderer": {
+                                                "title": { "runs": [{ "text": "Quick picks" }] },
+                                                "contents": [
+                                                    {
+                                                        "musicResponsiveListItemRenderer": {
+                                                            "playlistItemData": { "videoId": "qp1" },
+                                                            "flexColumns": [
+                                                                { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Quick Song" }] } } },
+                                                                { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Quick Artist" }] } } }
+                                                            ]
+                                                        }
+                                                    }
+                                                ]
+                                            }
+                                        }
+                                    ]
+                                }
+                            }
+                        }
+                    }]
+                }
+            }
+        });
+
+        let sections = parse_home_browse_sections(&payload);
+        assert_eq!(sections.len(), 2);
+        assert_eq!(sections[0].title, "Listen again");
+        assert_eq!(sections[0].subtitle.as_deref(), Some("Your favorites"));
+        assert_eq!(
+            sections[0].more_browse_id.as_deref(),
+            Some("FEmusic_listen_again")
+        );
+        assert_eq!(sections[0].items.len(), 4);
+        assert!(matches!(&sections[0].items[0], BrowseItem::Track(t) if t.id.as_str() == "vid1"));
+        assert!(matches!(
+            &sections[0].items[1],
+            BrowseItem::Album(a) if a.id.as_str() == "MPREb_alb1" && a.year == Some(2024) && a.artists.len() == 2
+        ));
+        assert!(matches!(
+            &sections[0].items[2],
+            BrowseItem::Playlist(p) if p.id.as_str() == "RDCLAK5uy_test" && p.title == "Mix One" && p.author.as_ref().map(|a| a.name.as_str()) == Some("YouTube Music")
+        ));
+        assert!(matches!(
+            &sections[0].items[3],
+            BrowseItem::Artist(a) if a.id.as_str() == "UCartist2"
+        ));
+
+        assert_eq!(sections[1].title, "Quick picks");
+        assert_eq!(sections[1].items.len(), 1);
+        assert!(matches!(&sections[1].items[0], BrowseItem::Track(t) if t.id.as_str() == "qp1"));
+
+        // Empty or malformed payloads yield empty Vec cleanly.
+        assert!(parse_home_browse_sections(&serde_json::json!({})).is_empty());
     }
 }
