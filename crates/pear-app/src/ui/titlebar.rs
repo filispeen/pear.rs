@@ -167,9 +167,10 @@ pub fn render_titlebar(
         .child(
             div()
                 .id("tb-drag-left")
-                .w(px(24.0))
+                .flex_1()
+                .min_w(px(16.0))
+                .max_w(px(140.0))
                 .h_full()
-                .flex_shrink_0()
                 .window_control_area(WindowControlArea::Drag),
         )
         // YouTube Music Bauhaus search box (480px max-width, 40px height, 8px radius).

@@ -64,8 +64,8 @@ fn render_album_page(shell: &AppShell, id: &AlbumId, cx: &mut Context<AppShell>)
                     .join(", ")
             };
             let meta = match album.year {
-                Some(year) => format!("Album - {artists} - {year} - {} songs", album.tracks.len()),
-                None => format!("Album - {artists} - {} songs", album.tracks.len()),
+                Some(year) => format!("Album - {year} - {} songs", album.tracks.len()),
+                None => format!("Album - {} songs", album.tracks.len()),
             };
             let title = album.title.clone();
             let count = album.tracks.len();
@@ -74,57 +74,97 @@ fn render_album_page(shell: &AppShell, id: &AlbumId, cx: &mut Context<AppShell>)
             v_flex()
                 .flex_1()
                 .min_h_0()
+                .w_full()
+                .items_center()
                 .px_8()
                 .py_6()
-                .gap_6()
                 .child(
                     h_flex()
-                        .items_end()
-                        .gap_6()
-                        .child(track_list::render_card_cover_art(
-                            cover.as_deref(),
-                            224.0,
-                            false,
-                            cx,
-                        ))
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .max_w(px(1280.0))
+                        .items_stretch()
+                        .gap(px(40.0))
+                        // Left centered hero column (340px).
                         .child(
                             v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .gap_2()
+                                .w(px(340.0))
+                                .flex_shrink_0()
+                                .items_center()
+                                .gap_4()
+                                .pt_4()
+                                .child(track_list::render_card_cover_art(
+                                    cover.as_deref(),
+                                    240.0,
+                                    false,
+                                    cx,
+                                ))
                                 .child(
                                     div()
-                                        .text_3xl()
+                                        .w_full()
+                                        .text_center()
+                                        .text_2xl()
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(ytm.text_primary)
-                                        .truncate()
                                         .child(title),
                                 )
                                 .child(
-                                    div()
-                                        .text_sm()
-                                        .text_color(ytm.text_secondary)
-                                        .child(meta),
+                                    v_flex()
+                                        .w_full()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(ytm.text_primary)
+                                                .text_center()
+                                                .child(artists),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(ytm.text_secondary)
+                                                .text_center()
+                                                .child(meta),
+                                        ),
                                 )
                                 .child(
                                     h_flex()
                                         .items_center()
-                                        .gap_3()
+                                        .justify_center()
+                                        .gap_4()
                                         .pt_2()
                                         .child(
                                             h_flex()
-                                                .id("album-play-all")
-                                                .h(px(36.0))
-                                                .px_5()
-                                                .gap_2()
+                                                .id("album-refresh")
+                                                .size(px(40.0))
                                                 .items_center()
+                                                .justify_center()
+                                                .rounded_full()
+                                                .bg(ytm.chip_bg)
+                                                .text_color(ytm.text_primary)
+                                                .cursor_pointer()
+                                                .hover(move |s| s.bg(ytm.chip_hover))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.load_album(reload_id.clone(), cx);
+                                                }))
+                                                .child(Icon::new(IconName::RotateCw).size_4()),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .id("album-play-all")
+                                                .size(px(52.0))
+                                                .items_center()
+                                                .justify_center()
                                                 .rounded_full()
                                                 .bg(ytm.pill_bg)
                                                 .text_color(ytm.pill_fg)
-                                                .text_sm()
-                                                .font_weight(FontWeight::SEMIBOLD)
                                                 .cursor_pointer()
-                                                .hover(move |s| s.bg(ytm.pill_bg.opacity(0.88)))
+                                                .hover(move |s| {
+                                                    s.bg(ytm.pill_bg.opacity(0.88))
+                                                })
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     let tracks = match &this
                                                         .catalog_store
@@ -145,97 +185,95 @@ fn render_album_page(shell: &AppShell, id: &AlbumId, cx: &mut Context<AppShell>)
                                                         });
                                                     }
                                                 }))
-                                                .child(Icon::new(IconName::Play).size_4())
-                                                .child("Play"),
-                                        )
-                                        .child(
-                                            h_flex()
-                                                .id("album-refresh")
-                                                .h(px(36.0))
-                                                .px_4()
-                                                .gap_2()
-                                                .items_center()
-                                                .rounded_full()
-                                                .border_1()
-                                                .border_color(ytm.border_strong)
-                                                .text_color(ytm.text_primary)
-                                                .text_xs()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .cursor_pointer()
-                                                .hover(move |s| s.bg(ytm.hover))
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.load_album(reload_id.clone(), cx);
-                                                }))
-                                                .child(Icon::new(IconName::RotateCw).size_3())
-                                                .child("Refresh"),
+                                                .child(Icon::new(IconName::Play).size_6()),
                                         ),
                                 ),
+                        )
+                        // Right virtualized track list column.
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .min_h_0()
+                                .h_full()
+                                .child(if count == 0 {
+                                    div()
+                                        .text_sm()
+                                        .text_color(ytm.text_secondary)
+                                        .child("No tracks found in this album.")
+                                        .into_any_element()
+                                } else {
+                                    uniform_list(
+                                        "album-track-list",
+                                        count,
+                                        cx.processor(|this, range: Range<usize>, _window, cx| {
+                                            let (current_id, tracks_slice): (Option<_>, Vec<_>) = {
+                                                let player = this.player_store.read(cx);
+                                                let catalog = this.catalog_store.read(cx);
+                                                let current_id = player
+                                                    .snapshot
+                                                    .current_track
+                                                    .as_ref()
+                                                    .map(|t| t.id.clone());
+                                                let rows = match &catalog.active_album {
+                                                    LoadState::Loaded(album) => range
+                                                        .filter_map(|idx| {
+                                                            let track =
+                                                                album.tracks.get(idx)?.clone();
+                                                            let cover_path = track
+                                                                .best_thumbnail(120)
+                                                                .and_then(|t| {
+                                                                    player.cover_path(&t.url)
+                                                                })
+                                                                .map(std::path::Path::to_path_buf);
+                                                            Some((idx, track, cover_path))
+                                                        })
+                                                        .collect(),
+                                                    _ => Vec::new(),
+                                                };
+                                                (current_id, rows)
+                                            };
+                                            let mut items = Vec::with_capacity(tracks_slice.len());
+                                            for (idx, track, cover_path) in tracks_slice {
+                                                let is_playing =
+                                                    current_id.as_ref() == Some(&track.id);
+                                                items.push(track_list::render_track_row(
+                                                    "album-track-row",
+                                                    idx,
+                                                    &track,
+                                                    cover_path.as_deref(),
+                                                    is_playing,
+                                                    move |this, cx| {
+                                                        let tracks = match &this
+                                                            .catalog_store
+                                                            .read(cx)
+                                                            .active_album
+                                                        {
+                                                            LoadState::Loaded(album) => {
+                                                                Some(album.tracks.clone())
+                                                            }
+                                                            _ => None,
+                                                        };
+                                                        if let Some(tracks) = tracks {
+                                                            this.dispatch(AppCommand::PlayTracks {
+                                                                tracks,
+                                                                start_index: idx,
+                                                            });
+                                                        }
+                                                    },
+                                                    cx,
+                                                ));
+                                            }
+                                            items
+                                        }),
+                                    )
+                                    .flex_1()
+                                    .min_h_0()
+                                    .w_full()
+                                    .into_any_element()
+                                }),
                         ),
                 )
-                .child(if count == 0 {
-                    div()
-                        .text_sm()
-                        .text_color(ytm.text_secondary)
-                        .child("No tracks found in this album.")
-                        .into_any_element()
-                } else {
-                    uniform_list(
-                        "album-track-list",
-                        count,
-                        cx.processor(|this, range: Range<usize>, _window, cx| {
-                            let (current_id, tracks_slice): (Option<_>, Vec<_>) = {
-                                let player = this.player_store.read(cx);
-                                let catalog = this.catalog_store.read(cx);
-                                let current_id =
-                                    player.snapshot.current_track.as_ref().map(|t| t.id.clone());
-                                let rows = match &catalog.active_album {
-                                    LoadState::Loaded(album) => range
-                                        .filter_map(|idx| {
-                                            let track = album.tracks.get(idx)?.clone();
-                                            let cover_path = track
-                                                .best_thumbnail(120)
-                                                .and_then(|t| player.cover_path(&t.url))
-                                                .map(std::path::Path::to_path_buf);
-                                            Some((idx, track, cover_path))
-                                        })
-                                        .collect(),
-                                    _ => Vec::new(),
-                                };
-                                (current_id, rows)
-                            };
-                            let mut items = Vec::with_capacity(tracks_slice.len());
-                            for (idx, track, cover_path) in tracks_slice {
-                                let is_playing = current_id.as_ref() == Some(&track.id);
-                                items.push(track_list::render_track_row(
-                                    "album-track-row",
-                                    idx,
-                                    &track,
-                                    cover_path.as_deref(),
-                                    is_playing,
-                                    move |this, cx| {
-                                        let tracks = match &this.catalog_store.read(cx).active_album
-                                        {
-                                            LoadState::Loaded(album) => Some(album.tracks.clone()),
-                                            _ => None,
-                                        };
-                                        if let Some(tracks) = tracks {
-                                            this.dispatch(AppCommand::PlayTracks {
-                                                tracks,
-                                                start_index: idx,
-                                            });
-                                        }
-                                    },
-                                    cx,
-                                ));
-                            }
-                            items
-                        }),
-                    )
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .into_any_element()
-                })
                 .into_any_element()
         }
     }
@@ -259,6 +297,9 @@ fn render_playlist_page(
             cx,
         ),
         LoadState::Loaded(playlist) => {
+            let is_liked = id.as_str() == "LM"
+                || id.as_str() == "VLLM"
+                || playlist.title.trim().eq_ignore_ascii_case("Liked Music");
             let cover = track_list::pick_thumbnail_url(&playlist.thumbnails, 512)
                 .and_then(|url| shell.player_store.read(cx).cover_path(url))
                 .map(std::path::Path::to_path_buf);
@@ -273,66 +314,107 @@ fn render_playlist_page(
                         "YouTube Music".to_owned()
                     }
                 });
-            let meta = format!("Playlist - {author} - {} songs", playlist.tracks.len());
+            let meta = format!("Playlist - {} songs", playlist.tracks.len());
             let title = playlist.title.clone();
             let count = playlist.tracks.len();
             let has_more = playlist.continuation.is_some();
             let reload_id = id.clone();
 
+            let hero_cover = if is_liked && cover.is_none() {
+                track_list::render_liked_music_cover_art(240.0)
+            } else {
+                track_list::render_card_cover_art(cover.as_deref(), 240.0, false, cx)
+            };
+
             v_flex()
                 .flex_1()
                 .min_h_0()
+                .w_full()
+                .items_center()
                 .px_8()
                 .py_6()
-                .gap_6()
                 .child(
                     h_flex()
-                        .items_end()
-                        .gap_6()
-                        .child(track_list::render_card_cover_art(
-                            cover.as_deref(),
-                            224.0,
-                            false,
-                            cx,
-                        ))
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .max_w(px(1280.0))
+                        .items_stretch()
+                        .gap(px(40.0))
+                        // Left centered hero column (340px).
                         .child(
                             v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .gap_2()
+                                .w(px(340.0))
+                                .flex_shrink_0()
+                                .items_center()
+                                .gap_4()
+                                .pt_4()
+                                .child(hero_cover)
                                 .child(
                                     div()
-                                        .text_3xl()
+                                        .w_full()
+                                        .text_center()
+                                        .text_2xl()
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(ytm.text_primary)
-                                        .truncate()
                                         .child(title),
                                 )
                                 .child(
-                                    div()
-                                        .text_sm()
-                                        .text_color(ytm.text_secondary)
-                                        .child(meta),
+                                    v_flex()
+                                        .w_full()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(ytm.text_primary)
+                                                .text_center()
+                                                .child(author),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(ytm.text_secondary)
+                                                .text_center()
+                                                .child(meta),
+                                        ),
                                 )
                                 .child(
                                     h_flex()
                                         .items_center()
-                                        .gap_3()
+                                        .justify_center()
+                                        .gap_4()
                                         .pt_2()
                                         .child(
                                             h_flex()
-                                                .id("playlist-play-all")
-                                                .h(px(36.0))
-                                                .px_5()
-                                                .gap_2()
+                                                .id("playlist-refresh")
+                                                .size(px(40.0))
                                                 .items_center()
+                                                .justify_center()
+                                                .rounded_full()
+                                                .bg(ytm.chip_bg)
+                                                .text_color(ytm.text_primary)
+                                                .cursor_pointer()
+                                                .hover(move |s| s.bg(ytm.chip_hover))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.load_playlist(reload_id.clone(), cx);
+                                                }))
+                                                .child(Icon::new(IconName::RotateCw).size_4()),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .id("playlist-play-all")
+                                                .size(px(52.0))
+                                                .items_center()
+                                                .justify_center()
                                                 .rounded_full()
                                                 .bg(ytm.pill_bg)
                                                 .text_color(ytm.pill_fg)
-                                                .text_sm()
-                                                .font_weight(FontWeight::SEMIBOLD)
                                                 .cursor_pointer()
-                                                .hover(move |s| s.bg(ytm.pill_bg.opacity(0.88)))
+                                                .hover(move |s| {
+                                                    s.bg(ytm.pill_bg.opacity(0.88))
+                                                })
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     let tracks = match &this
                                                         .catalog_store
@@ -353,24 +435,23 @@ fn render_playlist_page(
                                                         });
                                                     }
                                                 }))
-                                                .child(Icon::new(IconName::Play).size_4())
-                                                .child("Play"),
+                                                .child(Icon::new(IconName::Play).size_6()),
                                         )
                                         .when(has_more, |row| {
                                             row.child(
                                                 h_flex()
                                                     .id("playlist-load-more")
-                                                    .h(px(36.0))
+                                                    .h(px(40.0))
                                                     .px_4()
                                                     .items_center()
+                                                    .justify_center()
                                                     .rounded_full()
-                                                    .border_1()
-                                                    .border_color(ytm.border_strong)
+                                                    .bg(ytm.chip_bg)
                                                     .text_color(ytm.text_primary)
                                                     .text_xs()
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .cursor_pointer()
-                                                    .hover(move |s| s.bg(ytm.hover))
+                                                    .hover(move |s| s.bg(ytm.chip_hover))
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.catalog_store.update(
                                                             cx,
@@ -379,100 +460,96 @@ fn render_playlist_page(
                                                             },
                                                         );
                                                     }))
-                                                    .child("Load more"),
+                                                    .child("More"),
                                             )
-                                        })
-                                        .child(
-                                            h_flex()
-                                                .id("playlist-refresh")
-                                                .h(px(36.0))
-                                                .px_4()
-                                                .gap_2()
-                                                .items_center()
-                                                .rounded_full()
-                                                .border_1()
-                                                .border_color(ytm.border_strong)
-                                                .text_color(ytm.text_primary)
-                                                .text_xs()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .cursor_pointer()
-                                                .hover(move |s| s.bg(ytm.hover))
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.load_playlist(reload_id.clone(), cx);
-                                                }))
-                                                .child(Icon::new(IconName::RotateCw).size_3())
-                                                .child("Refresh"),
-                                        ),
+                                        }),
                                 ),
+                        )
+                        // Right virtualized track list column.
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .min_h_0()
+                                .h_full()
+                                .child(if count == 0 {
+                                    div()
+                                        .text_sm()
+                                        .text_color(ytm.text_secondary)
+                                        .child("No tracks found in this playlist.")
+                                        .into_any_element()
+                                } else {
+                                    uniform_list(
+                                        "playlist-track-list",
+                                        count,
+                                        cx.processor(|this, range: Range<usize>, _window, cx| {
+                                            let (current_id, tracks_slice): (Option<_>, Vec<_>) = {
+                                                let player = this.player_store.read(cx);
+                                                let catalog = this.catalog_store.read(cx);
+                                                let current_id = player
+                                                    .snapshot
+                                                    .current_track
+                                                    .as_ref()
+                                                    .map(|t| t.id.clone());
+                                                let rows = match &catalog.active_playlist {
+                                                    LoadState::Loaded(pl) => range
+                                                        .filter_map(|idx| {
+                                                            let track =
+                                                                pl.tracks.get(idx)?.clone();
+                                                            let cover_path = track
+                                                                .best_thumbnail(120)
+                                                                .and_then(|t| {
+                                                                    player.cover_path(&t.url)
+                                                                })
+                                                                .map(std::path::Path::to_path_buf);
+                                                            Some((idx, track, cover_path))
+                                                        })
+                                                        .collect(),
+                                                    _ => Vec::new(),
+                                                };
+                                                (current_id, rows)
+                                            };
+                                            let mut items = Vec::with_capacity(tracks_slice.len());
+                                            for (idx, track, cover_path) in tracks_slice {
+                                                let is_playing =
+                                                    current_id.as_ref() == Some(&track.id);
+                                                items.push(track_list::render_track_row(
+                                                    "playlist-track-row",
+                                                    idx,
+                                                    &track,
+                                                    cover_path.as_deref(),
+                                                    is_playing,
+                                                    move |this, cx| {
+                                                        let tracks = match &this
+                                                            .catalog_store
+                                                            .read(cx)
+                                                            .active_playlist
+                                                        {
+                                                            LoadState::Loaded(pl) => {
+                                                                Some(pl.tracks.clone())
+                                                            }
+                                                            _ => None,
+                                                        };
+                                                        if let Some(tracks) = tracks {
+                                                            this.dispatch(AppCommand::PlayTracks {
+                                                                tracks,
+                                                                start_index: idx,
+                                                            });
+                                                        }
+                                                    },
+                                                    cx,
+                                                ));
+                                            }
+                                            items
+                                        }),
+                                    )
+                                    .flex_1()
+                                    .min_h_0()
+                                    .w_full()
+                                    .into_any_element()
+                                }),
                         ),
                 )
-                .child(if count == 0 {
-                    div()
-                        .text_sm()
-                        .text_color(ytm.text_secondary)
-                        .child("No tracks found in this playlist.")
-                        .into_any_element()
-                } else {
-                    uniform_list(
-                        "playlist-track-list",
-                        count,
-                        cx.processor(|this, range: Range<usize>, _window, cx| {
-                            let (current_id, tracks_slice): (Option<_>, Vec<_>) = {
-                                let player = this.player_store.read(cx);
-                                let catalog = this.catalog_store.read(cx);
-                                let current_id =
-                                    player.snapshot.current_track.as_ref().map(|t| t.id.clone());
-                                let rows = match &catalog.active_playlist {
-                                    LoadState::Loaded(pl) => range
-                                        .filter_map(|idx| {
-                                            let track = pl.tracks.get(idx)?.clone();
-                                            let cover_path = track
-                                                .best_thumbnail(120)
-                                                .and_then(|t| player.cover_path(&t.url))
-                                                .map(std::path::Path::to_path_buf);
-                                            Some((idx, track, cover_path))
-                                        })
-                                        .collect(),
-                                    _ => Vec::new(),
-                                };
-                                (current_id, rows)
-                            };
-                            let mut items = Vec::with_capacity(tracks_slice.len());
-                            for (idx, track, cover_path) in tracks_slice {
-                                let is_playing = current_id.as_ref() == Some(&track.id);
-                                items.push(track_list::render_track_row(
-                                    "playlist-track-row",
-                                    idx,
-                                    &track,
-                                    cover_path.as_deref(),
-                                    is_playing,
-                                    move |this, cx| {
-                                        let tracks = match &this
-                                            .catalog_store
-                                            .read(cx)
-                                            .active_playlist
-                                        {
-                                            LoadState::Loaded(pl) => Some(pl.tracks.clone()),
-                                            _ => None,
-                                        };
-                                        if let Some(tracks) = tracks {
-                                            this.dispatch(AppCommand::PlayTracks {
-                                                tracks,
-                                                start_index: idx,
-                                            });
-                                        }
-                                    },
-                                    cx,
-                                ));
-                            }
-                            items
-                        }),
-                    )
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .into_any_element()
-                })
                 .into_any_element()
         }
     }
@@ -522,361 +599,420 @@ fn render_artist_page(shell: &AppShell, id: &ArtistId, cx: &mut Context<AppShell
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
+                .items_center()
                 .px_8()
                 .py_6()
-                .gap_8()
-                // YouTube Music Artist Hero Header.
                 .child(
-                    h_flex()
-                        .items_center()
-                        .gap_6()
-                        .child(track_list::render_circle_cover_art(
-                            cover.as_deref(),
-                            160.0,
-                            cx,
-                        ))
+                    v_flex()
+                        .w_full()
+                        .max_w(px(1280.0))
+                        .gap_8()
+                        // YouTube Music Artist Hero Header.
                         .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .gap_2()
+                            h_flex()
+                                .items_center()
+                                .gap_6()
+                                .child(track_list::render_circle_cover_art(
+                                    cover.as_deref(),
+                                    160.0,
+                                    cx,
+                                ))
                                 .child(
-                                    div()
-                                        .text_3xl()
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(ytm.text_primary)
-                                        .truncate()
-                                        .child(name),
-                                )
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .text_color(ytm.text_secondary)
-                                        .child(subscribers),
-                                )
-                                .child(
-                                    h_flex()
-                                        .items_center()
-                                        .gap_3()
-                                        .pt_2()
-                                        .when(!artist.top_tracks.is_empty(), |row| {
-                                            row.child(
-                                                h_flex()
-                                                    .id("artist-play-top")
-                                                    .h(px(36.0))
-                                                    .px_5()
-                                                    .gap_2()
-                                                    .items_center()
-                                                    .rounded_full()
-                                                    .bg(ytm.pill_bg)
-                                                    .text_color(ytm.pill_fg)
-                                                    .text_sm()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .cursor_pointer()
-                                                    .hover(move |s| s.bg(ytm.pill_bg.opacity(0.88)))
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        let tracks = match &this
-                                                            .catalog_store
-                                                            .read(cx)
-                                                            .active_artist
-                                                        {
-                                                            LoadState::Loaded(artist)
-                                                                if !artist.top_tracks.is_empty() =>
-                                                            {
-                                                                Some(artist.top_tracks.clone())
-                                                            }
-                                                            _ => None,
-                                                        };
-                                                        if let Some(tracks) = tracks {
-                                                            this.dispatch(AppCommand::PlayTracks {
-                                                                tracks,
-                                                                start_index: 0,
-                                                            });
-                                                        }
-                                                    }))
-                                                    .child(Icon::new(IconName::Play).size_4())
-                                                    .child("Play"),
-                                            )
-                                        })
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap_2()
                                         .child(
-                                            h_flex()
-                                                .id("artist-subscribe")
-                                                .h(px(36.0))
-                                                .px_5()
-                                                .items_center()
-                                                .rounded_full()
-                                                .border_1()
-                                                .border_color(if is_subscribed {
-                                                    ytm.border_strong
-                                                } else {
-                                                    ytm.brand_red
-                                                })
-                                                .bg(if is_subscribed {
-                                                    ytm.hover
-                                                } else {
-                                                    ytm.brand_red
-                                                })
-                                                .text_color(if is_subscribed {
-                                                    ytm.text_primary
-                                                } else {
-                                                    pure_white
-                                                })
+                                            div()
+                                                .text_3xl()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(ytm.text_primary)
+                                                .truncate()
+                                                .child(name),
+                                        )
+                                        .child(
+                                            div()
                                                 .text_sm()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .cursor_pointer()
-                                                .hover(move |s| {
-                                                    if is_subscribed {
-                                                        s.bg(ytm.hover_strong)
-                                                    } else {
-                                                        s.bg(ytm.brand_red.opacity(0.88))
-                                                    }
-                                                })
-                                                .on_click(cx.listener(move |this, _, _, _| {
-                                                    this.dispatch(AppCommand::SetArtistSubscribed {
-                                                        channel_id: sub_channel_id.clone(),
-                                                        subscribed: !is_subscribed,
-                                                    });
-                                                }))
-                                                .child(if is_subscribed {
-                                                    "Subscribed"
-                                                } else {
-                                                    "Subscribe"
-                                                }),
+                                                .text_color(ytm.text_secondary)
+                                                .child(subscribers),
                                         )
                                         .child(
                                             h_flex()
-                                                .id("artist-refresh")
-                                                .h(px(36.0))
-                                                .px_4()
-                                                .gap_2()
                                                 .items_center()
-                                                .rounded_full()
-                                                .border_1()
-                                                .border_color(ytm.border_strong)
-                                                .text_color(ytm.text_primary)
-                                                .text_xs()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .cursor_pointer()
-                                                .hover(move |s| s.bg(ytm.hover))
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.load_artist(reload_id.clone(), cx);
-                                                }))
-                                                .child(Icon::new(IconName::RotateCw).size_3())
-                                                .child("Refresh"),
+                                                .gap_3()
+                                                .pt_2()
+                                                .when(!artist.top_tracks.is_empty(), |row| {
+                                                    row.child(
+                                                        h_flex()
+                                                            .id("artist-play-top")
+                                                            .h(px(36.0))
+                                                            .px_5()
+                                                            .gap_2()
+                                                            .items_center()
+                                                            .rounded_full()
+                                                            .bg(ytm.pill_bg)
+                                                            .text_color(ytm.pill_fg)
+                                                            .text_sm()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .cursor_pointer()
+                                                            .hover(move |s| {
+                                                                s.bg(ytm.pill_bg.opacity(0.88))
+                                                            })
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    let tracks = match &this
+                                                                        .catalog_store
+                                                                        .read(cx)
+                                                                        .active_artist
+                                                                    {
+                                                                        LoadState::Loaded(
+                                                                            artist,
+                                                                        ) if !artist
+                                                                            .top_tracks
+                                                                            .is_empty() =>
+                                                                        {
+                                                                            Some(
+                                                                                artist
+                                                                                    .top_tracks
+                                                                                    .clone(),
+                                                                            )
+                                                                        }
+                                                                        _ => None,
+                                                                    };
+                                                                    if let Some(tracks) = tracks {
+                                                                        this.dispatch(
+                                                                            AppCommand::PlayTracks {
+                                                                                tracks,
+                                                                                start_index: 0,
+                                                                            },
+                                                                        );
+                                                                    }
+                                                                },
+                                                            ))
+                                                            .child(Icon::new(IconName::Play).size_4())
+                                                            .child("Play"),
+                                                    )
+                                                })
+                                                .child(
+                                                    h_flex()
+                                                        .id("artist-subscribe")
+                                                        .h(px(36.0))
+                                                        .px_5()
+                                                        .items_center()
+                                                        .rounded_full()
+                                                        .border_1()
+                                                        .border_color(if is_subscribed {
+                                                            ytm.border_strong
+                                                        } else {
+                                                            ytm.brand_red
+                                                        })
+                                                        .bg(if is_subscribed {
+                                                            ytm.hover
+                                                        } else {
+                                                            ytm.brand_red
+                                                        })
+                                                        .text_color(if is_subscribed {
+                                                            ytm.text_primary
+                                                        } else {
+                                                            pure_white
+                                                        })
+                                                        .text_sm()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .cursor_pointer()
+                                                        .hover(move |s| {
+                                                            if is_subscribed {
+                                                                s.bg(ytm.hover_strong)
+                                                            } else {
+                                                                s.bg(ytm.brand_red.opacity(0.88))
+                                                            }
+                                                        })
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, _| {
+                                                                this.dispatch(
+                                                                    AppCommand::SetArtistSubscribed {
+                                                                        channel_id: sub_channel_id
+                                                                            .clone(),
+                                                                        subscribed: !is_subscribed,
+                                                                    },
+                                                                );
+                                                            },
+                                                        ))
+                                                        .child(if is_subscribed {
+                                                            "Subscribed"
+                                                        } else {
+                                                            "Subscribe"
+                                                        }),
+                                                )
+                                                .child(
+                                                    h_flex()
+                                                        .id("artist-refresh")
+                                                        .h(px(36.0))
+                                                        .px_4()
+                                                        .gap_2()
+                                                        .items_center()
+                                                        .rounded_full()
+                                                        .border_1()
+                                                        .border_color(ytm.border_strong)
+                                                        .text_color(ytm.text_primary)
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .cursor_pointer()
+                                                        .hover(move |s| s.bg(ytm.hover))
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.load_artist(
+                                                                    reload_id.clone(),
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                        .child(
+                                                            Icon::new(IconName::RotateCw).size_3(),
+                                                        )
+                                                        .child("Refresh"),
+                                                ),
                                         ),
                                 ),
-                        ),
+                        )
+                        .when(!artist.top_tracks.is_empty(), |col| {
+                            let rows: Vec<_> = artist
+                                .top_tracks
+                                .iter()
+                                .enumerate()
+                                .map(|(idx, track)| {
+                                    let is_playing = current_id.as_ref() == Some(&track.id);
+                                    let cover = track
+                                        .best_thumbnail(120)
+                                        .and_then(|t| shell.player_store.read(cx).cover_path(&t.url))
+                                        .map(std::path::Path::to_path_buf);
+                                    track_list::render_track_row(
+                                        "artist-top-track",
+                                        idx,
+                                        track,
+                                        cover.as_deref(),
+                                        is_playing,
+                                        move |this, cx| {
+                                            let tracks =
+                                                match &this.catalog_store.read(cx).active_artist {
+                                                    LoadState::Loaded(artist) => {
+                                                        Some(artist.top_tracks.clone())
+                                                    }
+                                                    _ => None,
+                                                };
+                                            if let Some(tracks) = tracks {
+                                                this.dispatch(AppCommand::PlayTracks {
+                                                    tracks,
+                                                    start_index: idx,
+                                                });
+                                            }
+                                        },
+                                        cx,
+                                    )
+                                })
+                                .collect();
+
+                            col.child(
+                                v_flex()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .text_2xl()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(ytm.text_primary)
+                                            .child("Songs"),
+                                    )
+                                    .child(v_flex().children(rows)),
+                            )
+                        })
+                        .when(!artist.albums.is_empty(), |col| {
+                            let cards: Vec<_> = artist
+                                .albums
+                                .iter()
+                                .enumerate()
+                                .map(|(idx, album)| {
+                                    let cover = track_list::pick_thumbnail_url(&album.thumbnails, 256)
+                                        .and_then(|url| shell.player_store.read(cx).cover_path(url))
+                                        .map(std::path::Path::to_path_buf);
+                                    let subtitle = album
+                                        .year
+                                        .map(|y| y.to_string())
+                                        .unwrap_or_else(|| "Album".to_owned());
+                                    track_list::render_nav_card(
+                                        "artist-album",
+                                        idx,
+                                        album.title.clone(),
+                                        subtitle,
+                                        cover.as_deref(),
+                                        Route::Album(album.id.clone()),
+                                        cx,
+                                    )
+                                })
+                                .collect();
+
+                            col.child(
+                                v_flex()
+                                    .gap_4()
+                                    .child(
+                                        div()
+                                            .text_2xl()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(ytm.text_primary)
+                                            .child("Albums"),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .id("artist-albums-carousel")
+                                            .w_full()
+                                            .overflow_x_scroll()
+                                            .gap_5()
+                                            .pb_2()
+                                            .children(cards),
+                                    ),
+                            )
+                        })
+                        .when(!artist.singles.is_empty(), |col| {
+                            let cards: Vec<_> = artist
+                                .singles
+                                .iter()
+                                .enumerate()
+                                .map(|(idx, single)| {
+                                    let cover = track_list::pick_thumbnail_url(&single.thumbnails, 256)
+                                        .and_then(|url| shell.player_store.read(cx).cover_path(url))
+                                        .map(std::path::Path::to_path_buf);
+                                    let subtitle = single
+                                        .year
+                                        .map(|y| y.to_string())
+                                        .unwrap_or_else(|| "Single".to_owned());
+                                    track_list::render_nav_card(
+                                        "artist-single",
+                                        idx,
+                                        single.title.clone(),
+                                        subtitle,
+                                        cover.as_deref(),
+                                        Route::Album(single.id.clone()),
+                                        cx,
+                                    )
+                                })
+                                .collect();
+
+                            col.child(
+                                v_flex()
+                                    .gap_4()
+                                    .child(
+                                        div()
+                                            .text_2xl()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(ytm.text_primary)
+                                            .child("Singles"),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .id("artist-singles-carousel")
+                                            .w_full()
+                                            .overflow_x_scroll()
+                                            .gap_5()
+                                            .pb_2()
+                                            .children(cards),
+                                    ),
+                            )
+                        })
+                        .when(!artist.videos.is_empty(), |col| {
+                            let rows: Vec<_> = artist
+                                .videos
+                                .iter()
+                                .enumerate()
+                                .map(|(idx, track)| {
+                                    let is_playing = current_id.as_ref() == Some(&track.id);
+                                    let cover = track
+                                        .best_thumbnail(120)
+                                        .and_then(|t| shell.player_store.read(cx).cover_path(&t.url))
+                                        .map(std::path::Path::to_path_buf);
+                                    track_list::render_track_row(
+                                        "artist-video-row",
+                                        idx,
+                                        track,
+                                        cover.as_deref(),
+                                        is_playing,
+                                        move |this, cx| {
+                                            let tracks =
+                                                match &this.catalog_store.read(cx).active_artist {
+                                                    LoadState::Loaded(artist) => {
+                                                        Some(artist.videos.clone())
+                                                    }
+                                                    _ => None,
+                                                };
+                                            if let Some(tracks) = tracks {
+                                                this.dispatch(AppCommand::PlayTracks {
+                                                    tracks,
+                                                    start_index: idx,
+                                                });
+                                            }
+                                        },
+                                        cx,
+                                    )
+                                })
+                                .collect();
+
+                            col.child(
+                                v_flex()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .text_2xl()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(ytm.text_primary)
+                                            .child("Videos"),
+                                    )
+                                    .child(v_flex().children(rows)),
+                            )
+                        })
+                        .when(!artist.related_artists.is_empty(), |col| {
+                            let cards: Vec<_> = artist
+                                .related_artists
+                                .iter()
+                                .enumerate()
+                                .map(|(idx, rel)| {
+                                    let cover = track_list::pick_thumbnail_url(&rel.thumbnails, 256)
+                                        .and_then(|url| shell.player_store.read(cx).cover_path(url))
+                                        .map(std::path::Path::to_path_buf);
+                                    let subtitle = rel
+                                        .subscribers
+                                        .clone()
+                                        .unwrap_or_else(|| "Artist".to_owned());
+                                    track_list::render_artist_card(
+                                        "artist-related",
+                                        idx,
+                                        rel.name.clone(),
+                                        subtitle,
+                                        cover.as_deref(),
+                                        Route::Artist(rel.id.clone()),
+                                        cx,
+                                    )
+                                })
+                                .collect();
+
+                            col.child(
+                                v_flex()
+                                    .gap_4()
+                                    .child(
+                                        div()
+                                            .text_2xl()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(ytm.text_primary)
+                                            .child("Fans might also like"),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .id("artist-related-carousel")
+                                            .w_full()
+                                            .overflow_x_scroll()
+                                            .gap_5()
+                                            .pb_2()
+                                            .children(cards),
+                                    ),
+                            )
+                        }),
                 )
-                .when(!artist.top_tracks.is_empty(), |col| {
-                    let rows: Vec<_> = artist
-                        .top_tracks
-                        .iter()
-                        .enumerate()
-                        .map(|(idx, track)| {
-                            let is_playing = current_id.as_ref() == Some(&track.id);
-                            let cover = track
-                                .best_thumbnail(120)
-                                .and_then(|t| shell.player_store.read(cx).cover_path(&t.url))
-                                .map(std::path::Path::to_path_buf);
-                            track_list::render_track_row(
-                                "artist-top-track",
-                                idx,
-                                track,
-                                cover.as_deref(),
-                                is_playing,
-                                move |this, cx| {
-                                    let tracks = match &this.catalog_store.read(cx).active_artist {
-                                        LoadState::Loaded(artist) => {
-                                            Some(artist.top_tracks.clone())
-                                        }
-                                        _ => None,
-                                    };
-                                    if let Some(tracks) = tracks {
-                                        this.dispatch(AppCommand::PlayTracks {
-                                            tracks,
-                                            start_index: idx,
-                                        });
-                                    }
-                                },
-                                cx,
-                            )
-                        })
-                        .collect();
-
-                    col.child(
-                        v_flex()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .text_2xl()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(ytm.text_primary)
-                                    .child("Songs"),
-                            )
-                            .child(v_flex().children(rows)),
-                    )
-                })
-                .when(!artist.albums.is_empty(), |col| {
-                    let cards: Vec<_> = artist
-                        .albums
-                        .iter()
-                        .enumerate()
-                        .map(|(idx, album)| {
-                            let cover = track_list::pick_thumbnail_url(&album.thumbnails, 256)
-                                .and_then(|url| shell.player_store.read(cx).cover_path(url))
-                                .map(std::path::Path::to_path_buf);
-                            let subtitle = album
-                                .year
-                                .map(|y| y.to_string())
-                                .unwrap_or_else(|| "Album".to_owned());
-                            track_list::render_nav_card(
-                                "artist-album",
-                                idx,
-                                album.title.clone(),
-                                subtitle,
-                                cover.as_deref(),
-                                Route::Album(album.id.clone()),
-                                cx,
-                            )
-                        })
-                        .collect();
-
-                    col.child(
-                        v_flex()
-                            .gap_4()
-                            .child(
-                                div()
-                                    .text_2xl()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(ytm.text_primary)
-                                    .child("Albums"),
-                            )
-                            .child(h_flex().flex_wrap().gap_4().children(cards)),
-                    )
-                })
-                .when(!artist.singles.is_empty(), |col| {
-                    let cards: Vec<_> = artist
-                        .singles
-                        .iter()
-                        .enumerate()
-                        .map(|(idx, single)| {
-                            let cover = track_list::pick_thumbnail_url(&single.thumbnails, 256)
-                                .and_then(|url| shell.player_store.read(cx).cover_path(url))
-                                .map(std::path::Path::to_path_buf);
-                            let subtitle = single
-                                .year
-                                .map(|y| y.to_string())
-                                .unwrap_or_else(|| "Single".to_owned());
-                            track_list::render_nav_card(
-                                "artist-single",
-                                idx,
-                                single.title.clone(),
-                                subtitle,
-                                cover.as_deref(),
-                                Route::Album(single.id.clone()),
-                                cx,
-                            )
-                        })
-                        .collect();
-
-                    col.child(
-                        v_flex()
-                            .gap_4()
-                            .child(
-                                div()
-                                    .text_2xl()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(ytm.text_primary)
-                                    .child("Singles"),
-                            )
-                            .child(h_flex().flex_wrap().gap_4().children(cards)),
-                    )
-                })
-                .when(!artist.videos.is_empty(), |col| {
-                    let rows: Vec<_> = artist
-                        .videos
-                        .iter()
-                        .enumerate()
-                        .map(|(idx, track)| {
-                            let is_playing = current_id.as_ref() == Some(&track.id);
-                            let cover = track
-                                .best_thumbnail(120)
-                                .and_then(|t| shell.player_store.read(cx).cover_path(&t.url))
-                                .map(std::path::Path::to_path_buf);
-                            track_list::render_track_row(
-                                "artist-video-row",
-                                idx,
-                                track,
-                                cover.as_deref(),
-                                is_playing,
-                                move |this, cx| {
-                                    let tracks = match &this.catalog_store.read(cx).active_artist {
-                                        LoadState::Loaded(artist) => Some(artist.videos.clone()),
-                                        _ => None,
-                                    };
-                                    if let Some(tracks) = tracks {
-                                        this.dispatch(AppCommand::PlayTracks {
-                                            tracks,
-                                            start_index: idx,
-                                        });
-                                    }
-                                },
-                                cx,
-                            )
-                        })
-                        .collect();
-
-                    col.child(
-                        v_flex()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .text_2xl()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(ytm.text_primary)
-                                    .child("Videos"),
-                            )
-                            .child(v_flex().children(rows)),
-                    )
-                })
-                .when(!artist.related_artists.is_empty(), |col| {
-                    let cards: Vec<_> = artist
-                        .related_artists
-                        .iter()
-                        .enumerate()
-                        .map(|(idx, rel)| {
-                            let cover = track_list::pick_thumbnail_url(&rel.thumbnails, 256)
-                                .and_then(|url| shell.player_store.read(cx).cover_path(url))
-                                .map(std::path::Path::to_path_buf);
-                            let subtitle = rel
-                                .subscribers
-                                .clone()
-                                .unwrap_or_else(|| "Artist".to_owned());
-                            track_list::render_artist_card(
-                                "artist-related",
-                                idx,
-                                rel.name.clone(),
-                                subtitle,
-                                cover.as_deref(),
-                                Route::Artist(rel.id.clone()),
-                                cx,
-                            )
-                        })
-                        .collect();
-
-                    col.child(
-                        v_flex()
-                            .gap_4()
-                            .child(
-                                div()
-                                    .text_2xl()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(ytm.text_primary)
-                                    .child("Fans might also like"),
-                            )
-                            .child(h_flex().flex_wrap().gap_4().children(cards)),
-                    )
-                })
                 .into_any_element()
         }
     }
@@ -886,10 +1022,14 @@ fn render_detail_loading(message: &'static str, cx: &Context<AppShell>) -> AnyEl
     let ytm = ytm_palette(cx.theme());
     v_flex()
         .flex_1()
+        .w_full()
+        .items_center()
         .px_8()
         .py_6()
         .child(
             v_flex()
+                .w_full()
+                .max_w(px(1280.0))
                 .p_6()
                 .rounded_lg()
                 .bg(ytm.surface)
@@ -915,10 +1055,14 @@ fn render_detail_error(
     let ytm = ytm_palette(cx.theme());
     v_flex()
         .flex_1()
+        .w_full()
+        .items_center()
         .px_8()
         .py_6()
         .child(
             v_flex()
+                .w_full()
+                .max_w(px(1280.0))
                 .p_6()
                 .gap_3()
                 .rounded_lg()

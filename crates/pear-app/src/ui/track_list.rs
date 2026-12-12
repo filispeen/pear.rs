@@ -182,6 +182,23 @@ pub fn render_card_cover_art(
     container.into_any_element()
 }
 
+/// Renders the iconic YouTube Music purple/indigo thumbs-up cover art for Liked Music
+/// when no cached thumbnail is available yet.
+pub fn render_liked_music_cover_art(size_px: f32) -> AnyElement {
+    div()
+        .size(px(size_px))
+        .flex_shrink_0()
+        .rounded_lg()
+        .overflow_hidden()
+        .bg(hsla(0.76, 0.72, 0.58, 1.0))
+        .text_color(hsla(0.0, 0.0, 1.0, 1.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(Icon::new(IconName::ThumbsUp).size_6())
+        .into_any_element()
+}
+
 /// Renders a circular artist avatar thumbnail from a cached local PNG path, or a clean placeholder.
 pub fn render_circle_cover_art(path: Option<&Path>, size_px: f32, cx: &App) -> AnyElement {
     let ytm = ytm_palette(cx.theme());
@@ -564,6 +581,7 @@ pub fn render_browse_section(
                         v_flex()
                             .id(("browse-track", card_key))
                             .w(px(200.0))
+                            .flex_shrink_0()
                             .p_2()
                             .gap_2()
                             .rounded_lg()
@@ -575,7 +593,7 @@ pub fn render_browse_section(
                                     start_index: start_idx,
                                 });
                             }))
-                            .child(render_card_cover_art(cover.as_deref(), 184.0, true, cx))
+                            .child(render_card_cover_art(cover.as_deref(), 184.0, false, cx))
                             .child(
                                 div()
                                     .text_sm()
@@ -663,7 +681,13 @@ pub fn render_browse_section(
                 }
             }
         }
-        h_flex().flex_wrap().gap_4().children(cards)
+        h_flex()
+            .id(("shelf-carousel", section_idx))
+            .w_full()
+            .overflow_x_scroll()
+            .gap_5()
+            .pb_2()
+            .children(cards)
     };
 
     v_flex()
@@ -707,6 +731,7 @@ pub fn render_nav_card(
     v_flex()
         .id((id_prefix, key))
         .w(px(200.0))
+        .flex_shrink_0()
         .p_2()
         .gap_2()
         .rounded_lg()
@@ -715,7 +740,7 @@ pub fn render_nav_card(
         .on_click(cx.listener(move |this, _, _, cx| {
             this.navigate(route.clone(), cx);
         }))
-        .child(render_card_cover_art(cover, 184.0, true, cx))
+        .child(render_card_cover_art(cover, 184.0, false, cx))
         .child(
             div()
                 .text_sm()
@@ -748,6 +773,7 @@ pub fn render_artist_card(
     v_flex()
         .id((id_prefix, key))
         .w(px(200.0))
+        .flex_shrink_0()
         .p_2()
         .gap_2()
         .items_center()

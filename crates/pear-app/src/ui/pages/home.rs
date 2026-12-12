@@ -13,8 +13,8 @@ use crate::router::Route;
 use crate::theme::ytm_palette;
 use crate::ui::track_list;
 
-/// Home screen displaying live YouTube Music mood filters, shelves, continuations,
-/// and quick queue resume.
+/// Home screen displaying live YouTube Music mood filters, single-row carousels,
+/// continuations, and quick queue resume inside a centered content column.
 pub fn render_home(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoElement {
     let ytm = ytm_palette(cx.theme());
     let (home_sections, has_more, moods) = {
@@ -48,187 +48,193 @@ pub fn render_home(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoEle
         .flex_1()
         .min_h_0()
         .overflow_y_scroll()
+        .items_center()
         .px_8()
         .py_6()
-        .gap_8()
-        // Top row: optional mood filter chips (when loaded) + subtle Refresh action.
         .child(
-            h_flex()
+            v_flex()
                 .w_full()
-                .items_center()
-                .justify_between()
-                .gap_4()
+                .max_w(px(1280.0))
+                .gap_8()
+                // Top row: translucent YTM mood filter chips + subtle Refresh action.
                 .child(
                     h_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .flex_wrap()
-                        .gap_2()
-                        .children(moods.into_iter().take(8).enumerate().map(|(idx, mood)| {
-                            let mood_id = mood.id.clone();
-                            track_list::render_ytm_chip(
-                                ("home-mood-chip", idx),
-                                mood.title,
-                                false,
-                                move |this, _, cx| {
-                                    this.select_mood(Some(mood_id.clone()), cx);
-                                    this.navigate(Route::Explore, cx);
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap_4()
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .flex_wrap()
+                                .gap_2()
+                                .children(moods.into_iter().take(10).enumerate().map(|(idx, mood)| {
+                                    let mood_id = mood.id.clone();
+                                    track_list::render_ytm_chip(
+                                        ("home-mood-chip", idx),
+                                        mood.title,
+                                        false,
+                                        move |this, _, cx| {
+                                            this.select_mood(Some(mood_id.clone()), cx);
+                                            this.navigate(Route::Explore, cx);
+                                        },
+                                        cx,
+                                    )
+                                })),
+                        )
+                        .child(
+                            Button::new("home-refresh")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::RotateCw)
+                                .label("Refresh")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.load_home(cx);
+                                })),
+                        ),
+                )
+                .child(match &home_sections {
+                    LoadState::Idle | LoadState::Loading => v_flex()
+                        .p_6()
+                        .rounded_lg()
+                        .bg(ytm.surface)
+                        .border_1()
+                        .border_color(ytm.divider)
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(ytm.text_secondary)
+                                .child("Loading YouTube Music home feed..."),
+                        )
+                        .into_any_element(),
+                    LoadState::Error(err) => v_flex()
+                        .p_6()
+                        .gap_3()
+                        .rounded_lg()
+                        .bg(ytm.surface)
+                        .border_1()
+                        .border_color(ytm.divider)
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(ytm.text_primary)
+                                .child("Could not load Home feed"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(ytm.text_secondary)
+                                .child(err.clone()),
+                        )
+                        .child(
+                            h_flex().child(
+                                Button::new("home-retry")
+                                    .outline()
+                                    .small()
+                                    .label("Retry")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.load_home(cx);
+                                    })),
+                            ),
+                        )
+                        .into_any_element(),
+                    LoadState::Loaded(sections) if sections.is_empty() => v_flex()
+                        .p_6()
+                        .rounded_lg()
+                        .bg(ytm.surface)
+                        .border_1()
+                        .border_color(ytm.divider)
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(ytm.text_secondary)
+                                .child("No sections returned by YouTube Music."),
+                        )
+                        .into_any_element(),
+                    LoadState::Loaded(sections) => v_flex()
+                        .gap_8()
+                        .children(
+                            sections
+                                .iter()
+                                .enumerate()
+                                .map(|(idx, section)| {
+                                    track_list::render_browse_section(idx, section, shell, cx)
+                                }),
+                        )
+                        .when(has_more, |col| {
+                            col.child(
+                                h_flex().justify_center().pt_2().child(
+                                    div()
+                                        .id("home-load-more")
+                                        .h(px(36.0))
+                                        .px_5()
+                                        .rounded_full()
+                                        .bg(ytm.chip_bg)
+                                        .border_1()
+                                        .border_color(ytm.divider)
+                                        .text_color(ytm.text_primary)
+                                        .text_sm()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .flex()
+                                        .items_center()
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(ytm.chip_hover))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.catalog_store.update(cx, |catalog, cx| {
+                                                catalog.load_home_more(cx);
+                                            });
+                                        }))
+                                        .child("Load more"),
+                                ),
+                            )
+                        })
+                        .into_any_element(),
+                })
+                .when(!quick_queue.is_empty(), |col| {
+                    let quick_rows: Vec<_> = quick_queue
+                        .iter()
+                        .enumerate()
+                        .map(|(index, (track, cover))| {
+                            let is_current = current_idx == Some(index);
+                            track_list::render_track_row(
+                                "home-queue-row",
+                                index,
+                                track,
+                                cover.as_deref(),
+                                is_current,
+                                move |this, _| {
+                                    this.dispatch(AppCommand::JumpToQueueIndex(index));
                                 },
                                 cx,
                             )
-                        })),
-                )
-                .child(
-                    Button::new("home-refresh")
-                        .ghost()
-                        .xsmall()
-                        .icon(IconName::RotateCw)
-                        .label("Refresh")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.load_home(cx);
-                        })),
-                ),
-        )
-        .child(match &home_sections {
-            LoadState::Idle | LoadState::Loading => v_flex()
-                .p_6()
-                .rounded_lg()
-                .bg(ytm.surface)
-                .border_1()
-                .border_color(ytm.divider)
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(ytm.text_secondary)
-                        .child("Loading YouTube Music home feed..."),
-                )
-                .into_any_element(),
-            LoadState::Error(err) => v_flex()
-                .p_6()
-                .gap_3()
-                .rounded_lg()
-                .bg(ytm.surface)
-                .border_1()
-                .border_color(ytm.divider)
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(ytm.text_primary)
-                        .child("Could not load Home feed"),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(ytm.text_secondary)
-                        .child(err.clone()),
-                )
-                .child(
-                    h_flex().child(
-                        Button::new("home-retry")
-                            .outline()
-                            .small()
-                            .label("Retry")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.load_home(cx);
-                            })),
-                    ),
-                )
-                .into_any_element(),
-            LoadState::Loaded(sections) if sections.is_empty() => v_flex()
-                .p_6()
-                .rounded_lg()
-                .bg(ytm.surface)
-                .border_1()
-                .border_color(ytm.divider)
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(ytm.text_secondary)
-                        .child("No sections returned by YouTube Music."),
-                )
-                .into_any_element(),
-            LoadState::Loaded(sections) => v_flex()
-                .gap_8()
-                .children(
-                    sections
-                        .iter()
-                        .enumerate()
-                        .map(|(idx, section)| {
-                            track_list::render_browse_section(idx, section, shell, cx)
-                        }),
-                )
-                .when(has_more, |col| {
-                    col.child(
-                        h_flex().justify_center().pt_2().child(
-                            div()
-                                .id("home-load-more")
-                                .h(px(36.0))
-                                .px_5()
-                                .rounded_full()
-                                .bg(ytm.chip_bg)
-                                .border_1()
-                                .border_color(ytm.divider)
-                                .text_color(ytm.text_primary)
-                                .text_sm()
-                                .font_weight(FontWeight::MEDIUM)
-                                .flex()
-                                .items_center()
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(ytm.chip_hover))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.catalog_store.update(cx, |catalog, cx| {
-                                        catalog.load_home_more(cx);
-                                    });
-                                }))
-                                .child("Load more"),
-                        ),
-                    )
-                })
-                .into_any_element(),
-        })
-        .when(!quick_queue.is_empty(), |col| {
-            let quick_rows: Vec<_> = quick_queue
-                .iter()
-                .enumerate()
-                .map(|(index, (track, cover))| {
-                    let is_current = current_idx == Some(index);
-                    track_list::render_track_row(
-                        "home-queue-row",
-                        index,
-                        track,
-                        cover.as_deref(),
-                        is_current,
-                        move |this, _| {
-                            this.dispatch(AppCommand::JumpToQueueIndex(index));
-                        },
-                        cx,
-                    )
-                })
-                .collect();
+                        })
+                        .collect();
 
-            col.child(
-                v_flex()
-                    .gap_3()
-                    .child(
+                    col.child(
                         v_flex()
-                            .gap_1()
+                            .gap_3()
                             .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(ytm.text_secondary)
-                                    .child("FROM YOUR QUEUE"),
+                                v_flex()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(ytm.text_secondary)
+                                            .child("FROM YOUR QUEUE"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_2xl()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(ytm.text_primary)
+                                            .child("Continue listening"),
+                                    ),
                             )
-                            .child(
-                                div()
-                                    .text_2xl()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(ytm.text_primary)
-                                    .child("Continue listening"),
-                            ),
+                            .child(v_flex().children(quick_rows)),
                     )
-                    .child(v_flex().children(quick_rows)),
-            )
-        })
+                }),
+        )
 }

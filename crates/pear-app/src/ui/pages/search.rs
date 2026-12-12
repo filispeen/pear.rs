@@ -33,9 +33,14 @@ pub fn render_search(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoE
         .flex_1()
         .min_h_0()
         .overflow_y_scroll()
+        .items_center()
         .px_8()
         .py_6()
-        .gap_6()
+        .child(
+            v_flex()
+                .w_full()
+                .max_w(px(1280.0))
+                .gap_6()
         .child(
             v_flex()
                 .w_full()
@@ -200,7 +205,8 @@ pub fn render_search(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoE
                 )
                 .into_any_element(),
             LoadState::Loaded(results) => render_search_results(shell, results, cx),
-        })
+        }),
+        )
 }
 
 fn render_search_results(

@@ -492,7 +492,7 @@ impl AppShell {
             config,
             compact_sidebar,
             mini_player_mode: false,
-            right_panel_open: true,
+            right_panel_open: false,
             right_panel_tab: RightPanelTab::Queue,
             library_tab: LibraryTab::Playlists,
             search_input,
