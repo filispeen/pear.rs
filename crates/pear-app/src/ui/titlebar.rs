@@ -13,14 +13,14 @@ use crate::app::AppShell;
 use crate::router::Route;
 use crate::theme::ytm_palette;
 
-const TITLEBAR_HEIGHT_PX: f32 = 52.0;
-const CAPTION_BUTTON_WIDTH_PX: f32 = 42.0;
+const TITLEBAR_HEIGHT_PX: f32 = 64.0;
+const CAPTION_BUTTON_WIDTH_PX: f32 = 44.0;
 
-/// YouTube Music style top navigation bar with brand mark, search bar, account pill,
-/// and native-style caption controls.
+/// YouTube Music top navigation bar (64px) with sidebar toggle, ringed brand mark,
+/// Bauhaus search trigger, account pill, and native-style caption controls.
 ///
-/// Interactive controls are placed outside `WindowControlArea::Drag` regions so Windows
-/// `WM_NCHITTEST` (`HTCAPTION`) never intercepts hover or click events on titlebar buttons.
+/// Interactive controls are placed outside `WindowControlArea::Drag` regions and marked
+/// with `.occlude()` so Windows `WM_NCHITTEST` (`HTCAPTION`) never intercepts clicks.
 #[inline(never)]
 pub fn render_titlebar(
     shell: &AppShell,
@@ -56,41 +56,55 @@ pub fn render_titlebar(
         .border_b_1()
         .border_color(ytm.divider)
         .when(cfg!(target_os = "macos") && !is_fullscreen, |bar| {
-            bar.pl(px(80.0))
+            bar.pl(px(80.0)).pr_4()
         })
         .when(!cfg!(target_os = "macos") || is_fullscreen, |bar| {
-            bar.pl_3()
+            bar.pl_4()
         })
-        // Left cluster: sidebar toggle, YouTube Music brand mark, Back/Forward.
+        // Left cluster: 40x40 guide toggle, YTM ringed red logo + Music wordmark, history arrows.
         .child(
             h_flex()
+                .flex_shrink_0()
                 .items_center()
-                .gap_2()
+                .gap_3()
                 .occlude()
                 .child(
-                    Button::new("tb-toggle-sidebar")
-                        .ghost()
-                        .small()
-                        .icon(sidebar_icon)
-                        .tooltip("Toggle Sidebar (Ctrl+B)")
+                    div()
+                        .id("tb-toggle-sidebar")
+                        .role(Role::Button)
+                        .aria_label("Toggle Sidebar")
+                        .occlude()
+                        .size(px(40.0))
+                        .rounded_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(ytm.text_primary)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(ytm.hover))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.toggle_compact_sidebar(cx);
-                        })),
+                        }))
+                        .child(Icon::new(sidebar_icon).size_4()),
                 )
                 .child(
                     h_flex()
                         .id("tb-brand-home")
+                        .role(Role::Button)
+                        .aria_label("YouTube Music Home")
+                        .occlude()
                         .items_center()
                         .gap_2()
                         .px_1()
                         .py_1()
-                        .rounded_md()
+                        .rounded_lg()
                         .cursor_pointer()
                         .hover(move |s| s.bg(ytm.hover))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.navigate(Route::Home, cx);
                         }))
                         .child(
+                            // YouTube Music 24x24 ringed red badge.
                             div()
                                 .size(px(24.0))
                                 .rounded_full()
@@ -98,12 +112,22 @@ pub fn render_titlebar(
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .text_color(hsla(0.0, 0.0, 1.0, 1.0))
-                                .child(Icon::new(IconName::Play).size_3()),
+                                .child(
+                                    div()
+                                        .size(px(19.0))
+                                        .rounded_full()
+                                        .border_1()
+                                        .border_color(hsla(0.0, 0.0, 1.0, 0.92))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_color(hsla(0.0, 0.0, 1.0, 1.0))
+                                        .child(Icon::new(IconName::Play).size_3()),
+                                ),
                         )
                         .child(
                             div()
-                                .text_base()
+                                .text_lg()
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(ytm.text_primary)
                                 .child("Music"),
@@ -113,7 +137,8 @@ pub fn render_titlebar(
                     h_flex()
                         .items_center()
                         .gap_1()
-                        .pl_2()
+                        .pl_1()
+                        .occlude()
                         .child(
                             Button::new("tb-nav-back")
                                 .ghost()
@@ -147,7 +172,7 @@ pub fn render_titlebar(
                 .flex_shrink_0()
                 .window_control_area(WindowControlArea::Drag),
         )
-        // YouTube Music style search bar (opens Command Palette / quick search).
+        // YouTube Music Bauhaus search box (480px max-width, 40px height, 8px radius).
         .child(
             div()
                 .id("tb-command-palette-trigger")
@@ -155,20 +180,21 @@ pub fn render_titlebar(
                 .aria_label("Search songs, albums, artists, podcasts")
                 .occlude()
                 .flex()
+                .flex_1()
+                .min_w_0()
+                .max_w(px(480.0))
                 .items_center()
                 .justify_between()
-                .flex_shrink_0()
-                .w(px(440.0))
-                .h(px(36.0))
+                .h(px(40.0))
                 .px_3()
                 .rounded_lg()
                 .bg(ytm.search_bg)
                 .border_1()
-                .border_color(ytm.search_border)
+                .border_color(ytm.border_strong)
                 .text_sm()
                 .text_color(ytm.text_secondary)
                 .cursor_pointer()
-                .hover(move |s| s.border_color(ytm.text_secondary))
+                .hover(move |s| s.bg(ytm.hover_strong).border_color(ytm.text_secondary))
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.open_command_palette(window, cx);
                 }))
@@ -186,7 +212,8 @@ pub fn render_titlebar(
                 )
                 .child(
                     div()
-                        .px_1()
+                        .px_2()
+                        .py(px(2.0))
                         .rounded_sm()
                         .bg(ytm.chip_bg)
                         .text_xs()
@@ -207,14 +234,15 @@ pub fn render_titlebar(
         // Right utility cluster: theme toggle + YTM account avatar / Sign in pill.
         .child(
             h_flex()
+                .flex_shrink_0()
                 .items_center()
-                .gap_2()
-                .pr_2()
+                .gap_3()
+                .pr_3()
                 .occlude()
                 .child(
                     Button::new("tb-toggle-theme")
                         .ghost()
-                        .xsmall()
+                        .small()
                         .icon(theme_icon)
                         .tooltip("Switch Light / Dark Theme")
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -245,11 +273,12 @@ fn render_account_badge(
                 .id("tb-account-avatar")
                 .role(Role::Button)
                 .aria_label("Account settings")
-                .size(px(28.0))
+                .occlude()
+                .size(px(32.0))
                 .rounded_full()
                 .bg(cx.theme().primary)
                 .text_color(hsla(0.0, 0.0, 1.0, 1.0))
-                .text_xs()
+                .text_sm()
                 .font_weight(FontWeight::BOLD)
                 .flex()
                 .items_center()
@@ -263,11 +292,12 @@ fn render_account_badge(
         }
         AuthState::SigningIn { .. } => div()
             .id("tb-account-signing-in")
-            .px_3()
-            .h(px(28.0))
+            .occlude()
+            .px_4()
+            .h(px(32.0))
             .rounded_full()
             .bg(ytm.chip_bg)
-            .text_xs()
+            .text_sm()
             .font_weight(FontWeight::MEDIUM)
             .text_color(ytm.text_secondary)
             .flex()
@@ -278,13 +308,14 @@ fn render_account_badge(
             .id("tb-account-sign-in")
             .role(Role::Button)
             .aria_label("Sign in to YouTube Music")
-            .px_3()
-            .h(px(28.0))
+            .occlude()
+            .px_4()
+            .h(px(32.0))
             .rounded_full()
             .bg(ytm.pill_bg)
             .text_color(ytm.pill_fg)
-            .text_xs()
-            .font_weight(FontWeight::SEMIBOLD)
+            .text_sm()
+            .font_weight(FontWeight::MEDIUM)
             .flex()
             .items_center()
             .cursor_pointer()
