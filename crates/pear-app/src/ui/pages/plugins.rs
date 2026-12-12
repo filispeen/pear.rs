@@ -84,7 +84,7 @@ fn render_plugin_card(
         .p_4()
         .gap_3()
         .rounded_lg()
-        .bg(cx.theme().sidebar)
+        .bg(cx.theme().muted)
         .border_1()
         .border_color(if is_enabled {
             cx.theme().primary

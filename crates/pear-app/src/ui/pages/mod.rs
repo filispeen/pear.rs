@@ -7,18 +7,19 @@ pub mod settings;
 
 use std::ops::Range;
 
-use gpui_kit::component::button::Button;
-use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, div, uniform_list,
+    StatefulInteractiveElement as _, Styled as _, div, px, uniform_list,
 };
 use pear_core::{AlbumId, AppCommand, ArtistId, PlaylistId};
 
 use crate::app::AppShell;
 use crate::data::LoadState;
 use crate::router::Route;
+use crate::theme::ytm_palette;
 use crate::ui::track_list;
 
 /// Renders the active page based on the current `NavigationHistory` route.
@@ -37,6 +38,7 @@ pub fn render_active_page(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyEl
 }
 
 fn render_album_page(shell: &AppShell, id: &AlbumId, cx: &mut Context<AppShell>) -> AnyElement {
+    let ytm = ytm_palette(cx.theme());
     let album_id = id.clone();
     let active_album = shell.catalog_store.read(cx).active_album.clone();
     match &active_album {
@@ -49,7 +51,7 @@ fn render_album_page(shell: &AppShell, id: &AlbumId, cx: &mut Context<AppShell>)
             cx,
         ),
         LoadState::Loaded(album) => {
-            let cover = track_list::pick_thumbnail_url(&album.thumbnails, 256)
+            let cover = track_list::pick_thumbnail_url(&album.thumbnails, 512)
                 .and_then(|url| shell.player_store.read(cx).cover_path(url))
                 .map(std::path::Path::to_path_buf);
             let artists = if album.artists.is_empty() {
@@ -63,8 +65,8 @@ fn render_album_page(shell: &AppShell, id: &AlbumId, cx: &mut Context<AppShell>)
                     .join(", ")
             };
             let meta = match album.year {
-                Some(year) => format!("{artists} | {year} | {} tracks", album.tracks.len()),
-                None => format!("{artists} | {} tracks", album.tracks.len()),
+                Some(year) => format!("Album - {artists} - {year} - {} songs", album.tracks.len()),
+                None => format!("Album - {artists} - {} songs", album.tracks.len()),
             };
             let title = album.title.clone();
             let count = album.tracks.len();
@@ -73,13 +75,14 @@ fn render_album_page(shell: &AppShell, id: &AlbumId, cx: &mut Context<AppShell>)
             v_flex()
                 .flex_1()
                 .min_h_0()
-                .p_6()
-                .gap_5()
+                .px_8()
+                .py_6()
+                .gap_6()
                 .child(
                     h_flex()
-                        .items_center()
-                        .gap_5()
-                        .child(track_list::render_cover_art(cover.as_deref(), 136.0, cx))
+                        .items_end()
+                        .gap_6()
+                        .child(track_list::render_cover_art(cover.as_deref(), 196.0, cx))
                         .child(
                             v_flex()
                                 .flex_1()
@@ -87,36 +90,44 @@ fn render_album_page(shell: &AppShell, id: &AlbumId, cx: &mut Context<AppShell>)
                                 .gap_2()
                                 .child(
                                     div()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child("ALBUM"),
-                                )
-                                .child(
-                                    div()
-                                        .text_2xl()
+                                        .text_3xl()
                                         .font_weight(FontWeight::BOLD)
+                                        .text_color(ytm.text_primary)
                                         .truncate()
                                         .child(title),
                                 )
                                 .child(
                                     div()
                                         .text_sm()
-                                        .text_color(cx.theme().muted_foreground)
+                                        .text_color(ytm.text_secondary)
                                         .child(meta),
                                 )
                                 .child(
                                     h_flex()
-                                        .gap_2()
-                                        .pt_1()
+                                        .gap_3()
+                                        .pt_2()
                                         .child(
-                                            Button::new("album-play-all")
-                                                .outline()
-                                                .small()
-                                                .icon(IconName::Play)
-                                                .label("Play All")
+                                            h_flex()
+                                                .id("album-play-all")
+                                                .h(px(36.0))
+                                                .px_5()
+                                                .gap_2()
+                                                .items_center()
+                                                .rounded_full()
+                                                .bg(ytm.pill_bg)
+                                                .text_color(ytm.pill_fg)
+                                                .text_sm()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .cursor_pointer()
                                                 .on_click(cx.listener(|this, _, _, cx| {
-                                                    let tracks = match &this.catalog_store.read(cx).active_album {
-                                                        LoadState::Loaded(album) if !album.tracks.is_empty() => {
+                                                    let tracks = match &this
+                                                        .catalog_store
+                                                        .read(cx)
+                                                        .active_album
+                                                    {
+                                                        LoadState::Loaded(album)
+                                                            if !album.tracks.is_empty() =>
+                                                        {
                                                             Some(album.tracks.clone())
                                                         }
                                                         _ => None,
@@ -127,12 +138,15 @@ fn render_album_page(shell: &AppShell, id: &AlbumId, cx: &mut Context<AppShell>)
                                                             start_index: 0,
                                                         });
                                                     }
-                                                })),
+                                                }))
+                                                .child(Icon::new(IconName::Play).size_4())
+                                                .child("Play"),
                                         )
                                         .child(
                                             Button::new("album-refresh")
-                                                .outline()
+                                                .ghost()
                                                 .small()
+                                                .icon(IconName::RotateCw)
                                                 .label("Refresh")
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.load_album(reload_id.clone(), cx);
@@ -144,7 +158,7 @@ fn render_album_page(shell: &AppShell, id: &AlbumId, cx: &mut Context<AppShell>)
                 .child(if count == 0 {
                     div()
                         .text_sm()
-                        .text_color(cx.theme().muted_foreground)
+                        .text_color(ytm.text_secondary)
                         .child("No tracks found in this album.")
                         .into_any_element()
                 } else {
@@ -182,7 +196,8 @@ fn render_album_page(shell: &AppShell, id: &AlbumId, cx: &mut Context<AppShell>)
                                     cover_path.as_deref(),
                                     is_playing,
                                     move |this, cx| {
-                                        let tracks = match &this.catalog_store.read(cx).active_album {
+                                        let tracks = match &this.catalog_store.read(cx).active_album
+                                        {
                                             LoadState::Loaded(album) => Some(album.tracks.clone()),
                                             _ => None,
                                         };
@@ -214,6 +229,7 @@ fn render_playlist_page(
     id: &PlaylistId,
     cx: &mut Context<AppShell>,
 ) -> AnyElement {
+    let ytm = ytm_palette(cx.theme());
     let playlist_id = id.clone();
     let active_playlist = shell.catalog_store.read(cx).active_playlist.clone();
     match &active_playlist {
@@ -226,7 +242,7 @@ fn render_playlist_page(
             cx,
         ),
         LoadState::Loaded(playlist) => {
-            let cover = track_list::pick_thumbnail_url(&playlist.thumbnails, 256)
+            let cover = track_list::pick_thumbnail_url(&playlist.thumbnails, 512)
                 .and_then(|url| shell.player_store.read(cx).cover_path(url))
                 .map(std::path::Path::to_path_buf);
             let author = playlist
@@ -240,21 +256,23 @@ fn render_playlist_page(
                         "YouTube Music".to_owned()
                     }
                 });
-            let meta = format!("{author} | {} tracks", playlist.tracks.len());
+            let meta = format!("Playlist - {author} - {} songs", playlist.tracks.len());
             let title = playlist.title.clone();
             let count = playlist.tracks.len();
+            let has_more = playlist.continuation.is_some();
             let reload_id = id.clone();
 
             v_flex()
                 .flex_1()
                 .min_h_0()
-                .p_6()
-                .gap_5()
+                .px_8()
+                .py_6()
+                .gap_6()
                 .child(
                     h_flex()
-                        .items_center()
-                        .gap_5()
-                        .child(track_list::render_cover_art(cover.as_deref(), 136.0, cx))
+                        .items_end()
+                        .gap_6()
+                        .child(track_list::render_cover_art(cover.as_deref(), 196.0, cx))
                         .child(
                             v_flex()
                                 .flex_1()
@@ -262,36 +280,44 @@ fn render_playlist_page(
                                 .gap_2()
                                 .child(
                                     div()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child("PLAYLIST"),
-                                )
-                                .child(
-                                    div()
-                                        .text_2xl()
+                                        .text_3xl()
                                         .font_weight(FontWeight::BOLD)
+                                        .text_color(ytm.text_primary)
                                         .truncate()
                                         .child(title),
                                 )
                                 .child(
                                     div()
                                         .text_sm()
-                                        .text_color(cx.theme().muted_foreground)
+                                        .text_color(ytm.text_secondary)
                                         .child(meta),
                                 )
                                 .child(
                                     h_flex()
-                                        .gap_2()
-                                        .pt_1()
+                                        .gap_3()
+                                        .pt_2()
                                         .child(
-                                            Button::new("playlist-play-all")
-                                                .outline()
-                                                .small()
-                                                .icon(IconName::Play)
-                                                .label("Play All")
+                                            h_flex()
+                                                .id("playlist-play-all")
+                                                .h(px(36.0))
+                                                .px_5()
+                                                .gap_2()
+                                                .items_center()
+                                                .rounded_full()
+                                                .bg(ytm.pill_bg)
+                                                .text_color(ytm.pill_fg)
+                                                .text_sm()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .cursor_pointer()
                                                 .on_click(cx.listener(|this, _, _, cx| {
-                                                    let tracks = match &this.catalog_store.read(cx).active_playlist {
-                                                        LoadState::Loaded(pl) if !pl.tracks.is_empty() => {
+                                                    let tracks = match &this
+                                                        .catalog_store
+                                                        .read(cx)
+                                                        .active_playlist
+                                                    {
+                                                        LoadState::Loaded(pl)
+                                                            if !pl.tracks.is_empty() =>
+                                                        {
                                                             Some(pl.tracks.clone())
                                                         }
                                                         _ => None,
@@ -302,12 +328,41 @@ fn render_playlist_page(
                                                             start_index: 0,
                                                         });
                                                     }
-                                                })),
+                                                }))
+                                                .child(Icon::new(IconName::Play).size_4())
+                                                .child("Play"),
                                         )
+                                        .when(has_more, |row| {
+                                            row.child(
+                                                h_flex()
+                                                    .id("playlist-load-more")
+                                                    .h(px(36.0))
+                                                    .px_4()
+                                                    .items_center()
+                                                    .rounded_full()
+                                                    .border_1()
+                                                    .border_color(ytm.search_border)
+                                                    .text_color(ytm.text_primary)
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .cursor_pointer()
+                                                    .hover(move |s| s.bg(ytm.hover))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.catalog_store.update(
+                                                            cx,
+                                                            |catalog, cx| {
+                                                                catalog.load_playlist_more(cx);
+                                                            },
+                                                        );
+                                                    }))
+                                                    .child("Load more"),
+                                            )
+                                        })
                                         .child(
                                             Button::new("playlist-refresh")
-                                                .outline()
+                                                .ghost()
                                                 .small()
+                                                .icon(IconName::RotateCw)
                                                 .label("Refresh")
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.load_playlist(reload_id.clone(), cx);
@@ -319,7 +374,7 @@ fn render_playlist_page(
                 .child(if count == 0 {
                     div()
                         .text_sm()
-                        .text_color(cx.theme().muted_foreground)
+                        .text_color(ytm.text_secondary)
                         .child("No tracks found in this playlist.")
                         .into_any_element()
                 } else {
@@ -357,7 +412,11 @@ fn render_playlist_page(
                                     cover_path.as_deref(),
                                     is_playing,
                                     move |this, cx| {
-                                        let tracks = match &this.catalog_store.read(cx).active_playlist {
+                                        let tracks = match &this
+                                            .catalog_store
+                                            .read(cx)
+                                            .active_playlist
+                                        {
                                             LoadState::Loaded(pl) => Some(pl.tracks.clone()),
                                             _ => None,
                                         };
@@ -385,6 +444,7 @@ fn render_playlist_page(
 }
 
 fn render_artist_page(shell: &AppShell, id: &ArtistId, cx: &mut Context<AppShell>) -> AnyElement {
+    let ytm = ytm_palette(cx.theme());
     let artist_id = id.clone();
     let active_artist = shell.catalog_store.read(cx).active_artist.clone();
     match &active_artist {
@@ -397,7 +457,7 @@ fn render_artist_page(shell: &AppShell, id: &ArtistId, cx: &mut Context<AppShell
             cx,
         ),
         LoadState::Loaded(artist) => {
-            let cover = track_list::pick_thumbnail_url(&artist.thumbnails, 256)
+            let cover = track_list::pick_thumbnail_url(&artist.thumbnails, 512)
                 .and_then(|url| shell.player_store.read(cx).cover_path(url))
                 .map(std::path::Path::to_path_buf);
             let name = artist.name.clone();
@@ -405,6 +465,13 @@ fn render_artist_page(shell: &AppShell, id: &ArtistId, cx: &mut Context<AppShell
                 .subscribers
                 .clone()
                 .unwrap_or_else(|| "Artist".to_owned());
+            let is_subscribed = shell
+                .library_store
+                .read(cx)
+                .subscriptions
+                .iter()
+                .any(|sub| sub.id == artist.id);
+            let sub_channel_id = artist.id.clone();
             let current_id = shell
                 .player_store
                 .read(cx)
@@ -419,13 +486,19 @@ fn render_artist_page(shell: &AppShell, id: &ArtistId, cx: &mut Context<AppShell
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
-                .p_6()
-                .gap_6()
+                .px_8()
+                .py_6()
+                .gap_8()
+                // YouTube Music Artist Hero Header.
                 .child(
                     h_flex()
                         .items_center()
-                        .gap_5()
-                        .child(track_list::render_cover_art(cover.as_deref(), 136.0, cx))
+                        .gap_6()
+                        .child(track_list::render_circle_cover_art(
+                            cover.as_deref(),
+                            176.0,
+                            cx,
+                        ))
                         .child(
                             v_flex()
                                 .flex_1()
@@ -433,37 +506,45 @@ fn render_artist_page(shell: &AppShell, id: &ArtistId, cx: &mut Context<AppShell
                                 .gap_2()
                                 .child(
                                     div()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child("ARTIST"),
-                                )
-                                .child(
-                                    div()
-                                        .text_2xl()
+                                        .text_3xl()
                                         .font_weight(FontWeight::BOLD)
+                                        .text_color(ytm.text_primary)
                                         .truncate()
                                         .child(name),
                                 )
                                 .child(
                                     div()
                                         .text_sm()
-                                        .text_color(cx.theme().muted_foreground)
+                                        .text_color(ytm.text_secondary)
                                         .child(subscribers),
                                 )
                                 .child(
                                     h_flex()
-                                        .gap_2()
-                                        .pt_1()
+                                        .gap_3()
+                                        .pt_2()
                                         .when(!artist.top_tracks.is_empty(), |row| {
                                             row.child(
-                                                Button::new("artist-play-top")
-                                                    .outline()
-                                                    .small()
-                                                    .icon(IconName::Play)
-                                                    .label("Play Top Songs")
+                                                h_flex()
+                                                    .id("artist-play-top")
+                                                    .h(px(36.0))
+                                                    .px_5()
+                                                    .gap_2()
+                                                    .items_center()
+                                                    .rounded_full()
+                                                    .bg(ytm.pill_bg)
+                                                    .text_color(ytm.pill_fg)
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .cursor_pointer()
                                                     .on_click(cx.listener(|this, _, _, cx| {
-                                                        let tracks = match &this.catalog_store.read(cx).active_artist {
-                                                            LoadState::Loaded(artist) if !artist.top_tracks.is_empty() => {
+                                                        let tracks = match &this
+                                                            .catalog_store
+                                                            .read(cx)
+                                                            .active_artist
+                                                        {
+                                                            LoadState::Loaded(artist)
+                                                                if !artist.top_tracks.is_empty() =>
+                                                            {
                                                                 Some(artist.top_tracks.clone())
                                                             }
                                                             _ => None,
@@ -474,13 +555,50 @@ fn render_artist_page(shell: &AppShell, id: &ArtistId, cx: &mut Context<AppShell
                                                                 start_index: 0,
                                                             });
                                                         }
-                                                    })),
+                                                    }))
+                                                    .child(Icon::new(IconName::Play).size_4())
+                                                    .child("Play"),
                                             )
                                         })
                                         .child(
+                                            h_flex()
+                                                .id("artist-subscribe")
+                                                .h(px(36.0))
+                                                .px_5()
+                                                .items_center()
+                                                .rounded_full()
+                                                .border_1()
+                                                .border_color(if is_subscribed {
+                                                    ytm.search_border
+                                                } else {
+                                                    ytm.brand_red
+                                                })
+                                                .bg(if is_subscribed {
+                                                    ytm.chip_bg
+                                                } else {
+                                                    ytm.brand_red
+                                                })
+                                                .text_color(ytm.text_primary)
+                                                .text_sm()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(move |this, _, _, _| {
+                                                    this.dispatch(AppCommand::SetArtistSubscribed {
+                                                        channel_id: sub_channel_id.clone(),
+                                                        subscribed: !is_subscribed,
+                                                    });
+                                                }))
+                                                .child(if is_subscribed {
+                                                    "Subscribed"
+                                                } else {
+                                                    "Subscribe"
+                                                }),
+                                        )
+                                        .child(
                                             Button::new("artist-refresh")
-                                                .outline()
+                                                .ghost()
                                                 .small()
+                                                .icon(IconName::RotateCw)
                                                 .label("Refresh")
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.load_artist(reload_id.clone(), cx);
@@ -508,7 +626,9 @@ fn render_artist_page(shell: &AppShell, id: &ArtistId, cx: &mut Context<AppShell
                                 is_playing,
                                 move |this, cx| {
                                     let tracks = match &this.catalog_store.read(cx).active_artist {
-                                        LoadState::Loaded(artist) => Some(artist.top_tracks.clone()),
+                                        LoadState::Loaded(artist) => {
+                                            Some(artist.top_tracks.clone())
+                                        }
                                         _ => None,
                                     };
                                     if let Some(tracks) = tracks {
@@ -525,14 +645,15 @@ fn render_artist_page(shell: &AppShell, id: &ArtistId, cx: &mut Context<AppShell
 
                     col.child(
                         v_flex()
-                            .gap_2()
+                            .gap_3()
                             .child(
                                 div()
-                                    .text_lg()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("Top Songs"),
+                                    .text_2xl()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(ytm.text_primary)
+                                    .child("Songs"),
                             )
-                            .child(v_flex().gap_1().children(rows)),
+                            .child(v_flex().children(rows)),
                     )
                 })
                 .when(!artist.albums.is_empty(), |col| {
@@ -562,14 +683,15 @@ fn render_artist_page(shell: &AppShell, id: &ArtistId, cx: &mut Context<AppShell
 
                     col.child(
                         v_flex()
-                            .gap_3()
+                            .gap_4()
                             .child(
                                 div()
-                                    .text_lg()
-                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_2xl()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(ytm.text_primary)
                                     .child("Albums"),
                             )
-                            .child(h_flex().flex_wrap().gap_3().children(cards)),
+                            .child(h_flex().flex_wrap().gap_4().children(cards)),
                     )
                 })
                 .when(!artist.singles.is_empty(), |col| {
@@ -599,14 +721,62 @@ fn render_artist_page(shell: &AppShell, id: &ArtistId, cx: &mut Context<AppShell
 
                     col.child(
                         v_flex()
+                            .gap_4()
+                            .child(
+                                div()
+                                    .text_2xl()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(ytm.text_primary)
+                                    .child("Singles"),
+                            )
+                            .child(h_flex().flex_wrap().gap_4().children(cards)),
+                    )
+                })
+                .when(!artist.videos.is_empty(), |col| {
+                    let rows: Vec<_> = artist
+                        .videos
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, track)| {
+                            let is_playing = current_id.as_ref() == Some(&track.id);
+                            let cover = track
+                                .best_thumbnail(120)
+                                .and_then(|t| shell.player_store.read(cx).cover_path(&t.url))
+                                .map(std::path::Path::to_path_buf);
+                            track_list::render_track_row(
+                                "artist-video-row",
+                                idx,
+                                track,
+                                cover.as_deref(),
+                                is_playing,
+                                move |this, cx| {
+                                    let tracks = match &this.catalog_store.read(cx).active_artist {
+                                        LoadState::Loaded(artist) => Some(artist.videos.clone()),
+                                        _ => None,
+                                    };
+                                    if let Some(tracks) = tracks {
+                                        this.dispatch(AppCommand::PlayTracks {
+                                            tracks,
+                                            start_index: idx,
+                                        });
+                                    }
+                                },
+                                cx,
+                            )
+                        })
+                        .collect();
+
+                    col.child(
+                        v_flex()
                             .gap_3()
                             .child(
                                 div()
-                                    .text_lg()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("Singles & EPs"),
+                                    .text_2xl()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(ytm.text_primary)
+                                    .child("Videos"),
                             )
-                            .child(h_flex().flex_wrap().gap_3().children(cards)),
+                            .child(v_flex().children(rows)),
                     )
                 })
                 .when(!artist.related_artists.is_empty(), |col| {
@@ -622,7 +792,7 @@ fn render_artist_page(shell: &AppShell, id: &ArtistId, cx: &mut Context<AppShell
                                 .subscribers
                                 .clone()
                                 .unwrap_or_else(|| "Artist".to_owned());
-                            track_list::render_nav_card(
+                            track_list::render_artist_card(
                                 "artist-related",
                                 idx,
                                 rel.name.clone(),
@@ -636,14 +806,15 @@ fn render_artist_page(shell: &AppShell, id: &ArtistId, cx: &mut Context<AppShell
 
                     col.child(
                         v_flex()
-                            .gap_3()
+                            .gap_4()
                             .child(
                                 div()
-                                    .text_lg()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("Fans Might Also Like"),
+                                    .text_2xl()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(ytm.text_primary)
+                                    .child("Fans might also like"),
                             )
-                            .child(h_flex().flex_wrap().gap_3().children(cards)),
+                            .child(h_flex().flex_wrap().gap_4().children(cards)),
                     )
                 })
                 .into_any_element()
@@ -652,20 +823,20 @@ fn render_artist_page(shell: &AppShell, id: &ArtistId, cx: &mut Context<AppShell
 }
 
 fn render_detail_loading(message: &'static str, cx: &Context<AppShell>) -> AnyElement {
+    let ytm = ytm_palette(cx.theme());
     v_flex()
         .flex_1()
-        .p_6()
+        .px_8()
+        .py_6()
         .child(
             v_flex()
                 .p_6()
                 .rounded_lg()
-                .bg(cx.theme().sidebar)
-                .border_1()
-                .border_color(cx.theme().border)
+                .bg(ytm.surface)
                 .child(
                     div()
                         .text_sm()
-                        .text_color(cx.theme().muted_foreground)
+                        .text_color(ytm.text_secondary)
                         .child(message),
                 ),
         )
@@ -679,27 +850,28 @@ fn render_detail_error(
     on_retry: impl Fn(&mut AppShell, &mut Context<AppShell>) + 'static,
     cx: &mut Context<AppShell>,
 ) -> AnyElement {
+    let ytm = ytm_palette(cx.theme());
     v_flex()
         .flex_1()
-        .p_6()
+        .px_8()
+        .py_6()
         .child(
             v_flex()
                 .p_6()
                 .gap_3()
                 .rounded_lg()
-                .bg(cx.theme().sidebar)
-                .border_1()
-                .border_color(cx.theme().border)
+                .bg(ytm.surface)
                 .child(
                     div()
                         .text_sm()
                         .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(ytm.text_primary)
                         .child(title),
                 )
                 .child(
                     div()
                         .text_xs()
-                        .text_color(cx.theme().muted_foreground)
+                        .text_color(ytm.text_secondary)
                         .child(err.to_owned()),
                 )
                 .child(

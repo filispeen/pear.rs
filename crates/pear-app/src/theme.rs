@@ -11,7 +11,6 @@ pub fn pear_brand_accent() -> Hsla {
 /// Semantic surface and ink palette matching the YouTube Music desktop web client.
 #[derive(Debug, Clone, Copy)]
 pub struct YtmPalette {
-    pub is_dark: bool,
     /// Primary page canvas (`#030303` in dark mode).
     pub canvas: Hsla,
     /// Left navigation guide surface (`#030303` in dark mode).
@@ -55,7 +54,6 @@ pub struct YtmPalette {
 pub fn ytm_palette(theme: &Theme) -> YtmPalette {
     if theme.mode.is_dark() {
         YtmPalette {
-            is_dark: true,
             canvas: hsla(0.0, 0.0, 0.012, 1.0),
             sidebar: hsla(0.0, 0.0, 0.012, 1.0),
             player_bar: hsla(0.0, 0.0, 0.129, 1.0),
@@ -77,7 +75,6 @@ pub fn ytm_palette(theme: &Theme) -> YtmPalette {
         }
     } else {
         YtmPalette {
-            is_dark: false,
             canvas: hsla(0.0, 0.0, 1.0, 1.0),
             sidebar: hsla(0.0, 0.0, 0.976, 1.0),
             player_bar: hsla(0.0, 0.0, 1.0, 1.0),

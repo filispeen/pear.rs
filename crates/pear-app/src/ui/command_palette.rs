@@ -357,7 +357,7 @@ pub fn render_command_palette(shell: &AppShell, cx: &mut Context<AppShell>) -> i
                         .py_2()
                         .border_t_1()
                         .border_color(cx.theme().border)
-                        .bg(cx.theme().sidebar)
+                        .bg(cx.theme().muted)
                         .text_xs()
                         .text_color(cx.theme().muted_foreground)
                         .child("Up/Down to navigate | Enter to run | Esc to close")

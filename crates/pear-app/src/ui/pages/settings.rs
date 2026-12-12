@@ -92,7 +92,7 @@ pub fn render_settings(shell: &AppShell, cx: &mut Context<AppShell>) -> impl Int
                 .p_4()
                 .gap_3()
                 .rounded_lg()
-                .bg(cx.theme().sidebar)
+                .bg(cx.theme().muted)
                 .border_1()
                 .border_color(cx.theme().border)
                 .child(
@@ -257,7 +257,7 @@ pub fn render_settings(shell: &AppShell, cx: &mut Context<AppShell>) -> impl Int
                 .p_4()
                 .gap_4()
                 .rounded_lg()
-                .bg(cx.theme().sidebar)
+                .bg(cx.theme().muted)
                 .border_1()
                 .border_color(cx.theme().border)
                 .child(
@@ -409,7 +409,7 @@ pub fn render_settings(shell: &AppShell, cx: &mut Context<AppShell>) -> impl Int
                 .p_4()
                 .gap_4()
                 .rounded_lg()
-                .bg(cx.theme().sidebar)
+                .bg(cx.theme().muted)
                 .border_1()
                 .border_color(cx.theme().border)
                 .child(
