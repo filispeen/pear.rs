@@ -1156,6 +1156,7 @@ impl AppShell {
         cx.notify();
     }
 
+    #[cfg(test)]
     pub fn toggle_right_panel_tab(&mut self, tab: RightPanelTab, cx: &mut Context<Self>) {
         self.toggle_right_panel_tab_inner(tab, true, cx);
     }

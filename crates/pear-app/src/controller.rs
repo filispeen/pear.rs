@@ -6261,9 +6261,10 @@ mod tests {
 
     #[tokio::test]
     async fn skip_silences_accelerates_and_restores_across_edge_cases() -> anyhow::Result<()> {
+        let root = temp_test_dir("skip_silences");
         let handle = Handle::current();
         let (bus, _cmd_rx) = EventBus::new();
-        let (deps, root) = make_test_deps(&handle, &bus)?;
+        let (deps, _db, _config_store) = make_test_deps(&bus, &handle, &root, Vec::new())?;
         let (internal_tx, _internal_rx) = flume::unbounded();
         let mut ctrl = AppController::new(handle, bus, AppConfig::default(), deps, internal_tx);
 
@@ -6351,10 +6352,10 @@ mod tests {
 
     #[tokio::test]
     async fn persist_worker_prunes_metadata_cache_on_empty_and_populated_db() -> anyhow::Result<()> {
+        let root = temp_test_dir("prune_metadata_cache");
         let handle = Handle::current();
         let (bus, _cmd_rx) = EventBus::new();
-        let (deps, root) = make_test_deps(&handle, &bus)?;
-        let db = deps.db.clone();
+        let (deps, db, _config_store) = make_test_deps(&bus, &handle, &root, Vec::new())?;
         let (internal_tx, _internal_rx) = flume::unbounded();
         let mut ctrl = AppController::new(handle, bus, AppConfig::default(), deps, internal_tx);
 
