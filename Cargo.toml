@@ -12,7 +12,7 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.92"
+rust-version = "1.93"
 license = "GPL-3.0-or-later"
 authors = ["pear-rs contributors"]
 
@@ -66,7 +66,7 @@ keyring = { version = "3", features = ["apple-native", "windows-native"] }
 oo7 = { version = "0.6", default-features = false, features = ["async-std", "native_crypto"] }
 
 # YouTube Music API
-rustypipe = { version = "0.11", features = ["userdata"] }
+rustypipe = { git = "https://codeberg.org/ThetaDev/rustypipe.git", rev = "597db1797a", features = ["userdata"] }
 
 # OS integrations (SMTC / MPRIS2 / Now Playing, system tray, global hotkeys)
 souvlaki = "0.8"

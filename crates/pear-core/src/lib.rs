@@ -10,7 +10,7 @@ pub use config::{
     AppConfig, AudioConfig, CONFIG_SCHEMA_VERSION, PluginsConfig, ThemeConfig, ThemeMode,
 };
 pub use error::{CoreError, CoreResult};
-pub use events::{AppCommand, AppEvent, EventBus, ToastLevel};
+pub use events::{AppCommand, AppEvent, BotguardStatus, EventBus, ToastLevel};
 pub use models::{
     Album, AlbumId, AlbumRef, AlbumSummary, AlbumType, Artist, ArtistId, ArtistRef, ArtistSummary,
     BrowseItem, BrowseSection, LikeStatus, PlaybackQueue, Playlist, PlaylistId, PlaylistSummary,

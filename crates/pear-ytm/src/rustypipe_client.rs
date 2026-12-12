@@ -1,23 +1,77 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::time::Duration;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use pear_core::{
     Album, AlbumId, AlbumRef, AlbumSummary, AlbumType, Artist, ArtistId, ArtistRef, ArtistSummary,
     BrowseItem, BrowseSection, LikeStatus, Playlist, PlaylistId, PlaylistSummary, SearchFilter,
     SearchResults, Thumbnail, Track, TrackId,
 };
+use pear_storage::BOTGUARD_BIN_NAME;
 use rustypipe::client::{ClientType, RustyPipe};
 use rustypipe::model as rp;
 use rustypipe::model::richtext::ToPlaintext as _;
 use rustypipe::param::Country;
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::error::{YtmError, YtmResult};
 use crate::provider::{LyricsResult, MoodCategory, YtmFuture, YtmProvider};
 use crate::stream_select::{
     AudioQuality, ResolvedAudioStream, StreamCandidate, select_best_audio_stream,
 };
+
+/// Resolves the `rustypipe-botguard` binary path by priority:
+/// 1. Explicit `configured` path override (if it points to an existing file).
+/// 2. Sibling binary next to the current executable (`exe_dir`).
+/// 3. Binary inside the local application data `bin` directory (`data_bin_path`).
+#[must_use]
+pub fn resolve_botguard_bin_path(
+    configured: Option<&str>,
+    exe_dir: Option<&Path>,
+    data_bin_path: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(path_str) = configured.map(str::trim).filter(|s| !s.is_empty()) {
+        let path = Path::new(path_str);
+        if path.is_file() {
+            return Some(path.to_path_buf());
+        }
+        warn!(
+            path = path_str,
+            "configured botguard_bin path does not point to an existing file, falling back"
+        );
+    }
+
+    if let Some(dir) = exe_dir {
+        let candidate = dir.join(BOTGUARD_BIN_NAME);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+
+    if let Some(path) = data_bin_path
+        && path.is_file()
+    {
+        return Some(path.to_path_buf());
+    }
+
+    None
+}
+
+fn stream_client_order(botguard_active: bool) -> &'static [ClientType] {
+    if botguard_active {
+        &[
+            ClientType::Desktop,
+            ClientType::Mobile,
+            ClientType::Ios,
+            ClientType::Android,
+            ClientType::Tv,
+        ]
+    } else {
+        &[ClientType::Ios, ClientType::Android, ClientType::Tv]
+    }
+}
 
 /// [`YtmProvider`] implementation backed by the native `rustypipe 0.11` InnerTube client.
 ///
@@ -26,6 +80,8 @@ use crate::stream_select::{
 pub struct RustyPipeYtmProvider {
     client: RustyPipe,
     http: reqwest::Client,
+    botguard_active: Arc<AtomicBool>,
+    visitor_data_cache: Arc<tokio::sync::Mutex<Option<(String, Instant)>>>,
 }
 
 fn build_http_client() -> Result<reqwest::Client, reqwest::Error> {
@@ -42,23 +98,349 @@ impl RustyPipeYtmProvider {
         Self {
             client: RustyPipe::new(),
             http: build_http_client().unwrap_or_else(|_| reqwest::Client::new()),
+            botguard_active: Arc::new(AtomicBool::new(false)),
+            visitor_data_cache: Arc::new(tokio::sync::Mutex::new(None)),
         }
     }
 
     /// Creates a client with a cache directory for client versions and JS deobfuscation.
     pub fn with_storage_dir(storage_dir: impl AsRef<Path>) -> YtmResult<Self> {
-        let client = RustyPipe::builder()
-            .storage_dir(storage_dir.as_ref())
+        Self::with_storage_and_botguard(storage_dir, None)
+    }
+
+    /// Creates a client with a disk cache directory and optional `rustypipe-botguard` sidecar path.
+    pub fn with_storage_and_botguard(
+        storage_dir: impl AsRef<Path>,
+        botguard_bin: Option<&Path>,
+    ) -> YtmResult<Self> {
+        let mut builder = RustyPipe::builder().storage_dir(storage_dir.as_ref());
+        if let Some(bin) = botguard_bin {
+            builder = builder.botguard_bin(bin.to_path_buf());
+        }
+        let client = builder
             .build()
             .map_err(|err| YtmError::Client(err.to_string()))?;
         let http = build_http_client().map_err(|err| YtmError::Client(err.to_string()))?;
-        Ok(Self { client, http })
+        Ok(Self {
+            client,
+            http,
+            botguard_active: Arc::new(AtomicBool::new(botguard_bin.is_some())),
+            visitor_data_cache: Arc::new(tokio::sync::Mutex::new(None)),
+        })
+    }
+
+    /// Creates an in-memory client with an optional `rustypipe-botguard` sidecar path.
+    pub fn with_botguard(botguard_bin: Option<&Path>) -> YtmResult<Self> {
+        let mut builder = RustyPipe::builder();
+        if let Some(bin) = botguard_bin {
+            builder = builder.botguard_bin(bin.to_path_buf());
+        }
+        let client = builder
+            .build()
+            .map_err(|err| YtmError::Client(err.to_string()))?;
+        let http = build_http_client().map_err(|err| YtmError::Client(err.to_string()))?;
+        Ok(Self {
+            client,
+            http,
+            botguard_active: Arc::new(AtomicBool::new(botguard_bin.is_some())),
+            visitor_data_cache: Arc::new(tokio::sync::Mutex::new(None)),
+        })
+    }
+
+    /// Probes the `rustypipe-botguard` sidecar binary and updates the active flag.
+    pub async fn probe_botguard(&self) -> Option<String> {
+        let ver = self.client.version_botguard().await;
+        self.botguard_active.store(ver.is_some(), Ordering::Relaxed);
+        ver
     }
 
     /// Returns the inner `RustyPipe` instance for syncing authentication sessions.
     #[must_use]
     pub fn inner_client(&self) -> &RustyPipe {
         &self.client
+    }
+
+    async fn get_visitor_data(&self, force_refresh: bool) -> Option<String> {
+        let mut guard = self.visitor_data_cache.lock().await;
+        if force_refresh {
+            *guard = None;
+        } else if let Some((ref cached, cached_at)) = *guard
+            && cached_at.elapsed() < VISITOR_DATA_TTL
+        {
+            return Some(cached.clone());
+        }
+
+        let fetched = match self.fetch_visitor_data_from_sw_js().await {
+            Some(token) => Some(token),
+            None => self.fetch_visitor_data_from_endpoint().await,
+        }?;
+
+        *guard = Some((fetched.clone(), Instant::now()));
+        Some(fetched)
+    }
+
+    async fn fetch_visitor_data_from_sw_js(&self) -> Option<String> {
+        let resp = match self
+            .http
+            .get(YOUTUBE_SW_JS_DATA_URL)
+            .timeout(VISIONOS_REQUEST_TIMEOUT)
+            .header(reqwest::header::USER_AGENT, VISIONOS_USER_AGENT)
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => resp,
+            Ok(resp) => {
+                debug!(
+                    status = %resp.status(),
+                    "YouTube sw.js_data returned non-success status"
+                );
+                return None;
+            }
+            Err(err) => {
+                debug!(%err, "failed to fetch YouTube sw.js_data");
+                return None;
+            }
+        };
+
+        let text = match resp.text().await {
+            Ok(text) => text,
+            Err(err) => {
+                debug!(%err, "failed to read YouTube sw.js_data response body");
+                return None;
+            }
+        };
+
+        let cleaned = strip_xssi_prefix(&text);
+        let json: serde_json::Value = match serde_json::from_str(cleaned) {
+            Ok(val) => val,
+            Err(err) => {
+                debug!(%err, "failed to parse YouTube sw.js_data JSON");
+                return None;
+            }
+        };
+
+        extract_visitor_data_from_json(&json)
+    }
+
+    async fn fetch_visitor_data_from_endpoint(&self) -> Option<String> {
+        let payload = serde_json::json!({
+            "context": {
+                "client": {
+                    "clientName": "WEB",
+                    "clientVersion": "2.20261001.00.00",
+                    "hl": "en",
+                    "gl": "US"
+                }
+            }
+        });
+
+        let resp = match self
+            .http
+            .post(YOUTUBE_VISITOR_ID_URL)
+            .timeout(VISIONOS_REQUEST_TIMEOUT)
+            .header(reqwest::header::USER_AGENT, VISIONOS_USER_AGENT)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .json(&payload)
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => resp,
+            Ok(resp) => {
+                debug!(
+                    status = %resp.status(),
+                    "YouTube visitor_id endpoint returned non-success status"
+                );
+                return None;
+            }
+            Err(err) => {
+                debug!(%err, "failed to request YouTube visitor_id endpoint");
+                return None;
+            }
+        };
+
+        let body: serde_json::Value = match resp.json().await {
+            Ok(val) => val,
+            Err(err) => {
+                debug!(%err, "failed to parse YouTube visitor_id JSON");
+                return None;
+            }
+        };
+
+        body.pointer("/responseContext/visitorData")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    }
+
+    async fn fetch_visionos_player(
+        &self,
+        track_id: &str,
+        version: &str,
+        visitor_data: &str,
+    ) -> Option<serde_json::Value> {
+        let payload = serde_json::json!({
+            "videoId": track_id,
+            "contentCheckOk": true,
+            "racyCheckOk": true,
+            "context": {
+                "client": {
+                    "clientName": "VISIONOS",
+                    "clientVersion": version,
+                    "deviceMake": "Apple",
+                    "deviceModel": "RealityDevice17,1",
+                    "userAgent": VISIONOS_USER_AGENT,
+                    "osName": "visionOS",
+                    "osVersion": "26.5.23O471",
+                    "visitorData": visitor_data,
+                    "hl": "en",
+                    "gl": "US"
+                }
+            }
+        });
+
+        let resp = match self
+            .http
+            .post(VISIONOS_PLAYER_URL)
+            .timeout(VISIONOS_REQUEST_TIMEOUT)
+            .header(reqwest::header::USER_AGENT, VISIONOS_USER_AGENT)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .header("X-YouTube-Client-Name", VISIONOS_CLIENT_NAME_HEADER)
+            .header("X-YouTube-Client-Version", version)
+            .header("X-Goog-Visitor-Id", visitor_data)
+            .json(&payload)
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => resp,
+            Ok(resp) => {
+                debug!(
+                    track_id,
+                    client = "VISIONOS",
+                    client_version = version,
+                    status = %resp.status(),
+                    "VISIONOS player request returned non-success status"
+                );
+                return None;
+            }
+            Err(err) => {
+                debug!(
+                    track_id,
+                    client = "VISIONOS",
+                    client_version = version,
+                    %err,
+                    "VISIONOS player request failed"
+                );
+                return None;
+            }
+        };
+
+        match resp.json().await {
+            Ok(val) => Some(val),
+            Err(err) => {
+                debug!(
+                    track_id,
+                    client = "VISIONOS",
+                    client_version = version,
+                    %err,
+                    "failed to parse VISIONOS player JSON"
+                );
+                None
+            }
+        }
+    }
+
+    async fn resolve_visionos_adaptive_audio(
+        &self,
+        track_id: &str,
+        quality: AudioQuality,
+    ) -> Option<ResolvedAudioStream> {
+        let mut visitor_data = self.get_visitor_data(false).await?;
+        let mut refreshed_visitor_data = false;
+
+        for &version in &VISIONOS_CLIENT_VERSIONS {
+            let Some(mut body) = self
+                .fetch_visionos_player(track_id, version, &visitor_data)
+                .await
+            else {
+                continue;
+            };
+
+            let mut playability = body
+                .pointer("/playabilityStatus/status")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("unknown");
+
+            if playability == "LOGIN_REQUIRED" && !refreshed_visitor_data {
+                refreshed_visitor_data = true;
+                debug!(
+                    track_id,
+                    client = "VISIONOS",
+                    client_version = version,
+                    "VISIONOS player returned LOGIN_REQUIRED, refreshing visitorData once"
+                );
+                if let Some(fresh_visitor_data) = self.get_visitor_data(true).await {
+                    visitor_data = fresh_visitor_data;
+                    let Some(retry_body) = self
+                        .fetch_visionos_player(track_id, version, &visitor_data)
+                        .await
+                    else {
+                        continue;
+                    };
+                    body = retry_body;
+                    playability = body
+                        .pointer("/playabilityStatus/status")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("unknown");
+                }
+            }
+
+            if playability != "OK" {
+                let is_terminal = matches!(playability, "UNPLAYABLE" | "ERROR")
+                    || (playability == "LOGIN_REQUIRED" && refreshed_visitor_data);
+                if is_terminal {
+                    debug!(
+                        track_id,
+                        client = "VISIONOS",
+                        client_version = version,
+                        playability,
+                        "VISIONOS player returned terminal playability status, falling back"
+                    );
+                    break;
+                }
+                debug!(
+                    track_id,
+                    client = "VISIONOS",
+                    client_version = version,
+                    playability,
+                    "VISIONOS player status is not OK, trying next version"
+                );
+                continue;
+            }
+
+            if let Some((stream, itag)) = select_visionos_audio_format(&body, quality) {
+                debug!(
+                    track_id,
+                    client = "VISIONOS",
+                    client_version = version,
+                    itag = ?itag,
+                    bitrate_bps = stream.bitrate_bps,
+                    content_length = ?stream.content_length,
+                    mime_type = %stream.mime_type,
+                    "selected VISIONOS adaptive audio stream"
+                );
+                return Some(stream);
+            }
+
+            debug!(
+                track_id,
+                client = "VISIONOS",
+                client_version = version,
+                "VISIONOS player returned no playable adaptive audio formats"
+            );
+        }
+
+        None
     }
 }
 
@@ -347,7 +729,7 @@ impl YtmProvider for RustyPipeYtmProvider {
             Ok(Artist {
                 id: ArtistId::new(artist.id),
                 name: artist.name,
-                description: artist.description,
+                description: artist.description.map(|d| d.to_plaintext()),
                 subscribers: artist.subscriber_count.map(format_subscribers),
                 thumbnails: map_thumbnails(artist.header_image),
                 top_tracks: artist.tracks.into_iter().map(map_track_item).collect(),
@@ -480,15 +862,17 @@ impl YtmProvider for RustyPipeYtmProvider {
     ) -> YtmFuture<'a, ResolvedAudioStream> {
         let id = track_id.as_str().to_owned();
         Box::pin(async move {
-            const STREAM_CLIENTS: &[ClientType] = &[
-                ClientType::Ios,
-                ClientType::Android,
-                ClientType::Mobile,
-                ClientType::Desktop,
-                ClientType::Tv,
-            ];
+            if let Some(visionos_stream) =
+                self.resolve_visionos_adaptive_audio(&id, quality).await
+            {
+                return Ok(visionos_stream);
+            }
+
+            let botguard_active = self.botguard_active.load(Ordering::Relaxed);
+            let stream_clients = stream_client_order(botguard_active);
             let mut last_err: Option<YtmError> = None;
-            for &client_type in STREAM_CLIENTS {
+            let mut unauthenticated_fallback: Option<ResolvedAudioStream> = None;
+            for &client_type in stream_clients {
                 let player = match self
                     .client
                     .query()
@@ -507,54 +891,137 @@ impl YtmProvider for RustyPipeYtmProvider {
                         continue;
                     }
                 };
+                let abr_url = player
+                    .abr_streaming_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|u| !u.is_empty());
+                let abr_config = player
+                    .abr_ustreamer_config
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|c| !c.is_empty());
+                let (sabr_client_name, sabr_client_version) = sabr_client_info(player.client_type);
+                let player_po_token = player
+                    .po_token
+                    .clone()
+                    .map(|t| t.trim().to_owned())
+                    .filter(|t| !t.is_empty());
+
                 let candidates: Vec<StreamCandidate> = player
                     .audio_streams
                     .into_iter()
-                    .map(|s| StreamCandidate {
-                        url: s.url,
-                        mime_type: s.mime,
-                        codec: format!("{:?}", s.codec),
-                        bitrate_bps: s.bitrate,
-                        content_length: Some(s.size).filter(|&n| n > 0),
-                        drm: false,
+                    .filter_map(|s| {
+                        let drm = s.drm_track_type.is_some() || !s.drm_systems.is_empty();
+                        let direct_url = s
+                            .url
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|u| !u.is_empty())
+                            .map(str::to_owned);
+                        if let Some(url) = direct_url {
+                            Some(StreamCandidate {
+                                url,
+                                mime_type: s.mime,
+                                codec: format!("{:?}", s.codec),
+                                bitrate_bps: s.bitrate,
+                                content_length: Some(s.size).filter(|&n| n > 0),
+                                drm,
+                                sabr: None,
+                            })
+                        } else if let (Some(abr_url), Some(abr_config)) = (abr_url, abr_config) {
+                            Some(StreamCandidate {
+                                url: String::new(),
+                                mime_type: s.mime,
+                                codec: format!("{:?}", s.codec),
+                                bitrate_bps: s.bitrate,
+                                content_length: Some(s.size).filter(|&n| n > 0),
+                                drm,
+                                sabr: Some(pear_audio::SabrStreamParams {
+                                    abr_url: abr_url.to_owned(),
+                                    ustreamer_config: abr_config.to_owned(),
+                                    po_token: player_po_token.clone(),
+                                    itag: s.itag,
+                                    last_modified: s.last_modified.unwrap_or(0),
+                                    xtags: s.xtags,
+                                    client_name: sabr_client_name,
+                                    client_version: sabr_client_version.to_owned(),
+                                }),
+                            })
+                        } else {
+                            None
+                        }
                     })
                     .collect();
                 match select_best_audio_stream(&candidates, quality) {
-                    Ok(chosen) => {
-                        let has_pot = chosen.url.contains("pot=");
+                    Ok(mut chosen) => {
+                        if let Some(sabr) = chosen.sabr.as_deref_mut() {
+                            let content_po_token =
+                                match self.client.query().get_po_token(&id).await {
+                                    Ok(tok) => {
+                                        let trimmed = tok.po_token.trim().to_owned();
+                                        (!trimmed.is_empty()).then_some(trimmed)
+                                    }
+                                    Err(err) => {
+                                        debug!(
+                                            track_id = %id,
+                                            %err,
+                                            "failed to mint content PO token for SABR stream"
+                                        );
+                                        None
+                                    }
+                                };
+                            apply_sabr_po_tokens(
+                                sabr,
+                                content_po_token.as_deref(),
+                                player_po_token.as_deref(),
+                            );
+                            let url_has_pot = url_has_pot_param(&sabr.abr_url);
+                            let session_pot_len =
+                                player_po_token.as_ref().map_or(0, String::len);
+                            let content_pot_len =
+                                content_po_token.as_ref().map_or(0, String::len);
+                            let selected_pot_len = sabr.po_token.as_ref().map_or(0, String::len);
+                            debug!(
+                                track_id = %id,
+                                url_has_pot,
+                                session_pot_len,
+                                content_pot_len,
+                                selected_pot_len,
+                                "prepared SABR PO tokens"
+                            );
+                        }
+                        let has_pot = url_has_pot_param(&chosen.url)
+                            || chosen.sabr.as_ref().is_some_and(|s| {
+                                s.po_token.is_some() || url_has_pot_param(&s.abr_url)
+                            });
+                        let is_sabr = chosen.sabr.is_some();
                         let exceeds_unauthenticated_limit =
                             chosen.content_length.is_none_or(|len| len > 1_000_000);
-                        if !has_pot && exceeds_unauthenticated_limit {
+                        if has_pot || !exceeds_unauthenticated_limit {
                             debug!(
                                 track_id = %id,
                                 client = ?player.client_type,
+                                codec = %chosen.codec,
+                                bitrate_bps = chosen.bitrate_bps,
                                 content_length = ?chosen.content_length,
-                                "adaptive stream lacks PO token above 1 MiB limit, trying progressive format 18"
+                                has_pot,
+                                is_sabr,
+                                "selected YouTube Music audio stream"
                             );
-                            if let Some((progressive, prog_client)) =
-                                resolve_progressive_innertube_stream(&self.http, &id).await
-                            {
-                                debug!(
-                                    track_id = %id,
-                                    client = prog_client,
-                                    codec = %progressive.codec,
-                                    bitrate_bps = progressive.bitrate_bps,
-                                    content_length = ?progressive.content_length,
-                                    "selected progressive YouTube audio stream"
-                                );
-                                return Ok(progressive);
-                            }
+                            return Ok(chosen);
                         }
                         debug!(
                             track_id = %id,
                             client = ?player.client_type,
-                            codec = %chosen.codec,
-                            bitrate_bps = chosen.bitrate_bps,
                             content_length = ?chosen.content_length,
-                            has_pot,
-                            "selected YouTube Music audio stream"
+                            botguard_active,
+                            "adaptive stream lacks PO token above 1 MiB limit, trying next client"
                         );
-                        return Ok(chosen);
+                        if unauthenticated_fallback.is_none() {
+                            unauthenticated_fallback = Some(chosen);
+                        }
+                        continue;
                     }
                     Err(err) => {
                         debug!(
@@ -580,10 +1047,24 @@ impl YtmProvider for RustyPipeYtmProvider {
                 );
                 return Ok(progressive);
             }
+            if let Some(fallback) = unauthenticated_fallback {
+                debug!(
+                    track_id = %id,
+                    codec = %fallback.codec,
+                    bitrate_bps = fallback.bitrate_bps,
+                    content_length = ?fallback.content_length,
+                    "returning unauthenticated adaptive fallback stream"
+                );
+                return Ok(fallback);
+            }
             Err(last_err.unwrap_or_else(|| {
                 YtmError::Client("no InnerTube client returned playable audio streams".to_owned())
             }))
         })
+    }
+
+    fn is_botguard_active(&self) -> bool {
+        self.botguard_active.load(Ordering::Relaxed)
     }
 }
 
@@ -803,12 +1284,133 @@ fn format_subscribers(count: u64) -> String {
 }
 
 const INNERTUBE_PLAYER_URL: &str = "https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false";
+const VISIONOS_PLAYER_URL: &str = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
+const YOUTUBE_SW_JS_DATA_URL: &str = "https://www.youtube.com/sw.js_data";
+const YOUTUBE_VISITOR_ID_URL: &str = "https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false";
+const VISIONOS_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
+const VISIONOS_CLIENT_NAME_HEADER: &str = "101";
+const VISIONOS_CLIENT_VERSIONS: [&str; 3] = ["1.02", "1.03", "1.01"];
+const VISITOR_DATA_TTL: Duration = Duration::from_secs(6 * 60 * 60);
+const VISIONOS_REQUEST_TIMEOUT: Duration = Duration::from_secs(6);
+
+fn strip_xssi_prefix(raw: &str) -> &str {
+    let trimmed = raw.trim_start();
+    trimmed.strip_prefix(")]}'").unwrap_or(trimmed).trim_start()
+}
+
+fn is_valid_visitor_data(s: &str) -> bool {
+    s.starts_with("Cg")
+        && (16..=256).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'=' | b'%'))
+}
+
+fn find_visitor_data_recursive(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::String(s) if is_valid_visitor_data(s) => Some(s.clone()),
+        serde_json::Value::Array(items) => items.iter().find_map(find_visitor_data_recursive),
+        serde_json::Value::Object(map) => map.values().find_map(find_visitor_data_recursive),
+        _ => None,
+    }
+}
+
+fn extract_visitor_data_from_json(value: &serde_json::Value) -> Option<String> {
+    if let Some(candidate) = value
+        .pointer("/0/2/0/0/13")
+        .and_then(serde_json::Value::as_str)
+        && is_valid_visitor_data(candidate)
+    {
+        return Some(candidate.to_owned());
+    }
+    find_visitor_data_recursive(value)
+}
+
+fn parse_mime_and_codec(raw_mime: &str) -> (String, String) {
+    let mut parts = raw_mime.split(';');
+    let base_mime = parts.next().unwrap_or(raw_mime).trim().to_owned();
+    let codec = parts
+        .find_map(|part| {
+            let trimmed = part.trim();
+            let val = trimmed.strip_prefix("codecs=")?;
+            Some(val.trim_matches('"').trim().to_owned())
+        })
+        .unwrap_or_default();
+    (base_mime, codec)
+}
+
+fn select_visionos_audio_format(
+    body: &serde_json::Value,
+    quality: AudioQuality,
+) -> Option<(ResolvedAudioStream, Option<u64>)> {
+    let formats = body.pointer("/streamingData/adaptiveFormats")?.as_array()?;
+    let mut entries: Vec<(StreamCandidate, Option<u64>)> = Vec::new();
+
+    for fmt in formats {
+        let Some(raw_mime) = fmt.get("mimeType").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        if !raw_mime.starts_with("audio/") {
+            continue;
+        }
+        let Some(url) = fmt
+            .get("url")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+        else {
+            continue;
+        };
+
+        let (mime_type, codec) = parse_mime_and_codec(raw_mime);
+        let bitrate_bps = fmt
+            .get("bitrate")
+            .or_else(|| fmt.get("averageBitrate"))
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|b| u32::try_from(b).ok())
+            .unwrap_or(0);
+        let content_length = fmt
+            .get("contentLength")
+            .and_then(|v| {
+                v.as_str()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .or_else(|| v.as_u64())
+            })
+            .filter(|&n| n > 0);
+        let drm = fmt
+            .get("drmFamilies")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|arr| !arr.is_empty());
+        let itag = fmt.get("itag").and_then(serde_json::Value::as_u64);
+
+        entries.push((
+            StreamCandidate {
+                url: url.to_owned(),
+                mime_type,
+                codec,
+                bitrate_bps,
+                content_length,
+                drm,
+                sabr: None,
+            },
+            itag,
+        ));
+    }
+
+    let candidates: Vec<StreamCandidate> = entries.iter().map(|(c, _)| c.clone()).collect();
+    let chosen = select_best_audio_stream(&candidates, quality).ok()?;
+    let itag = entries
+        .iter()
+        .find(|(c, _)| c.url == chosen.url)
+        .and_then(|(_, itag)| *itag);
+
+    Some((chosen, itag))
+}
 
 async fn resolve_progressive_innertube_stream(
     http: &reqwest::Client,
     video_id: &str,
 ) -> Option<(ResolvedAudioStream, &'static str)> {
-    let clients: [(&'static str, &'static str, serde_json::Value); 4] = [
+    let clients: [(&'static str, &'static str, serde_json::Value); 3] = [
         (
             "ANDROID",
             "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip",
@@ -841,28 +1443,6 @@ async fn resolve_progressive_innertube_stream(
                         "osName": "Android",
                         "osVersion": "15",
                         "androidSdkVersion": 35,
-                        "hl": "en",
-                        "gl": "US"
-                    }
-                },
-                "racyCheckOk": true,
-                "contentCheckOk": true
-            }),
-        ),
-        (
-            "ANDROID_VR",
-            "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
-            serde_json::json!({
-                "videoId": video_id,
-                "context": {
-                    "client": {
-                        "clientName": "ANDROID_VR",
-                        "clientVersion": "1.65.10",
-                        "deviceMake": "Oculus",
-                        "deviceModel": "Quest 3",
-                        "osName": "Android",
-                        "osVersion": "12L",
-                        "androidSdkVersion": 32,
                         "hl": "en",
                         "gl": "US"
                     }
@@ -961,6 +1541,51 @@ async fn resolve_progressive_innertube_stream(
     None
 }
 
+fn url_has_pot_param(url: &str) -> bool {
+    url.split_once('?').is_some_and(|(_, query)| {
+        query.split('&').any(|param| param.starts_with("pot="))
+    })
+}
+
+fn apply_sabr_po_tokens(
+    sabr: &mut pear_audio::SabrStreamParams,
+    content_po_token: Option<&str>,
+    session_po_token: Option<&str>,
+) {
+    if let Some(content_tok) = content_po_token.map(str::trim).filter(|t| !t.is_empty()) {
+        sabr.abr_url = append_pot_to_url(&sabr.abr_url, content_tok);
+        sabr.po_token = Some(content_tok.to_owned());
+    } else if sabr.po_token.is_none() {
+        sabr.po_token = session_po_token
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned);
+    }
+}
+
+fn append_pot_to_url(url: &str, po_token: &str) -> String {
+    let token = po_token.trim();
+    if token.is_empty() || url_has_pot_param(url) {
+        return url.to_owned();
+    }
+    if url.contains('?') {
+        format!("{url}&pot={token}")
+    } else {
+        format!("{url}?pot={token}")
+    }
+}
+
+fn sabr_client_info(client: ClientType) -> (i32, &'static str) {
+    match client {
+        ClientType::Desktop => (1, "2.20261001.00.00"),
+        ClientType::Mobile => (2, "2.20261001.00.00"),
+        ClientType::Tv => (7, "7.20261001.00.00"),
+        ClientType::Android => (3, "20.10.38"),
+        ClientType::Ios => (5, "20.10.4"),
+        _ => (1, "2.20261001.00.00"),
+    }
+}
+
 fn extract_progressive_audio_stream(body: &serde_json::Value) -> Option<ResolvedAudioStream> {
     let formats = body.pointer("/streamingData/formats")?.as_array()?;
     let chosen = formats
@@ -1003,6 +1628,7 @@ fn extract_progressive_audio_stream(body: &serde_json::Value) -> Option<Resolved
         bitrate_bps,
         content_length,
         is_opus: false,
+        sabr: None,
     })
 }
 
@@ -1052,5 +1678,335 @@ mod tests {
             Err(YtmError::Client("charts failed".to_owned())),
         );
         assert!(partial.is_ok());
+    }
+
+    #[test]
+    fn resolve_botguard_bin_path_honors_priority_trim_and_file_checks() -> std::io::Result<()> {
+        let unique = format!(
+            "pear-ytm-bg-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        );
+        let root = std::env::temp_dir().join(unique);
+        let exe_dir = root.join("exe");
+        let data_dir = root.join("data");
+        let custom_dir = root.join("custom");
+        std::fs::create_dir_all(&exe_dir)?;
+        std::fs::create_dir_all(&data_dir)?;
+        std::fs::create_dir_all(&custom_dir)?;
+
+        let custom_file = custom_dir.join(BOTGUARD_BIN_NAME);
+        let exe_file = exe_dir.join(BOTGUARD_BIN_NAME);
+        let data_file = data_dir.join(BOTGUARD_BIN_NAME);
+        std::fs::write(&custom_file, b"custom")?;
+        std::fs::write(&exe_file, b"exe")?;
+        std::fs::write(&data_file, b"data")?;
+
+        // Priority 1: configured path wins (with surrounding whitespace trimmed).
+        let padded = format!("  {}  ", custom_file.display());
+        assert_eq!(
+            resolve_botguard_bin_path(Some(&padded), Some(&exe_dir), Some(&data_file)),
+            Some(custom_file.clone())
+        );
+
+        // Directories are rejected via is_file(), falling through to exe_dir.
+        let custom_dir_str = custom_dir.to_string_lossy().into_owned();
+        assert_eq!(
+            resolve_botguard_bin_path(Some(&custom_dir_str), Some(&exe_dir), Some(&data_file)),
+            Some(exe_file.clone())
+        );
+
+        // Missing configured path falls through to exe_dir.
+        let missing = root.join("does-not-exist").to_string_lossy().into_owned();
+        assert_eq!(
+            resolve_botguard_bin_path(Some(&missing), Some(&exe_dir), Some(&data_file)),
+            Some(exe_file.clone())
+        );
+
+        // Priority 2 -> 3: when exe_dir has no binary, data_bin_path wins.
+        std::fs::remove_file(&exe_file)?;
+        assert_eq!(
+            resolve_botguard_bin_path(None, Some(&exe_dir), Some(&data_file)),
+            Some(data_file.clone())
+        );
+
+        // Priority 4: when data_bin_path is a directory or missing, returns None.
+        assert_eq!(
+            resolve_botguard_bin_path(Some("   "), Some(&exe_dir), Some(&data_dir)),
+            None
+        );
+        std::fs::remove_file(&data_file)?;
+        assert_eq!(
+            resolve_botguard_bin_path(None, Some(&exe_dir), Some(&data_file)),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn stream_client_order_reflects_botguard_availability() {
+        assert_eq!(
+            stream_client_order(true),
+            &[
+                ClientType::Desktop,
+                ClientType::Mobile,
+                ClientType::Ios,
+                ClientType::Android,
+                ClientType::Tv,
+            ]
+        );
+        assert_eq!(
+            stream_client_order(false),
+            &[ClientType::Ios, ClientType::Android, ClientType::Tv]
+        );
+    }
+
+    #[test]
+    fn append_pot_to_url_handles_query_separator_and_existing_pot() {
+        assert_eq!(
+            append_pot_to_url(
+                "https://rr1---sn.googlevideo.com/videoplayback?sabr=1&expire=123",
+                "content_tok_abc"
+            ),
+            "https://rr1---sn.googlevideo.com/videoplayback?sabr=1&expire=123&pot=content_tok_abc"
+        );
+        assert_eq!(
+            append_pot_to_url(
+                "https://rr1---sn.googlevideo.com/videoplayback",
+                "content_tok_abc"
+            ),
+            "https://rr1---sn.googlevideo.com/videoplayback?pot=content_tok_abc"
+        );
+        assert_eq!(
+            append_pot_to_url(
+                "https://rr1---sn.googlevideo.com/videoplayback?sabr=1&pot=existing_tok",
+                "content_tok_abc"
+            ),
+            "https://rr1---sn.googlevideo.com/videoplayback?sabr=1&pot=existing_tok"
+        );
+        assert_eq!(
+            append_pot_to_url(
+                "https://rr1---sn.googlevideo.com/videoplayback?pot=existing_tok&sabr=1",
+                "content_tok_abc"
+            ),
+            "https://rr1---sn.googlevideo.com/videoplayback?pot=existing_tok&sabr=1"
+        );
+        assert_eq!(
+            append_pot_to_url(
+                "https://rr1---sn.googlevideo.com/videoplayback?depot=1",
+                "content_tok_abc"
+            ),
+            "https://rr1---sn.googlevideo.com/videoplayback?depot=1&pot=content_tok_abc"
+        );
+    }
+
+    #[test]
+    fn apply_sabr_po_tokens_prefers_content_token_and_falls_back_to_session() {
+        let base_params = |po_token: Option<String>| pear_audio::SabrStreamParams {
+            abr_url: "https://rr1---sn.googlevideo.com/videoplayback?sabr=1".to_owned(),
+            ustreamer_config: "AQID".to_owned(),
+            po_token,
+            itag: 251,
+            last_modified: 0,
+            xtags: None,
+            client_name: 1,
+            client_version: "2.20261001.00.00".to_owned(),
+        };
+
+        let mut with_both = base_params(Some("session_tok_long".to_owned()));
+        apply_sabr_po_tokens(&mut with_both, Some("content_tok_short"), Some("session_tok_long"));
+        assert_eq!(with_both.po_token.as_deref(), Some("content_tok_short"));
+        assert_eq!(
+            with_both.abr_url,
+            "https://rr1---sn.googlevideo.com/videoplayback?sabr=1&pot=content_tok_short"
+        );
+
+        let mut fallback_existing = base_params(Some("session_tok_long".to_owned()));
+        apply_sabr_po_tokens(&mut fallback_existing, None, Some("session_tok_long"));
+        assert_eq!(fallback_existing.po_token.as_deref(), Some("session_tok_long"));
+        assert_eq!(
+            fallback_existing.abr_url,
+            "https://rr1---sn.googlevideo.com/videoplayback?sabr=1"
+        );
+
+        let mut fallback_from_none = base_params(None);
+        apply_sabr_po_tokens(&mut fallback_from_none, Some("   "), Some("session_tok_long"));
+        assert_eq!(fallback_from_none.po_token.as_deref(), Some("session_tok_long"));
+        assert_eq!(
+            fallback_from_none.abr_url,
+            "https://rr1---sn.googlevideo.com/videoplayback?sabr=1"
+        );
+    }
+
+    #[test]
+    fn extract_visitor_data_from_json_finds_cgt_token() -> Result<(), serde_json::Error> {
+        let raw_sw_js = ")]}'\n[[\"noise\", [\"CgtShort\", \"CgtHas Whitespace 1234567890\", {\"nested\": [1, \"CgtfY2JjZGVmZ2hpamtsbW5vcCgB\"]}]]]";
+        let cleaned = strip_xssi_prefix(raw_sw_js);
+        let parsed: serde_json::Value = serde_json::from_str(cleaned)?;
+        assert_eq!(
+            extract_visitor_data_from_json(&parsed).as_deref(),
+            Some("CgtfY2JjZGVmZ2hpamtsbW5vcCgB")
+        );
+
+        let no_token = serde_json::json!(["other", {"key": "CgtTooShort"}]);
+        assert_eq!(extract_visitor_data_from_json(&no_token), None);
+
+        // Known sw.js_data pointer /0/2/0/0/13 takes precedence over earlier matching strings.
+        let sw_js_structured = serde_json::json!([
+            [
+                "CgEarlierDecoyToken123456",
+                null,
+                [[[
+                    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
+                    "CgsPreferredPointer_12345%3D"
+                ]]]
+            ]
+        ]);
+        assert_eq!(
+            extract_visitor_data_from_json(&sw_js_structured).as_deref(),
+            Some("CgsPreferredPointer_12345%3D")
+        );
+
+        // Reject invalid characters and oversized (>256 byte) strings.
+        let oversized = format!("Cg{}", "a".repeat(255));
+        let invalid_payload = serde_json::json!([
+            "CgtInvalid!Chars?1234567890",
+            "CgtSlash/NotAllowed1234567",
+            oversized
+        ]);
+        assert_eq!(extract_visitor_data_from_json(&invalid_payload), None);
+        Ok(())
+    }
+
+    #[test]
+    fn select_visionos_audio_format_respects_quality_and_prefers_opus() {
+        let payload = serde_json::json!({
+            "playabilityStatus": { "status": "OK" },
+            "streamingData": {
+                "adaptiveFormats": [
+                    {
+                        "itag": 251,
+                        "signatureCipher": "s=encrypted&url=https://ignored.example/no-url",
+                        "mimeType": "audio/webm; codecs=\"opus\"",
+                        "bitrate": 256000,
+                        "contentLength": "9000000"
+                    },
+                    {
+                        "itag": 137,
+                        "url": "https://cdn.example/video-1080p",
+                        "mimeType": "video/mp4; codecs=\"avc1.640028\"",
+                        "bitrate": 4000000,
+                        "contentLength": "50000000"
+                    },
+                    {
+                        "itag": 139,
+                        "url": "https://cdn.example/aac-48",
+                        "mimeType": "audio/mp4; codecs=\"mp4a.40.5\"",
+                        "bitrate": 48800,
+                        "contentLength": "1000000"
+                    },
+                    {
+                        "itag": 249,
+                        "url": "https://cdn.example/opus-50",
+                        "mimeType": "audio/webm; codecs=\"opus\"",
+                        "bitrate": 50000,
+                        "contentLength": "1100000"
+                    },
+                    {
+                        "itag": 250,
+                        "url": "https://cdn.example/opus-70",
+                        "mimeType": "audio/webm; codecs=\"opus\"",
+                        "bitrate": 70000,
+                        "contentLength": "1500000"
+                    },
+                    {
+                        "itag": 140,
+                        "url": "https://cdn.example/aac-128",
+                        "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                        "bitrate": 129000,
+                        "contentLength": "2800000"
+                    },
+                    {
+                        "itag": 251,
+                        "url": "https://cdn.example/opus-160",
+                        "mimeType": "audio/webm; codecs=\"opus\"",
+                        "bitrate": 160000,
+                        "contentLength": 3600000
+                    }
+                ]
+            }
+        });
+
+        let low = select_visionos_audio_format(&payload, AudioQuality::Low);
+        assert!(low.is_some());
+        if let Some((stream, itag)) = low {
+            assert_eq!(itag, Some(250));
+            assert_eq!(stream.url, "https://cdn.example/opus-70");
+            assert_eq!(stream.mime_type, "audio/webm");
+            assert!(stream.is_opus);
+            assert!(stream.sabr.is_none());
+        }
+
+        let normal = select_visionos_audio_format(&payload, AudioQuality::Normal);
+        assert!(normal.is_some());
+        if let Some((stream, itag)) = normal {
+            assert_eq!(itag, Some(140));
+            assert_eq!(stream.url, "https://cdn.example/aac-128");
+            assert_eq!(stream.mime_type, "audio/mp4");
+            assert_eq!(stream.content_length, Some(2_800_000));
+            assert!(stream.sabr.is_none());
+        }
+
+        let high = select_visionos_audio_format(&payload, AudioQuality::High);
+        assert!(high.is_some());
+        if let Some((stream, itag)) = high {
+            assert_eq!(itag, Some(251));
+            assert_eq!(stream.url, "https://cdn.example/opus-160");
+            assert_eq!(stream.mime_type, "audio/webm");
+            assert_eq!(stream.content_length, Some(3_600_000));
+            assert!(stream.is_opus);
+            assert!(stream.sabr.is_none());
+        }
+
+        let best = select_visionos_audio_format(&payload, AudioQuality::Best);
+        assert!(best.is_some());
+        if let Some((stream, itag)) = best {
+            assert_eq!(itag, Some(251));
+            assert_eq!(stream.url, "https://cdn.example/opus-160");
+            assert!(stream.is_opus);
+        }
+
+        let tie_payload = serde_json::json!({
+            "playabilityStatus": { "status": "OK" },
+            "streamingData": {
+                "adaptiveFormats": [
+                    {
+                        "itag": 140,
+                        "url": "https://cdn.example/aac-160",
+                        "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                        "bitrate": 160000,
+                        "contentLength": "3600000"
+                    },
+                    {
+                        "itag": 251,
+                        "url": "https://cdn.example/opus-160",
+                        "mimeType": "audio/webm; codecs=\"opus\"",
+                        "bitrate": 160000,
+                        "contentLength": "3600000"
+                    }
+                ]
+            }
+        });
+        let tie_high = select_visionos_audio_format(&tie_payload, AudioQuality::High);
+        assert!(tie_high.is_some());
+        if let Some((stream, itag)) = tie_high {
+            assert_eq!(itag, Some(251));
+            assert_eq!(stream.url, "https://cdn.example/opus-160");
+            assert!(stream.is_opus);
+        }
     }
 }

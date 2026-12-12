@@ -21,6 +21,9 @@ pub enum CoreError {
     #[error("invalid audio buffer size: {0} KB (valid range: 64..=65536)")]
     InvalidBufferSizeKb(usize),
 
+    #[error("botguard_bin path cannot be empty")]
+    InvalidBotguardBin,
+
     #[error("event bus is closed")]
     EventBusClosed,
 

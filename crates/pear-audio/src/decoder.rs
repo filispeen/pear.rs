@@ -125,12 +125,14 @@ pub struct SymphoniaDecoder {
     time_base: Option<TimeBase>,
     info: AudioStreamInfo,
     position_frames: u64,
+    is_seekable: bool,
 }
 
 impl SymphoniaDecoder {
     /// Opens any [`MediaSource`] (such as [`crate::HttpRangeStream`]
     /// or a local file), selects the audio track, and initializes the decoder.
     pub fn open(source: Box<dyn MediaSource>, decode_hint: &DecodeHint) -> AudioResult<Self> {
+        let is_seekable = source.is_seekable();
         let mss = MediaSourceStream::new(source, MediaSourceStreamOptions::default());
         let hint = decode_hint.to_symphonia_hint();
         let format = symphonia::default::get_probe()
@@ -192,6 +194,7 @@ impl SymphoniaDecoder {
             time_base,
             info,
             position_frames: 0,
+            is_seekable,
         })
     }
 
@@ -204,6 +207,12 @@ impl SymphoniaDecoder {
     #[must_use]
     pub const fn info(&self) -> &AudioStreamInfo {
         &self.info
+    }
+
+    /// Returns `true` if the underlying media source supports seeking.
+    #[must_use]
+    pub const fn is_seekable(&self) -> bool {
+        self.is_seekable
     }
 
     /// Current decoder position in milliseconds.
@@ -615,10 +624,22 @@ mod tests {
             while !stop_srv.load(Ordering::Acquire) {
                 match listener.accept() {
                     Ok((mut conn, _)) => {
-                        let mut buf = [0u8; 2048];
-                        let _ = conn.read(&mut buf);
+                        let _ = conn.set_nonblocking(false);
+                        let _ = conn.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut req_buf = Vec::new();
+                        let mut tmp = [0u8; 1024];
+                        while !req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            match conn.read(&mut tmp) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => req_buf.extend_from_slice(&tmp[..n]),
+                            }
+                        }
+                        let req_text = String::from_utf8_lossy(&req_buf);
+                        let is_first_chunk = req_text
+                            .lines()
+                            .any(|line| line.to_ascii_lowercase().starts_with("range: bytes=0-"));
                         let n = req_count_srv.fetch_add(1, Ordering::AcqRel);
-                        if n == 0 {
+                        if n == 0 || is_first_chunk {
                             let end = (chunk_size - 1).min(wav_srv.len().saturating_sub(1));
                             let slice = &wav_srv[0..=end];
                             let header = format!(
@@ -631,6 +652,8 @@ mod tests {
                             let resp = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
                             let _ = conn.write_all(resp.as_bytes());
                         }
+                        let _ = conn.flush();
+                        let _ = conn.shutdown(std::net::Shutdown::Write);
                     }
                     Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(5));
@@ -651,6 +674,7 @@ mod tests {
                         url,
                         content_length: None,
                         mime_type: Some("audio/mp4; codecs=\"mp4a.40.2\"".to_owned()),
+                        sabr: None,
                     })
                 })
             }
@@ -672,6 +696,7 @@ mod tests {
                 url: format!("http://{addr}/track.wav"),
                 content_length: None,
                 mime_type: Some("audio/wav".to_owned()),
+                sabr: None,
             },
             client,
             rt.handle().clone(),

@@ -20,6 +20,14 @@ pub enum ToastLevel {
     Error,
 }
 
+/// Runtime availability status of the `rustypipe-botguard` sidecar binary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BotguardStatus {
+    Checking,
+    Active(String),
+    NotFound,
+}
+
 /// Commands sent from the UI, system hotkeys, SMTC/MPRIS, or plugins to the background coordinator.
 #[derive(Debug, Clone)]
 pub enum AppCommand {
@@ -78,6 +86,7 @@ pub enum AppEvent {
         level: ToastLevel,
         message: String,
     },
+    BotguardStatusChanged(BotguardStatus),
 }
 
 /// Non-blocking `flume`-based command and event bus, safe for bridging Tokio and GPUI.
@@ -249,5 +258,35 @@ mod tests {
         bus.publish_event(AppEvent::TrackChanged(None));
         assert_eq!(sub.len(), EVENT_SUBSCRIBER_CAPACITY);
         assert_eq!(bus.subscriber_count(), 1);
+    }
+
+    #[test]
+    fn botguard_status_event_uses_reserved_slots_after_position_ticks() {
+        let (bus, _cmd_rx) = EventBus::new();
+        let sub = bus.subscribe_events();
+
+        for i in 0..220u64 {
+            bus.publish_event(AppEvent::PlaybackPositionTick {
+                position_ms: i * 250,
+                duration_ms: 180_000,
+            });
+        }
+        assert_eq!(sub.len(), POSITION_TICK_HIGH_WATERMARK);
+
+        bus.publish_event(AppEvent::BotguardStatusChanged(BotguardStatus::Active(
+            "0.1.2".to_owned(),
+        )));
+        assert_eq!(sub.len(), POSITION_TICK_HIGH_WATERMARK + 1);
+
+        let mut saw_status = false;
+        while let Ok(ev) = sub.try_recv() {
+            if matches!(
+                ev,
+                AppEvent::BotguardStatusChanged(BotguardStatus::Active(ref ver)) if ver == "0.1.2"
+            ) {
+                saw_status = true;
+            }
+        }
+        assert!(saw_status);
     }
 }

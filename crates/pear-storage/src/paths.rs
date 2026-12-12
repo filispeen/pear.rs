@@ -5,6 +5,14 @@ use directories::ProjectDirs;
 
 use crate::error::{StorageError, StorageResult};
 
+/// Platform-specific filename of the `rustypipe-botguard` sidecar binary.
+#[cfg(target_os = "windows")]
+pub const BOTGUARD_BIN_NAME: &str = "rustypipe-botguard.exe";
+
+/// Platform-specific filename of the `rustypipe-botguard` sidecar binary.
+#[cfg(not(target_os = "windows"))]
+pub const BOTGUARD_BIN_NAME: &str = "rustypipe-botguard";
+
 /// Cross-platform data, config, and cache directories for `pear-rs`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppPaths {
@@ -61,6 +69,18 @@ impl AppPaths {
     pub fn config_file_path(&self) -> PathBuf {
         self.config_dir.join("config.toml")
     }
+
+    /// Directory for optional sidecar binaries inside the local data directory.
+    #[must_use]
+    pub fn botguard_bin_dir(&self) -> PathBuf {
+        self.data_dir.join("bin")
+    }
+
+    /// Expected path to the `rustypipe-botguard` sidecar binary inside the data directory.
+    #[must_use]
+    pub fn botguard_bin_path(&self) -> PathBuf {
+        self.botguard_bin_dir().join(BOTGUARD_BIN_NAME)
+    }
 }
 
 #[cfg(test)]
@@ -80,6 +100,13 @@ mod tests {
         assert!(paths.cover_cache_dir().is_dir());
         assert_eq!(paths.db_path(), root.join("data").join("pear.db"));
         assert_eq!(paths.config_file_path(), root.join("config").join("config.toml"));
+
+        assert!(!paths.botguard_bin_dir().exists());
+        assert_eq!(
+            paths.botguard_bin_path(),
+            root.join("data").join("bin").join(BOTGUARD_BIN_NAME)
+        );
+        assert!(paths.botguard_bin_path().ends_with(Path::new("bin").join(BOTGUARD_BIN_NAME)));
 
         let _ = fs::remove_dir_all(&root);
         Ok(())
