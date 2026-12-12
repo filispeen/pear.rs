@@ -9,6 +9,7 @@ use pear_core::{AppCommand, QueueEntry};
 
 use crate::app::{AppShell, CloseCommandPalette, PaletteMoveDown, PaletteMoveUp};
 use crate::router::Route;
+use crate::theme::ytm_palette;
 
 /// Executable action represented by a Command Palette row.
 #[derive(Debug, Clone)]
@@ -199,6 +200,7 @@ fn matches_query(needle: &str, primary: &str, secondary: &str) -> bool {
 
 /// Renders the modal Command Palette overlay (`Ctrl+K` / `Cmd+K`).
 pub fn render_command_palette(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoElement {
+    let ytm = ytm_palette(cx.theme());
     let entries = build_palette_entries(&shell.palette_query, &shell.player_store.read(cx).queue_entries);
     let selected_idx = if entries.is_empty() {
         0
@@ -218,7 +220,7 @@ pub fn render_command_palette(shell: &AppShell, cx: &mut Context<AppShell>) -> i
                 .id("command-palette-backdrop")
                 .absolute()
                 .inset_0()
-                .bg(hsla(0.0, 0.0, 0.0, 0.55))
+                .bg(hsla(0.0, 0.0, 0.0, 0.60))
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.close_command_palette(window, cx);
                 })),
@@ -233,9 +235,9 @@ pub fn render_command_palette(shell: &AppShell, cx: &mut Context<AppShell>) -> i
                 .max_h(px(520.0))
                 .rounded_xl()
                 .overflow_hidden()
-                .bg(cx.theme().background)
+                .bg(ytm.surface_elevated)
                 .border_1()
-                .border_color(cx.theme().border)
+                .border_color(ytm.search_border)
                 .shadow_lg()
                 .key_context("CommandPalette")
                 .on_action(cx.listener(|this, _: &CloseCommandPalette, window, cx| {
@@ -255,17 +257,21 @@ pub fn render_command_palette(shell: &AppShell, cx: &mut Context<AppShell>) -> i
                         .px_4()
                         .py_3()
                         .border_b_1()
-                        .border_color(cx.theme().border)
-                        .child(Icon::new(IconName::Search).size_4())
+                        .border_color(ytm.divider)
+                        .child(
+                            div()
+                                .text_color(ytm.text_secondary)
+                                .child(Icon::new(IconName::Search).size_4()),
+                        )
                         .child(div().flex_1().min_w_0().child(Input::new(&shell.palette_input)))
                         .child(
                             div()
                                 .px_2()
                                 .py_1()
                                 .rounded_sm()
-                                .bg(cx.theme().secondary)
+                                .bg(ytm.hover)
                                 .text_xs()
-                                .text_color(cx.theme().muted_foreground)
+                                .text_color(ytm.text_secondary)
                                 .child("Esc"),
                         ),
                 )
@@ -282,7 +288,7 @@ pub fn render_command_palette(shell: &AppShell, cx: &mut Context<AppShell>) -> i
                                 div()
                                     .p_4()
                                     .text_sm()
-                                    .text_color(cx.theme().muted_foreground)
+                                    .text_color(ytm.text_secondary)
                                     .child("No matching commands or tracks."),
                             )
                         })
@@ -300,8 +306,8 @@ pub fn render_command_palette(shell: &AppShell, cx: &mut Context<AppShell>) -> i
                                 .py_2()
                                 .rounded_md()
                                 .cursor_pointer()
-                                .when(is_selected, |row| row.bg(cx.theme().secondary))
-                                .hover(|s| s.bg(cx.theme().muted))
+                                .when(is_selected, |row| row.bg(ytm.active))
+                                .hover(move |s| s.bg(ytm.hover))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.execute_palette_action(action.clone(), window, cx);
                                 }))
@@ -317,18 +323,14 @@ pub fn render_command_palette(shell: &AppShell, cx: &mut Context<AppShell>) -> i
                                                 } else {
                                                     FontWeight::NORMAL
                                                 })
-                                                .text_color(if is_selected {
-                                                    cx.theme().primary
-                                                } else {
-                                                    cx.theme().foreground
-                                                })
+                                                .text_color(ytm.text_primary)
                                                 .truncate()
                                                 .child(entry.title),
                                         )
                                         .child(
                                             div()
                                                 .text_xs()
-                                                .text_color(cx.theme().muted_foreground)
+                                                .text_color(ytm.text_secondary)
                                                 .truncate()
                                                 .child(entry.subtitle),
                                         ),
@@ -340,9 +342,9 @@ pub fn render_command_palette(shell: &AppShell, cx: &mut Context<AppShell>) -> i
                                             .px_2()
                                             .py(px(2.0))
                                             .rounded_sm()
-                                            .bg(cx.theme().muted)
+                                            .bg(ytm.hover)
                                             .text_xs()
-                                            .text_color(cx.theme().muted_foreground)
+                                            .text_color(ytm.text_secondary)
                                             .child(shortcut),
                                     )
                                 })
@@ -356,10 +358,10 @@ pub fn render_command_palette(shell: &AppShell, cx: &mut Context<AppShell>) -> i
                         .px_4()
                         .py_2()
                         .border_t_1()
-                        .border_color(cx.theme().border)
-                        .bg(cx.theme().muted)
+                        .border_color(ytm.divider)
+                        .bg(ytm.surface)
                         .text_xs()
-                        .text_color(cx.theme().muted_foreground)
+                        .text_color(ytm.text_muted)
                         .child("Up/Down to navigate | Enter to run | Esc to close")
                         .child("Ctrl+K"),
                 ),

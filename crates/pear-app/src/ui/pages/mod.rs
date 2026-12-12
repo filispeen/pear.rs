@@ -7,12 +7,11 @@ pub mod settings;
 
 use std::ops::Range;
 
-use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, div, px, uniform_list,
+    StatefulInteractiveElement as _, Styled as _, div, hsla, px, uniform_list,
 };
 use pear_core::{AlbumId, AppCommand, ArtistId, PlaylistId};
 
@@ -82,7 +81,11 @@ fn render_album_page(shell: &AppShell, id: &AlbumId, cx: &mut Context<AppShell>)
                     h_flex()
                         .items_end()
                         .gap_6()
-                        .child(track_list::render_cover_art(cover.as_deref(), 196.0, cx))
+                        .child(track_list::render_card_cover_art(
+                            cover.as_deref(),
+                            224.0,
+                            cx,
+                        ))
                         .child(
                             v_flex()
                                 .flex_1()
@@ -104,6 +107,7 @@ fn render_album_page(shell: &AppShell, id: &AlbumId, cx: &mut Context<AppShell>)
                                 )
                                 .child(
                                     h_flex()
+                                        .items_center()
                                         .gap_3()
                                         .pt_2()
                                         .child(
@@ -119,6 +123,7 @@ fn render_album_page(shell: &AppShell, id: &AlbumId, cx: &mut Context<AppShell>)
                                                 .text_sm()
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .cursor_pointer()
+                                                .hover(move |s| s.bg(ytm.pill_bg.opacity(0.88)))
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     let tracks = match &this
                                                         .catalog_store
@@ -143,14 +148,25 @@ fn render_album_page(shell: &AppShell, id: &AlbumId, cx: &mut Context<AppShell>)
                                                 .child("Play"),
                                         )
                                         .child(
-                                            Button::new("album-refresh")
-                                                .ghost()
-                                                .small()
-                                                .icon(IconName::RotateCw)
-                                                .label("Refresh")
+                                            h_flex()
+                                                .id("album-refresh")
+                                                .h(px(36.0))
+                                                .px_4()
+                                                .gap_2()
+                                                .items_center()
+                                                .rounded_full()
+                                                .border_1()
+                                                .border_color(ytm.border_strong)
+                                                .text_color(ytm.text_primary)
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .cursor_pointer()
+                                                .hover(move |s| s.bg(ytm.hover))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.load_album(reload_id.clone(), cx);
-                                                })),
+                                                }))
+                                                .child(Icon::new(IconName::RotateCw).size_3())
+                                                .child("Refresh"),
                                         ),
                                 ),
                         ),
@@ -272,7 +288,11 @@ fn render_playlist_page(
                     h_flex()
                         .items_end()
                         .gap_6()
-                        .child(track_list::render_cover_art(cover.as_deref(), 196.0, cx))
+                        .child(track_list::render_card_cover_art(
+                            cover.as_deref(),
+                            224.0,
+                            cx,
+                        ))
                         .child(
                             v_flex()
                                 .flex_1()
@@ -294,6 +314,7 @@ fn render_playlist_page(
                                 )
                                 .child(
                                     h_flex()
+                                        .items_center()
                                         .gap_3()
                                         .pt_2()
                                         .child(
@@ -309,6 +330,7 @@ fn render_playlist_page(
                                                 .text_sm()
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .cursor_pointer()
+                                                .hover(move |s| s.bg(ytm.pill_bg.opacity(0.88)))
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     let tracks = match &this
                                                         .catalog_store
@@ -341,7 +363,7 @@ fn render_playlist_page(
                                                     .items_center()
                                                     .rounded_full()
                                                     .border_1()
-                                                    .border_color(ytm.search_border)
+                                                    .border_color(ytm.border_strong)
                                                     .text_color(ytm.text_primary)
                                                     .text_xs()
                                                     .font_weight(FontWeight::MEDIUM)
@@ -359,14 +381,25 @@ fn render_playlist_page(
                                             )
                                         })
                                         .child(
-                                            Button::new("playlist-refresh")
-                                                .ghost()
-                                                .small()
-                                                .icon(IconName::RotateCw)
-                                                .label("Refresh")
+                                            h_flex()
+                                                .id("playlist-refresh")
+                                                .h(px(36.0))
+                                                .px_4()
+                                                .gap_2()
+                                                .items_center()
+                                                .rounded_full()
+                                                .border_1()
+                                                .border_color(ytm.border_strong)
+                                                .text_color(ytm.text_primary)
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .cursor_pointer()
+                                                .hover(move |s| s.bg(ytm.hover))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.load_playlist(reload_id.clone(), cx);
-                                                })),
+                                                }))
+                                                .child(Icon::new(IconName::RotateCw).size_3())
+                                                .child("Refresh"),
                                         ),
                                 ),
                         ),
@@ -480,6 +513,7 @@ fn render_artist_page(shell: &AppShell, id: &ArtistId, cx: &mut Context<AppShell
                 .as_ref()
                 .map(|t| t.id.clone());
             let reload_id = id.clone();
+            let pure_white = hsla(0.0, 0.0, 1.0, 1.0);
 
             v_flex()
                 .id("page-artist-scroll")
@@ -496,7 +530,7 @@ fn render_artist_page(shell: &AppShell, id: &ArtistId, cx: &mut Context<AppShell
                         .gap_6()
                         .child(track_list::render_circle_cover_art(
                             cover.as_deref(),
-                            176.0,
+                            160.0,
                             cx,
                         ))
                         .child(
@@ -520,6 +554,7 @@ fn render_artist_page(shell: &AppShell, id: &ArtistId, cx: &mut Context<AppShell
                                 )
                                 .child(
                                     h_flex()
+                                        .items_center()
                                         .gap_3()
                                         .pt_2()
                                         .when(!artist.top_tracks.is_empty(), |row| {
@@ -536,6 +571,7 @@ fn render_artist_page(shell: &AppShell, id: &ArtistId, cx: &mut Context<AppShell
                                                     .text_sm()
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .cursor_pointer()
+                                                    .hover(move |s| s.bg(ytm.pill_bg.opacity(0.88)))
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         let tracks = match &this
                                                             .catalog_store
@@ -569,19 +605,30 @@ fn render_artist_page(shell: &AppShell, id: &ArtistId, cx: &mut Context<AppShell
                                                 .rounded_full()
                                                 .border_1()
                                                 .border_color(if is_subscribed {
-                                                    ytm.search_border
+                                                    ytm.border_strong
                                                 } else {
                                                     ytm.brand_red
                                                 })
                                                 .bg(if is_subscribed {
-                                                    ytm.chip_bg
+                                                    ytm.hover
                                                 } else {
                                                     ytm.brand_red
                                                 })
-                                                .text_color(ytm.text_primary)
+                                                .text_color(if is_subscribed {
+                                                    ytm.text_primary
+                                                } else {
+                                                    pure_white
+                                                })
                                                 .text_sm()
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .cursor_pointer()
+                                                .hover(move |s| {
+                                                    if is_subscribed {
+                                                        s.bg(ytm.hover_strong)
+                                                    } else {
+                                                        s.bg(ytm.brand_red.opacity(0.88))
+                                                    }
+                                                })
                                                 .on_click(cx.listener(move |this, _, _, _| {
                                                     this.dispatch(AppCommand::SetArtistSubscribed {
                                                         channel_id: sub_channel_id.clone(),
@@ -595,14 +642,25 @@ fn render_artist_page(shell: &AppShell, id: &ArtistId, cx: &mut Context<AppShell
                                                 }),
                                         )
                                         .child(
-                                            Button::new("artist-refresh")
-                                                .ghost()
-                                                .small()
-                                                .icon(IconName::RotateCw)
-                                                .label("Refresh")
+                                            h_flex()
+                                                .id("artist-refresh")
+                                                .h(px(36.0))
+                                                .px_4()
+                                                .gap_2()
+                                                .items_center()
+                                                .rounded_full()
+                                                .border_1()
+                                                .border_color(ytm.border_strong)
+                                                .text_color(ytm.text_primary)
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .cursor_pointer()
+                                                .hover(move |s| s.bg(ytm.hover))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.load_artist(reload_id.clone(), cx);
-                                                })),
+                                                }))
+                                                .child(Icon::new(IconName::RotateCw).size_3())
+                                                .child("Refresh"),
                                         ),
                                 ),
                         ),
@@ -833,6 +891,8 @@ fn render_detail_loading(message: &'static str, cx: &Context<AppShell>) -> AnyEl
                 .p_6()
                 .rounded_lg()
                 .bg(ytm.surface)
+                .border_1()
+                .border_color(ytm.divider)
                 .child(
                     div()
                         .text_sm()
@@ -861,6 +921,8 @@ fn render_detail_error(
                 .gap_3()
                 .rounded_lg()
                 .bg(ytm.surface)
+                .border_1()
+                .border_color(ytm.divider)
                 .child(
                     div()
                         .text_sm()
@@ -876,13 +938,23 @@ fn render_detail_error(
                 )
                 .child(
                     h_flex().child(
-                        Button::new(retry_id)
-                            .outline()
-                            .small()
-                            .label("Retry")
+                        h_flex()
+                            .id(retry_id)
+                            .h(px(34.0))
+                            .px_4()
+                            .items_center()
+                            .rounded_full()
+                            .border_1()
+                            .border_color(ytm.border_strong)
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ytm.text_primary)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(ytm.hover))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 on_retry(this, cx);
-                            })),
+                            }))
+                            .child("Retry"),
                     ),
                 ),
         )

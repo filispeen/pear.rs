@@ -20,6 +20,7 @@ use tracing::error;
 
 use crate::app::AppShell;
 use crate::stores::PlayerStore;
+use crate::theme::ytm_palette;
 use crate::ui::{seek_bar, track_list};
 
 /// Standalone Picture-in-Picture mini-player window backed by the shared [`PlayerStore`].
@@ -53,8 +54,9 @@ impl MiniPlayerWindow {
 }
 
 fn render_pip_titlebar(cx: &Context<MiniPlayerWindow>) -> AnyElement {
-    let hover_bg = cx.theme().secondary;
-    let icon_color = cx.theme().foreground;
+    let ytm = ytm_palette(cx.theme());
+    let hover_bg = ytm.hover;
+    let icon_color = ytm.text_primary;
     let close_hover_bg = hsla(355.0 / 360.0, 0.86, 0.49, 1.0);
     let close_hover_fg = hsla(0.0, 0.0, 1.0, 1.0);
 
@@ -96,9 +98,9 @@ fn render_pip_titlebar(cx: &Context<MiniPlayerWindow>) -> AnyElement {
         .h(px(PIP_TITLEBAR_HEIGHT_PX))
         .flex_shrink_0()
         .items_center()
-        .bg(cx.theme().background)
+        .bg(ytm.canvas)
         .border_b_1()
-        .border_color(cx.theme().border)
+        .border_color(ytm.divider)
         .when(cfg!(target_os = "macos"), |bar| bar.pl(px(72.0)))
         .when(!cfg!(target_os = "macos"), |bar| bar.pl_3())
         .child(
@@ -115,13 +117,13 @@ fn render_pip_titlebar(cx: &Context<MiniPlayerWindow>) -> AnyElement {
                         .size(px(6.0))
                         .rounded_full()
                         .flex_shrink_0()
-                        .bg(cx.theme().primary),
+                        .bg(ytm.brand_red),
                 )
                 .child(
                     div()
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(cx.theme().muted_foreground)
+                        .text_color(ytm.text_secondary)
                         .truncate()
                         .child("PEAR Mini-Player"),
                 ),
@@ -140,14 +142,16 @@ fn render_pip_titlebar(cx: &Context<MiniPlayerWindow>) -> AnyElement {
 }
 
 fn render_pip_cover(path: Option<&Path>, cx: &Context<MiniPlayerWindow>) -> impl IntoElement {
+    let ytm = ytm_palette(cx.theme());
     let container = div()
         .size(px(56.0))
         .flex_shrink_0()
         .rounded_md()
         .overflow_hidden()
-        .bg(cx.theme().secondary)
+        .bg(ytm.surface)
         .border_1()
-        .border_color(cx.theme().border)
+        .border_color(ytm.divider)
+        .text_color(ytm.text_secondary)
         .flex()
         .items_center()
         .justify_center();
@@ -165,6 +169,7 @@ fn render_pip_cover(path: Option<&Path>, cx: &Context<MiniPlayerWindow>) -> impl
 
 impl Render for MiniPlayerWindow {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let ytm = ytm_palette(cx.theme());
         let player = self.player_store.read(cx);
         let snap = &player.snapshot;
         let has_track = snap.current_track.is_some();
@@ -204,8 +209,8 @@ impl Render for MiniPlayerWindow {
             .role(Role::Toolbar)
             .aria_label("PEAR Mini-Player")
             .size_full()
-            .bg(cx.theme().background)
-            .text_color(cx.theme().foreground)
+            .bg(ytm.player_bar)
+            .text_color(ytm.text_primary)
             .child(render_pip_titlebar(cx))
             .child(
                 v_flex()
@@ -228,13 +233,14 @@ impl Render for MiniPlayerWindow {
                                         div()
                                             .text_sm()
                                             .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(ytm.text_primary)
                                             .truncate()
                                             .child(title),
                                     )
                                     .child(
                                         div()
                                             .text_xs()
-                                            .text_color(cx.theme().muted_foreground)
+                                            .text_color(ytm.text_secondary)
                                             .truncate()
                                             .child(artists),
                                     ),
@@ -284,7 +290,7 @@ impl Render for MiniPlayerWindow {
                             .h(px(4.0))
                             .rounded_full()
                             .overflow_hidden()
-                            .bg(cx.theme().muted)
+                            .bg(ytm.hover_strong)
                             .child(
                                 div()
                                     .h_full()
@@ -312,6 +318,7 @@ pub fn open_pip_window(bus: EventBus, player_store: Entity<PlayerStore>, cx: &mu
 
 /// Renders the in-window compact Mini-Player layout inside `AppShell`.
 pub fn render_compact_mini_player(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoElement {
+    let ytm = ytm_palette(cx.theme());
     let player = shell.player_store.read(cx);
     let snap = &player.snapshot;
     let has_track = snap.current_track.is_some();
@@ -357,11 +364,11 @@ pub fn render_compact_mini_player(shell: &AppShell, cx: &mut Context<AppShell>) 
                 .p_6()
                 .gap_4()
                 .rounded_xl()
-                .bg(cx.theme().muted)
+                .bg(ytm.surface)
                 .border_1()
-                .border_color(cx.theme().border)
+                .border_color(ytm.divider)
                 .items_center()
-                .child(track_list::render_cover_art(
+                .child(track_list::render_card_cover_art(
                     cover_path.as_deref(),
                     220.0,
                     cx,
@@ -375,13 +382,14 @@ pub fn render_compact_mini_player(shell: &AppShell, cx: &mut Context<AppShell>) 
                             div()
                                 .text_lg()
                                 .font_weight(FontWeight::BOLD)
+                                .text_color(ytm.text_primary)
                                 .truncate()
                                 .child(title),
                         )
                         .child(
                             div()
                                 .text_sm()
-                                .text_color(cx.theme().muted_foreground)
+                                .text_color(ytm.text_secondary)
                                 .truncate()
                                 .child(artists),
                         ),
@@ -396,7 +404,7 @@ pub fn render_compact_mini_player(shell: &AppShell, cx: &mut Context<AppShell>) 
                                 .w(px(38.0))
                                 .text_right()
                                 .text_xs()
-                                .text_color(cx.theme().muted_foreground)
+                                .text_color(ytm.text_muted)
                                 .child(elapsed_str),
                         )
                         .child(seek_bar::render_seek_bar(shell, cx))
@@ -404,7 +412,7 @@ pub fn render_compact_mini_player(shell: &AppShell, cx: &mut Context<AppShell>) 
                             div()
                                 .w(px(38.0))
                                 .text_xs()
-                                .text_color(cx.theme().muted_foreground)
+                                .text_color(ytm.text_muted)
                                 .child(total_str),
                         ),
                 )
@@ -450,22 +458,44 @@ pub fn render_compact_mini_player(shell: &AppShell, cx: &mut Context<AppShell>) 
                         .gap_2()
                         .pt_2()
                         .child(
-                            Button::new("mini-expand")
-                                .outline()
-                                .small()
-                                .label("Expand Full Player")
+                            h_flex()
+                                .id("mini-expand")
+                                .h(px(32.0))
+                                .px_4()
+                                .items_center()
+                                .rounded_full()
+                                .border_1()
+                                .border_color(ytm.border_strong)
+                                .bg(ytm.hover)
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ytm.text_primary)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(ytm.hover_strong))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.toggle_mini_player_mode(cx);
-                                })),
+                                }))
+                                .child("Expand Full Player"),
                         )
                         .child(
-                            Button::new("mini-pop-out")
-                                .outline()
-                                .small()
-                                .label("Pop Out PiP Window")
+                            h_flex()
+                                .id("mini-pop-out")
+                                .h(px(32.0))
+                                .px_4()
+                                .items_center()
+                                .rounded_full()
+                                .border_1()
+                                .border_color(ytm.border_strong)
+                                .bg(ytm.hover)
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ytm.text_primary)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(ytm.hover_strong))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.open_pip_window(cx);
-                                })),
+                                }))
+                                .child("Pop Out PiP Window"),
                         ),
                 ),
         )

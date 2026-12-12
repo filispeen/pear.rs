@@ -13,9 +13,11 @@ use pear_plugins::{PluginDescriptor, SettingField, SettingKind};
 use serde_json::json;
 
 use crate::app::AppShell;
+use crate::theme::ytm_palette;
 
 /// Plugins Manager screen with hot-toggle and auto-generated typed settings UI.
 pub fn render_plugins(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoElement {
+    let ytm = ytm_palette(cx.theme());
     let descriptors = shell.plugin_descriptors.clone();
     let total_count = descriptors.len();
     let enabled_count = descriptors.iter().filter(|d| d.enabled).count();
@@ -26,7 +28,8 @@ pub fn render_plugins(shell: &AppShell, cx: &mut Context<AppShell>) -> impl Into
         .flex_1()
         .min_h_0()
         .overflow_y_scroll()
-        .p_6()
+        .px_8()
+        .py_6()
         .gap_5()
         .child(
             h_flex()
@@ -34,16 +37,18 @@ pub fn render_plugins(shell: &AppShell, cx: &mut Context<AppShell>) -> impl Into
                 .justify_between()
                 .child(
                     v_flex()
+                        .gap_1()
                         .child(
                             div()
                                 .text_2xl()
                                 .font_weight(FontWeight::BOLD)
+                                .text_color(ytm.text_primary)
                                 .child("Plugins Manager"),
                         )
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(cx.theme().muted_foreground)
+                                .text_color(ytm.text_secondary)
                                 .child("Hot-toggle plugins without restarting and configure typed plugin settings."),
                         ),
                 )
@@ -52,14 +57,18 @@ pub fn render_plugins(shell: &AppShell, cx: &mut Context<AppShell>) -> impl Into
                         .px_3()
                         .py_1()
                         .rounded_full()
-                        .bg(cx.theme().secondary)
+                        .bg(ytm.hover)
+                        .border_1()
+                        .border_color(ytm.divider)
                         .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(ytm.text_secondary)
                         .child(format!("{enabled_count} / {total_count} enabled")),
                 ),
         )
         .child(
             v_flex()
-                .gap_2()
+                .gap_3()
                 .children(descriptors.into_iter().enumerate().map(|(idx, desc)| {
                     let is_expanded = expanded_id == Some(desc.meta.id);
                     render_plugin_card(shell, idx, desc, is_expanded, cx)
@@ -74,6 +83,7 @@ fn render_plugin_card(
     is_expanded: bool,
     cx: &mut Context<AppShell>,
 ) -> AnyElement {
+    let ytm = ytm_palette(cx.theme());
     let plugin_id = desc.meta.id;
     let is_enabled = desc.enabled;
     let has_settings = !desc.schema.is_empty();
@@ -84,13 +94,9 @@ fn render_plugin_card(
         .p_4()
         .gap_3()
         .rounded_lg()
-        .bg(cx.theme().muted)
+        .bg(ytm.surface)
         .border_1()
-        .border_color(if is_enabled {
-            cx.theme().primary
-        } else {
-            cx.theme().border
-        })
+        .border_color(ytm.divider)
         .child(
             h_flex()
                 .w_full()
@@ -110,22 +116,24 @@ fn render_plugin_card(
                                     div()
                                         .text_sm()
                                         .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(ytm.text_primary)
                                         .child(desc.meta.name),
                                 )
                                 .child(
                                     div()
                                         .px_2()
-                                        .rounded_sm()
-                                        .bg(cx.theme().secondary)
+                                        .py(px(2.0))
+                                        .rounded_full()
+                                        .bg(ytm.hover)
                                         .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
+                                        .text_color(ytm.text_secondary)
                                         .child(desc.meta.category.label()),
                                 ),
                         )
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(cx.theme().muted_foreground)
+                                .text_color(ytm.text_secondary)
                                 .child(desc.meta.description),
                         ),
                 )
@@ -135,30 +143,64 @@ fn render_plugin_card(
                         .gap_2()
                         .when(has_settings, |row| {
                             row.child(
-                                Button::new(("plugin-cfg", idx))
-                                    .outline()
-                                    .small()
-                                    .label(if is_expanded { "Hide" } else { "Configure" })
-                                    .selected(is_expanded)
-                                    .toggled(is_expanded)
+                                h_flex()
+                                    .id(("plugin-cfg", idx))
+                                    .h(px(30.0))
+                                    .px_3()
+                                    .items_center()
+                                    .rounded_full()
+                                    .border_1()
+                                    .border_color(if is_expanded {
+                                        ytm.pill_bg
+                                    } else {
+                                        ytm.border_strong
+                                    })
+                                    .bg(if is_expanded {
+                                        ytm.hover_strong
+                                    } else {
+                                        ytm.hover
+                                    })
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(ytm.text_primary)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(ytm.hover_strong))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.open_plugin_config(plugin_id, window, cx);
-                                    })),
+                                    }))
+                                    .child(if is_expanded { "Hide" } else { "Configure" }),
                             )
                         })
                         .child(
-                            Button::new(("plugin-toggle", idx))
-                                .outline()
-                                .small()
-                                .label(if is_enabled { "Enabled" } else { "Disabled" })
-                                .selected(is_enabled)
-                                .toggled(is_enabled)
+                            h_flex()
+                                .id(("plugin-toggle", idx))
+                                .h(px(30.0))
+                                .px_3()
+                                .items_center()
+                                .rounded_full()
+                                .when(is_enabled, |pill| {
+                                    pill.bg(ytm.pill_bg)
+                                        .text_color(ytm.pill_fg)
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .hover(move |s| s.bg(ytm.pill_bg.opacity(0.88)))
+                                })
+                                .when(!is_enabled, |pill| {
+                                    pill.bg(ytm.hover)
+                                        .border_1()
+                                        .border_color(ytm.border_strong)
+                                        .text_color(ytm.text_primary)
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .hover(move |s| s.bg(ytm.hover_strong))
+                                })
+                                .text_xs()
+                                .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _, _| {
                                     this.dispatch(AppCommand::SetPluginEnabled {
                                         plugin_id: plugin_id.to_owned(),
                                         enabled: !is_enabled,
                                     });
-                                })),
+                                }))
+                                .child(if is_enabled { "Enabled" } else { "Disabled" }),
                         ),
                 ),
         )
@@ -177,7 +219,7 @@ fn render_plugin_card(
                     .pt_3()
                     .gap_2()
                     .border_t_1()
-                    .border_color(cx.theme().border)
+                    .border_color(ytm.divider)
                     .children(rows),
             )
         })
@@ -193,6 +235,7 @@ fn render_setting_row(
     desc: &PluginDescriptor,
     cx: &mut Context<AppShell>,
 ) -> AnyElement {
+    let ytm = ytm_palette(cx.theme());
     let row_key = plugin_idx.saturating_mul(100).saturating_add(field_idx);
     let key = field.key;
 
@@ -237,7 +280,13 @@ fn render_setting_row(
                             this.update_plugin_setting(plugin_id, key, json!(dec));
                         })),
                 )
-                .child(div().text_xs().font_weight(FontWeight::MEDIUM).child(formatted))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(ytm.text_primary)
+                        .child(formatted),
+                )
                 .child(
                     Button::new(("ps-finc", row_key))
                         .outline()
@@ -276,7 +325,13 @@ fn render_setting_row(
                             this.update_plugin_setting(plugin_id, key, json!(dec));
                         })),
                 )
-                .child(div().text_xs().font_weight(FontWeight::MEDIUM).child(formatted))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(ytm.text_primary)
+                        .child(formatted),
+                )
                 .child(
                     Button::new(("ps-iinc", row_key))
                         .outline()
@@ -328,9 +383,9 @@ fn render_setting_row(
                             div()
                                 .text_xs()
                                 .text_color(if is_configured {
-                                    cx.theme().primary
+                                    ytm.text_primary
                                 } else {
-                                    cx.theme().muted_foreground
+                                    ytm.text_secondary
                                 })
                                 .child(if is_configured { "Configured" } else { "Not set" }),
                         )
@@ -374,7 +429,7 @@ fn render_setting_row(
                 };
                 div()
                     .text_xs()
-                    .text_color(cx.theme().muted_foreground)
+                    .text_color(ytm.text_secondary)
                     .child(shown)
                     .into_any_element()
             }
@@ -390,11 +445,17 @@ fn render_setting_row(
             v_flex()
                 .flex_1()
                 .min_w_0()
-                .child(div().text_xs().font_weight(FontWeight::MEDIUM).child(field.label))
                 .child(
                     div()
                         .text_xs()
-                        .text_color(cx.theme().muted_foreground)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(ytm.text_primary)
+                        .child(field.label),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(ytm.text_secondary)
                         .child(field.description),
                 ),
         )
