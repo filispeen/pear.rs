@@ -8,7 +8,7 @@ use gpui_kit::{
 use pear_core::{AppCommand, AudioQuality, AuthState, BotguardStatus, ThemeMode};
 
 use crate::app::AppShell;
-use crate::theme::{self, YtmPalette, ytm_palette};
+use crate::theme::{self, YTM_CONTENT_MAX_WIDTH_PX, YtmPalette, ytm_palette};
 
 const SPEED_PRESETS: &[f32] = &[0.75, 1.0, 1.25, 1.5, 2.0];
 
