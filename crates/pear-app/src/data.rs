@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use flume::Receiver;
 use pear_core::{
-    Album, AlbumId, Artist, ArtistId, BrowseSection, LikeStatus, Playlist, PlaylistId,
-    PlaylistSummary, SearchFilter, SearchResults, Track, TrackId,
+    Album, AlbumId, Artist, ArtistId, BrowsePage, BrowseSection, LikeStatus, Playlist, PlaylistId,
+    PlaylistPage, PlaylistSummary, SearchFilter, SearchResults, Track, TrackId,
 };
 use pear_storage::{CoverCache, HistoryEntry, StorageDb};
 use pear_ytm::{MoodCategory, YtmProvider};
@@ -126,13 +126,29 @@ impl UiDataClient {
         rx
     }
 
-    /// Fetches Home feed sections from YouTube Music.
+    /// Fetches the initial Home feed page with an optional continuation token.
     #[must_use]
-    pub fn fetch_home(&self) -> Receiver<Result<Vec<BrowseSection>, String>> {
+    pub fn fetch_home_page(&self) -> Receiver<Result<BrowsePage, String>> {
         let (tx, rx) = flume::bounded(1);
         let provider = Arc::clone(&self.provider);
         self.handle.spawn(async move {
-            let res = provider.home().await.map_err(|err| err.to_string());
+            let res = provider.home_page().await.map_err(|err| err.to_string());
+            let _ = tx.send(res);
+        });
+        rx
+    }
+
+    /// Fetches the next page of Home feed sections using a continuation token.
+    #[allow(dead_code)]
+    #[must_use]
+    pub fn fetch_home_more(&self, continuation: String) -> Receiver<Result<BrowsePage, String>> {
+        let (tx, rx) = flume::bounded(1);
+        let provider = Arc::clone(&self.provider);
+        self.handle.spawn(async move {
+            let res = provider
+                .home_more(&continuation)
+                .await
+                .map_err(|err| err.to_string());
             let _ = tx.send(res);
         });
         rx
@@ -217,6 +233,27 @@ impl UiDataClient {
         self.handle.spawn(async move {
             let res = provider
                 .search(&query, filter)
+                .await
+                .map_err(|err| err.to_string());
+            let _ = tx.send(res);
+        });
+        rx
+    }
+
+    /// Fetches the next page of search results using a continuation token.
+    #[allow(dead_code)]
+    #[must_use]
+    pub fn fetch_search_more(
+        &self,
+        query: String,
+        filter: SearchFilter,
+        continuation: String,
+    ) -> Receiver<Result<SearchResults, String>> {
+        let (tx, rx) = flume::bounded(1);
+        let provider = Arc::clone(&self.provider);
+        self.handle.spawn(async move {
+            let res = provider
+                .search_more(&query, filter, &continuation)
                 .await
                 .map_err(|err| err.to_string());
             let _ = tx.send(res);
@@ -317,6 +354,26 @@ impl UiDataClient {
                     }
                 }
             }
+        });
+        rx
+    }
+
+    /// Fetches the next page of tracks for a remote YouTube Music playlist.
+    #[allow(dead_code)]
+    #[must_use]
+    pub fn fetch_playlist_more(
+        &self,
+        id: PlaylistId,
+        continuation: String,
+    ) -> Receiver<Result<PlaylistPage, String>> {
+        let (tx, rx) = flume::bounded(1);
+        let provider = Arc::clone(&self.provider);
+        self.handle.spawn(async move {
+            let res = provider
+                .playlist_more(&id, &continuation)
+                .await
+                .map_err(|err| err.to_string());
+            let _ = tx.send(res);
         });
         rx
     }

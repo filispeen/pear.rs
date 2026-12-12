@@ -1,5 +1,8 @@
 use gpui_kit::{Context, Entity};
-use pear_core::{AppEvent, AuthState, EventBus, LikeStatus, PlaylistSummary, Track, TrackId};
+use pear_core::{
+    AlbumSummary, AppEvent, ArtistSummary, AuthState, EventBus, LikeStatus, PlaylistSummary,
+    Track, TrackId,
+};
 use pear_storage::HistoryEntry;
 
 use crate::data::UiDataClient;
@@ -13,6 +16,12 @@ pub struct LibraryStore {
     pub auth_state: AuthState,
     pub local_playlists: Vec<PlaylistSummary>,
     pub synced_playlists: Vec<PlaylistSummary>,
+    #[allow(dead_code)]
+    pub synced_albums: Vec<AlbumSummary>,
+    #[allow(dead_code)]
+    pub synced_artists: Vec<ArtistSummary>,
+    #[allow(dead_code)]
+    pub subscriptions: Vec<ArtistSummary>,
     pub play_history: Vec<HistoryEntry>,
     pub synced_history: Vec<Track>,
     pub liked_tracks: Vec<Track>,
@@ -60,6 +69,9 @@ impl LibraryStore {
             auth_state: AuthState::SignedOut,
             local_playlists: Vec::new(),
             synced_playlists: Vec::new(),
+            synced_albums: Vec::new(),
+            synced_artists: Vec::new(),
+            subscriptions: Vec::new(),
             play_history: Vec::new(),
             synced_history: Vec::new(),
             liked_tracks: Vec::new(),
@@ -121,6 +133,9 @@ impl LibraryStore {
                 if !state.is_signed_in() {
                     self.library_gen = self.library_gen.wrapping_add(1);
                     self.synced_playlists.clear();
+                    self.synced_albums.clear();
+                    self.synced_artists.clear();
+                    self.subscriptions.clear();
                     self.synced_history.clear();
                 }
                 self.auth_state = state;
@@ -130,13 +145,36 @@ impl LibraryStore {
                 playlists,
                 liked_tracks,
                 history,
+                albums,
+                artists,
+                subscriptions,
             } => {
+                if !self.auth_state.is_signed_in() {
+                    return false;
+                }
                 let mut urls = Vec::new();
                 urls.extend(
                     playlists
                         .iter()
                         .filter_map(|pl| {
                             pick_thumbnail_url(&pl.thumbnails, 256).map(str::to_owned)
+                        })
+                        .take(64),
+                );
+                urls.extend(
+                    albums
+                        .iter()
+                        .filter_map(|a| {
+                            pick_thumbnail_url(&a.thumbnails, 256).map(str::to_owned)
+                        })
+                        .take(64),
+                );
+                urls.extend(
+                    artists
+                        .iter()
+                        .chain(subscriptions.iter())
+                        .filter_map(|a| {
+                            pick_thumbnail_url(&a.thumbnails, 256).map(str::to_owned)
                         })
                         .take(64),
                 );
@@ -157,6 +195,9 @@ impl LibraryStore {
                 });
                 self.library_gen = self.library_gen.wrapping_add(1);
                 self.synced_playlists = playlists;
+                self.synced_albums = albums;
+                self.synced_artists = artists;
+                self.subscriptions = subscriptions;
                 self.liked_tracks = liked_tracks;
                 self.synced_history = history;
                 true

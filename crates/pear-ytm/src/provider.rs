@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 use pear_audio::{AudioError, ResolveUrlFuture, StreamUrlResolver};
 use pear_core::{
-    Album, AlbumId, Artist, ArtistId, BrowseSection, Playlist, PlaylistId, SearchFilter,
-    SearchResults, Track, TrackId,
+    Album, AlbumId, Artist, ArtistId, BrowsePage, BrowseSection, Playlist, PlaylistId,
+    PlaylistPage, SearchFilter, SearchResults, Track, TrackId,
 };
 use serde::{Deserialize, Serialize};
 
@@ -82,6 +82,48 @@ pub trait YtmProvider: Send + Sync {
         track_id: &'a TrackId,
         quality: AudioQuality,
     ) -> YtmFuture<'a, ResolvedAudioStream>;
+
+    /// Home feed page including an optional InnerTube continuation token.
+    fn home_page(&self) -> YtmFuture<'_, BrowsePage> {
+        Box::pin(async move {
+            let sections = self.home().await?;
+            Ok(BrowsePage {
+                sections,
+                continuation: None,
+            })
+        })
+    }
+
+    /// Fetches the next page of Home feed sections using a continuation token.
+    fn home_more<'a>(&'a self, _continuation: &'a str) -> YtmFuture<'a, BrowsePage> {
+        Box::pin(async { Ok(BrowsePage::default()) })
+    }
+
+    /// Fetches the next page of search results using a continuation token.
+    fn search_more<'a>(
+        &'a self,
+        query: &'a str,
+        filter: SearchFilter,
+        _continuation: &'a str,
+    ) -> YtmFuture<'a, SearchResults> {
+        let query = query.to_owned();
+        Box::pin(async move {
+            Ok(SearchResults {
+                query,
+                filter,
+                ..SearchResults::default()
+            })
+        })
+    }
+
+    /// Fetches the next page of tracks for a playlist using a continuation token.
+    fn playlist_more<'a>(
+        &'a self,
+        _id: &'a PlaylistId,
+        _continuation: &'a str,
+    ) -> YtmFuture<'a, PlaylistPage> {
+        Box::pin(async { Ok(PlaylistPage::default()) })
+    }
 
     /// Returns whether the `rustypipe-botguard` sidecar is active for PO token generation.
     fn is_botguard_active(&self) -> bool {

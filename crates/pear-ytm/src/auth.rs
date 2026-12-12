@@ -35,6 +35,11 @@ impl AuthStatus {
     }
 
     #[must_use]
+    pub const fn has_cookies(self) -> bool {
+        self.has_cookie_auth()
+    }
+
+    #[must_use]
     pub const fn has_oauth(self) -> bool {
         matches!(self, Self::OAuth | Self::OAuthAndCookie)
     }

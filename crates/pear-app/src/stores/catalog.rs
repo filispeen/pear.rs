@@ -22,7 +22,13 @@ pub struct CatalogStore {
     pub search_filter: SearchFilter,
     pub search_suggestions: Vec<String>,
     pub search_results: LoadState<SearchResults>,
+    #[allow(dead_code)]
+    pub search_loading_more: bool,
     pub home_sections: LoadState<Vec<BrowseSection>>,
+    #[allow(dead_code)]
+    pub home_continuation: Option<String>,
+    #[allow(dead_code)]
+    pub home_loading_more: bool,
     pub explore_sections: LoadState<Vec<BrowseSection>>,
     pub explore_moods: Vec<MoodCategory>,
     pub active_mood_id: Option<String>,
@@ -33,6 +39,8 @@ pub struct CatalogStore {
     pub related_track_id: Option<TrackId>,
     pub active_album: LoadState<Album>,
     pub active_playlist: LoadState<Playlist>,
+    #[allow(dead_code)]
+    pub playlist_loading_more: bool,
     pub active_artist: LoadState<Artist>,
     home_gen: u64,
     search_gen: u64,
@@ -55,7 +63,10 @@ impl CatalogStore {
             search_filter: SearchFilter::All,
             search_suggestions: Vec::new(),
             search_results: LoadState::Idle,
+            search_loading_more: false,
             home_sections: LoadState::Idle,
+            home_continuation: None,
+            home_loading_more: false,
             explore_sections: LoadState::Idle,
             explore_moods: Vec::new(),
             active_mood_id: None,
@@ -66,6 +77,7 @@ impl CatalogStore {
             related_track_id: None,
             active_album: LoadState::Idle,
             active_playlist: LoadState::Idle,
+            playlist_loading_more: false,
             active_artist: LoadState::Idle,
             home_gen: 0,
             search_gen: 0,
@@ -82,8 +94,10 @@ impl CatalogStore {
     pub fn load_home(&mut self, cx: &mut Context<Self>) {
         self.home_gen = self.home_gen.wrapping_add(1);
         let generation = self.home_gen;
+        self.home_continuation = None;
+        self.home_loading_more = false;
         self.home_sections = LoadState::Loading;
-        let rx = self.data_client.fetch_home();
+        let rx = self.data_client.fetch_home_page();
         cx.spawn(async move |this, cx| {
             let res = rx
                 .recv_async()
@@ -94,12 +108,56 @@ impl CatalogStore {
                     return;
                 }
                 match res {
-                    Ok(sections) => {
-                        store.prefetch_sections_covers(&sections, cx);
-                        store.home_sections = LoadState::Loaded(sections);
+                    Ok(page) => {
+                        store.prefetch_sections_covers(&page.sections, cx);
+                        store.home_continuation = page.continuation;
+                        store.home_sections = LoadState::Loaded(page.sections);
                     }
                     Err(err) => {
                         store.home_sections = LoadState::Error(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    #[allow(dead_code)]
+    pub fn load_home_more(&mut self, cx: &mut Context<Self>) {
+        if self.home_loading_more {
+            return;
+        }
+        let Some(token) = self.home_continuation.clone() else {
+            return;
+        };
+        let generation = self.home_gen;
+        self.home_loading_more = true;
+        let rx = self.data_client.fetch_home_more(token.clone());
+        cx.spawn(async move |this, cx| {
+            let res = rx
+                .recv_async()
+                .await
+                .unwrap_or_else(|_| Err("Home continuation cancelled".to_owned()));
+            let _ = this.update(cx, |store, cx| {
+                if store.home_gen != generation {
+                    return;
+                }
+                store.home_loading_more = false;
+                match res {
+                    Ok(page) => {
+                        store.prefetch_sections_covers(&page.sections, cx);
+                        store.home_continuation = page
+                            .continuation
+                            .filter(|next| next.as_str() != token.as_str());
+                        if let LoadState::Loaded(existing) = &mut store.home_sections {
+                            existing.extend(page.sections);
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(%err, "failed to load more home sections");
+                        store.home_continuation = None;
                     }
                 }
                 cx.notify();
@@ -298,12 +356,15 @@ impl CatalogStore {
         self.search_query = trimmed.clone();
         self.search_suggestions.clear();
         if trimmed.is_empty() {
+            self.search_gen = self.search_gen.wrapping_add(1);
+            self.search_loading_more = false;
             self.search_results = LoadState::Idle;
             cx.notify();
             return;
         }
         self.search_gen = self.search_gen.wrapping_add(1);
         let generation = self.search_gen;
+        self.search_loading_more = false;
         self.search_results = LoadState::Loading;
         let filter = self.search_filter;
         let rx = self.data_client.fetch_search(trimmed, filter);
@@ -340,6 +401,77 @@ impl CatalogStore {
                     }
                     Err(err) => {
                         store.search_results = LoadState::Error(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    #[allow(dead_code)]
+    pub fn load_search_more(&mut self, cx: &mut Context<Self>) {
+        if self.search_loading_more {
+            return;
+        }
+        let (query, filter, token) = match &self.search_results {
+            LoadState::Loaded(results) => {
+                let Some(token) = results.continuation.clone() else {
+                    return;
+                };
+                (results.query.clone(), results.filter, token)
+            }
+            _ => return,
+        };
+        let generation = self.search_gen;
+        self.search_loading_more = true;
+        let rx = self.data_client.fetch_search_more(query, filter, token.clone());
+        cx.spawn(async move |this, cx| {
+            let res = rx
+                .recv_async()
+                .await
+                .unwrap_or_else(|_| Err("Search continuation cancelled".to_owned()));
+            let _ = this.update(cx, |store, cx| {
+                if store.search_gen != generation {
+                    return;
+                }
+                store.search_loading_more = false;
+                match res {
+                    Ok(more) => {
+                        let cover_urls: Vec<String> = more
+                            .tracks
+                            .iter()
+                            .filter_map(|t| t.best_thumbnail(120).map(|th| th.url.clone()))
+                            .chain(more.albums.iter().filter_map(|a| {
+                                pick_thumbnail_url(&a.thumbnails, 256).map(str::to_owned)
+                            }))
+                            .chain(more.playlists.iter().filter_map(|p| {
+                                pick_thumbnail_url(&p.thumbnails, 256).map(str::to_owned)
+                            }))
+                            .chain(more.artists.iter().filter_map(|a| {
+                                pick_thumbnail_url(&a.thumbnails, 256).map(str::to_owned)
+                            }))
+                            .take(80)
+                            .collect();
+                        store.player_store.update(cx, |player, cx| {
+                            player.prefetch_covers(cover_urls, cx);
+                        });
+                        if let LoadState::Loaded(existing) = &mut store.search_results {
+                            existing.tracks.extend(more.tracks);
+                            existing.albums.extend(more.albums);
+                            existing.playlists.extend(more.playlists);
+                            existing.artists.extend(more.artists);
+                            existing.continuation = more
+                                .continuation
+                                .filter(|next| next.as_str() != token.as_str());
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(%err, "failed to load more search results");
+                        if let LoadState::Loaded(existing) = &mut store.search_results {
+                            existing.continuation = None;
+                        }
                     }
                 }
                 cx.notify();
@@ -406,6 +538,7 @@ impl CatalogStore {
     pub fn load_playlist(&mut self, id: PlaylistId, cx: &mut Context<Self>) {
         self.playlist_gen = self.playlist_gen.wrapping_add(1);
         let generation = self.playlist_gen;
+        self.playlist_loading_more = false;
         self.active_playlist = LoadState::Loading;
         let rx = self.data_client.fetch_playlist(id);
         cx.spawn(async move |this, cx| {
@@ -435,6 +568,65 @@ impl CatalogStore {
                     }
                     Err(err) => {
                         store.active_playlist = LoadState::Error(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    #[allow(dead_code)]
+    pub fn load_playlist_more(&mut self, cx: &mut Context<Self>) {
+        if self.playlist_loading_more {
+            return;
+        }
+        let (playlist_id, token) = match &self.active_playlist {
+            LoadState::Loaded(pl) => {
+                let Some(token) = pl.continuation.clone() else {
+                    return;
+                };
+                (pl.id.clone(), token)
+            }
+            _ => return,
+        };
+        let generation = self.playlist_gen;
+        self.playlist_loading_more = true;
+        let rx = self.data_client.fetch_playlist_more(playlist_id, token.clone());
+        cx.spawn(async move |this, cx| {
+            let res = rx
+                .recv_async()
+                .await
+                .unwrap_or_else(|_| Err("Playlist continuation cancelled".to_owned()));
+            let _ = this.update(cx, |store, cx| {
+                if store.playlist_gen != generation {
+                    return;
+                }
+                store.playlist_loading_more = false;
+                match res {
+                    Ok(page) => {
+                        let urls: Vec<String> = page
+                            .tracks
+                            .iter()
+                            .filter_map(|t| t.best_thumbnail(120).map(|th| th.url.clone()))
+                            .take(96)
+                            .collect();
+                        store.player_store.update(cx, |player, cx| {
+                            player.prefetch_covers(urls, cx);
+                        });
+                        if let LoadState::Loaded(existing) = &mut store.active_playlist {
+                            existing.tracks.extend(page.tracks);
+                            existing.continuation = page
+                                .continuation
+                                .filter(|next| next.as_str() != token.as_str());
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(%err, "failed to load more playlist tracks");
+                        if let LoadState::Loaded(existing) = &mut store.active_playlist {
+                            existing.continuation = None;
+                        }
                     }
                 }
                 cx.notify();

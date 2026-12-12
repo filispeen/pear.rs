@@ -228,6 +228,8 @@ impl PlayerStore {
             | AppEvent::PluginSecretStatusChanged { .. }
             | AppEvent::AuthStateChanged(_)
             | AppEvent::LibrarySynced { .. }
+            | AppEvent::ArtistSubscriptionChanged { .. }
+            | AppEvent::LibraryItemSavedChanged { .. }
             | AppEvent::LibraryChanged => false,
         }
     }

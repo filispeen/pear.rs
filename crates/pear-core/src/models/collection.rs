@@ -75,6 +75,47 @@ pub struct Playlist {
     #[serde(default)]
     pub is_local: bool,
     pub updated_at: Option<Timestamp>,
+    #[serde(default)]
+    pub continuation: Option<String>,
+}
+
+/// Privacy level for a YouTube Music playlist.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum PlaylistPrivacy {
+    Public,
+    Unlisted,
+    #[default]
+    Private,
+}
+
+impl PlaylistPrivacy {
+    #[must_use]
+    pub const fn as_api_str(self) -> &'static str {
+        match self {
+            Self::Public => "PUBLIC",
+            Self::Unlisted => "UNLISTED",
+            Self::Private => "PRIVATE",
+        }
+    }
+}
+
+/// Paginated slice of remote playlist tracks.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaylistPage {
+    #[serde(default)]
+    pub tracks: Vec<Track>,
+    #[serde(default)]
+    pub continuation: Option<String>,
+}
+
+/// Paginated browse feed (e.g. Home / Explore) with optional continuation token.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowsePage {
+    #[serde(default)]
+    pub sections: Vec<BrowseSection>,
+    #[serde(default)]
+    pub continuation: Option<String>,
 }
 
 /// Compact artist card.

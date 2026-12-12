@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use pear_core::{
     Album, AlbumId, AlbumRef, AlbumSummary, AlbumType, Artist, ArtistId, ArtistRef, ArtistSummary,
-    BrowseItem, BrowseSection, LikeStatus, Playlist, PlaylistId, PlaylistSummary, SearchFilter,
-    SearchResults, Thumbnail, Track, TrackId,
+    BrowseItem, BrowsePage, BrowseSection, LikeStatus, Playlist, PlaylistId, PlaylistPage,
+    PlaylistSummary, SearchFilter, SearchResults, Thumbnail, Track, TrackId,
 };
 use pear_storage::BOTGUARD_BIN_NAME;
 use rustypipe::client::{ClientType, RustyPipe};
@@ -221,6 +221,65 @@ impl RustyPipeYtmProvider {
             return None;
         }
         resp.json().await.ok()
+    }
+
+    async fn post_web_remix_continuation(
+        &self,
+        url: &str,
+        continuation: &str,
+    ) -> YtmResult<serde_json::Value> {
+        let trimmed = continuation.trim();
+        if trimmed.is_empty() {
+            return Err(YtmError::InvalidQuery(
+                "continuation token is empty".to_owned(),
+            ));
+        }
+        let payload = serde_json::json!({
+            "context": {
+                "client": {
+                    "clientName": "WEB_REMIX",
+                    "clientVersion": WEB_REMIX_CLIENT_VERSION,
+                    "hl": "en",
+                    "gl": "US",
+                }
+            },
+            "continuation": trimmed,
+        });
+        let mut req = self
+            .http
+            .post(url)
+            .timeout(Duration::from_secs(12))
+            .header(reqwest::header::ORIGIN, YTM_ORIGIN)
+            .header(reqwest::header::REFERER, format!("{YTM_ORIGIN}/"))
+            .header("X-Origin", YTM_ORIGIN)
+            .header("X-YouTube-Client-Name", "67")
+            .header("X-YouTube-Client-Version", WEB_REMIX_CLIENT_VERSION)
+            .json(&payload);
+
+        if let Some(auth) = self.auth.clone()
+            && let Ok(Ok(Some(creds))) =
+                tokio::task::spawn_blocking(move || auth.load_cookies()).await
+        {
+            let auth_header = creds.authorization_header(YTM_ORIGIN);
+            req = req
+                .header(reqwest::header::COOKIE, creds.cookie_header())
+                .header(reqwest::header::AUTHORIZATION, auth_header)
+                .header("X-Goog-AuthUser", "0");
+        }
+
+        let resp = req
+            .send()
+            .await
+            .map_err(|err| YtmError::Network(err.to_string()))?;
+        if !resp.status().is_success() {
+            return Err(YtmError::Client(format!(
+                "WEB_REMIX continuation returned HTTP {}",
+                resp.status()
+            )));
+        }
+        resp.json()
+            .await
+            .map_err(|err| YtmError::Client(format!("failed to parse continuation JSON: {err}")))
     }
 
     async fn fetch_playlist_set_video_ids(&self, playlist_id: &str) -> Vec<(String, String)> {
@@ -545,6 +604,10 @@ impl RustyPipeYtmProvider {
 
 impl YtmProvider for RustyPipeYtmProvider {
     fn home(&self) -> YtmFuture<'_, Vec<BrowseSection>> {
+        Box::pin(async move { Ok(self.home_page().await?.sections) })
+    }
+
+    fn home_page(&self) -> YtmFuture<'_, BrowsePage> {
         Box::pin(async move {
             if let Some(value) = self
                 .post_authenticated_web_remix_browse("FEmusic_home")
@@ -552,11 +615,62 @@ impl YtmProvider for RustyPipeYtmProvider {
             {
                 let sections = parse_home_browse_sections(&value);
                 if !sections.is_empty() {
-                    return Ok(sections);
+                    let continuation = crate::actions::extract_continuation_token(&value);
+                    return Ok(BrowsePage {
+                        sections,
+                        continuation,
+                    });
                 }
                 debug!("authenticated FEmusic_home returned no sections; falling back to guest feed");
             }
-            self.guest_home_sections().await
+            let sections = self.guest_home_sections().await?;
+            Ok(BrowsePage {
+                sections,
+                continuation: None,
+            })
+        })
+    }
+
+    fn home_more<'a>(&'a self, continuation: &'a str) -> YtmFuture<'a, BrowsePage> {
+        let token = continuation.to_owned();
+        Box::pin(async move {
+            let value = self
+                .post_web_remix_continuation(WEB_REMIX_BROWSE_URL, &token)
+                .await?;
+            Ok(BrowsePage {
+                sections: parse_home_browse_sections(&value),
+                continuation: crate::actions::extract_continuation_token(&value),
+            })
+        })
+    }
+
+    fn search_more<'a>(
+        &'a self,
+        query: &'a str,
+        filter: SearchFilter,
+        continuation: &'a str,
+    ) -> YtmFuture<'a, SearchResults> {
+        let query = query.trim().to_owned();
+        let token = continuation.to_owned();
+        Box::pin(async move {
+            let value = self
+                .post_web_remix_continuation(WEB_REMIX_SEARCH_URL, &token)
+                .await?;
+            Ok(parse_search_continuation_page(query, filter, &value))
+        })
+    }
+
+    fn playlist_more<'a>(
+        &'a self,
+        _id: &'a PlaylistId,
+        continuation: &'a str,
+    ) -> YtmFuture<'a, PlaylistPage> {
+        let token = continuation.to_owned();
+        Box::pin(async move {
+            let value = self
+                .post_web_remix_continuation(WEB_REMIX_BROWSE_URL, &token)
+                .await?;
+            Ok(parse_playlist_continuation_page(&value))
         })
     }
 
@@ -798,6 +912,7 @@ impl YtmProvider for RustyPipeYtmProvider {
                 thumbnails: map_thumbnails(playlist.thumbnail),
                 track_count,
                 tracks,
+                continuation: playlist.tracks.ctoken,
                 is_local: false,
                 updated_at: None,
             })
@@ -1768,6 +1883,7 @@ const VISIONOS_CLIENT_NAME_HEADER: &str = "101";
 const VISIONOS_CLIENT_VERSIONS: [&str; 3] = ["1.02", "1.03", "1.01"];
 const VISITOR_DATA_TTL: Duration = Duration::from_secs(6 * 60 * 60);
 const WEB_REMIX_BROWSE_URL: &str = "https://music.youtube.com/youtubei/v1/browse?prettyPrint=false";
+const WEB_REMIX_SEARCH_URL: &str = "https://music.youtube.com/youtubei/v1/search?prettyPrint=false";
 const VISIONOS_REQUEST_TIMEOUT: Duration = Duration::from_secs(6);
 
 fn strip_xssi_prefix(raw: &str) -> &str {
@@ -2131,6 +2247,170 @@ fn extract_progressive_audio_stream(body: &serde_json::Value) -> Option<Resolved
         is_opus: false,
         sabr: None,
     })
+}
+
+fn parse_playlist_continuation_page(value: &serde_json::Value) -> PlaylistPage {
+    fn visit(node: &serde_json::Value, out: &mut Vec<Track>) {
+        match node {
+            serde_json::Value::Object(map) => {
+                if let Some(item) = map.get("musicResponsiveListItemRenderer") {
+                    if let Some(track) =
+                        crate::actions::parse_responsive_track(item, LikeStatus::Indifferent)
+                    {
+                        out.push(track);
+                    }
+                    return;
+                }
+                for child in map.values() {
+                    visit(child, out);
+                }
+            }
+            serde_json::Value::Array(arr) => {
+                for child in arr {
+                    visit(child, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut tracks = Vec::new();
+    visit(value, &mut tracks);
+    PlaylistPage {
+        tracks,
+        continuation: crate::actions::extract_continuation_token(value),
+    }
+}
+
+fn parse_search_continuation_page(
+    query: String,
+    filter: SearchFilter,
+    value: &serde_json::Value,
+) -> SearchResults {
+    fn extract_item_thumbnails(node: &serde_json::Value) -> Vec<Thumbnail> {
+        node.pointer("/thumbnail/musicThumbnailRenderer/thumbnail/thumbnails")
+            .and_then(serde_json::Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|t| {
+                        let url = t.get("url").and_then(serde_json::Value::as_str)?;
+                        if url.trim().is_empty() {
+                            return None;
+                        }
+                        let width = t
+                            .get("width")
+                            .and_then(serde_json::Value::as_u64)
+                            .and_then(|v| u32::try_from(v).ok())
+                            .unwrap_or(0);
+                        let height = t
+                            .get("height")
+                            .and_then(serde_json::Value::as_u64)
+                            .and_then(|v| u32::try_from(v).ok())
+                            .unwrap_or(0);
+                        Some(Thumbnail {
+                            url: url.to_owned(),
+                            width,
+                            height,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn visit(node: &serde_json::Value, filter: SearchFilter, out: &mut SearchResults) {
+        match node {
+            serde_json::Value::Object(map) => {
+                if let Some(item) = map.get("musicResponsiveListItemRenderer") {
+                    let browse_id = item
+                        .pointer("/navigationEndpoint/browseEndpoint/browseId")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let page_type = item
+                        .pointer(
+                            "/navigationEndpoint/browseEndpoint/browseEndpointContextSupportedConfigs/browseEndpointContextMusicConfig/pageType",
+                        )
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("");
+                    let title = join_runs_text(
+                        item.pointer("/flexColumns/0/musicResponsiveListItemFlexColumnRenderer/text"),
+                    );
+                    let subtitle = join_runs_text(
+                        item.pointer("/flexColumns/1/musicResponsiveListItemFlexColumnRenderer/text"),
+                    );
+                    let thumbnails = extract_item_thumbnails(item);
+
+                    let is_album = page_type == "MUSIC_PAGE_TYPE_ALBUM"
+                        || (filter == SearchFilter::Albums && browse_id.is_some());
+                    let is_artist = page_type == "MUSIC_PAGE_TYPE_ARTIST"
+                        || (filter == SearchFilter::Artists && browse_id.is_some());
+                    let is_playlist = page_type == "MUSIC_PAGE_TYPE_PLAYLIST"
+                        || (filter == SearchFilter::Playlists && browse_id.is_some());
+
+                    if is_album {
+                        if let (Some(id), Some(title)) = (browse_id, title) {
+                            let artists = subtitle
+                                .map(|s| vec![ArtistRef::new(None, s)])
+                                .unwrap_or_default();
+                            out.albums.push(AlbumSummary {
+                                id: AlbumId::new(id),
+                                title,
+                                artists,
+                                year: None,
+                                album_type: AlbumType::Album,
+                                thumbnails,
+                            });
+                        }
+                    } else if is_artist {
+                        if let (Some(id), Some(name)) = (browse_id, title) {
+                            out.artists.push(ArtistSummary {
+                                id: ArtistId::new(id),
+                                name,
+                                subscribers: subtitle,
+                                thumbnails,
+                            });
+                        }
+                    } else if is_playlist {
+                        if let (Some(id), Some(title)) = (browse_id, title) {
+                            let clean_id = id.strip_prefix("VL").unwrap_or(id);
+                            out.playlists.push(PlaylistSummary {
+                                id: PlaylistId::new(clean_id),
+                                title,
+                                author: subtitle.map(|name| ArtistRef::new(None, name)),
+                                track_count: None,
+                                thumbnails,
+                                is_local: false,
+                            });
+                        }
+                    } else if let Some(track) =
+                        crate::actions::parse_responsive_track(item, LikeStatus::Indifferent)
+                    {
+                        out.tracks.push(track);
+                    }
+                    return;
+                }
+                for child in map.values() {
+                    visit(child, filter, out);
+                }
+            }
+            serde_json::Value::Array(arr) => {
+                for child in arr {
+                    visit(child, filter, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut results = SearchResults {
+        query,
+        filter,
+        continuation: crate::actions::extract_continuation_token(value),
+        ..SearchResults::default()
+    };
+    visit(value, filter, &mut results);
+    results
 }
 
 #[cfg(test)]
@@ -2687,5 +2967,120 @@ mod tests {
 
         // Empty or malformed payloads yield empty Vec cleanly.
         assert!(parse_home_browse_sections(&serde_json::json!({})).is_empty());
+    }
+
+    #[test]
+    fn parse_playlist_continuation_preserves_set_video_id_and_next_token() {
+        let payload = serde_json::json!({
+            "continuationContents": {
+                "musicPlaylistShelfContinuation": {
+                    "contents": [
+                        {
+                            "musicResponsiveListItemRenderer": {
+                                "playlistItemData": {
+                                    "videoId": "vid_cont_1",
+                                    "playlistSetVideoId": "SET_CONT_001"
+                                },
+                                "flexColumns": [
+                                    {
+                                        "musicResponsiveListItemFlexColumnRenderer": {
+                                            "text": { "runs": [{ "text": "Continuation Song" }] }
+                                        }
+                                    },
+                                    {
+                                        "musicResponsiveListItemFlexColumnRenderer": {
+                                            "text": { "runs": [{ "text": "Artist Cont" }] }
+                                        }
+                                    }
+                                ]
+                            }
+                        }
+                    ],
+                    "continuations": [
+                        {
+                            "nextContinuationData": {
+                                "continuation": "NEXT_PL_TOKEN"
+                            }
+                        }
+                    ]
+                }
+            }
+        });
+
+        let page = parse_playlist_continuation_page(&payload);
+        assert_eq!(page.tracks.len(), 1);
+        assert_eq!(page.tracks[0].id.as_str(), "vid_cont_1");
+        assert_eq!(
+            page.tracks[0].playlist_set_video_id.as_deref(),
+            Some("SET_CONT_001")
+        );
+        assert_eq!(page.continuation.as_deref(), Some("NEXT_PL_TOKEN"));
+    }
+
+    #[test]
+    fn parse_search_continuation_routes_tracks_albums_artists_and_playlists() {
+        let payload = serde_json::json!({
+            "continuationContents": {
+                "musicShelfContinuation": {
+                    "contents": [
+                        {
+                            "musicResponsiveListItemRenderer": {
+                                "playlistItemData": { "videoId": "vid_s1" },
+                                "flexColumns": [
+                                    { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Track S1" }] } } },
+                                    { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Artist S1" }] } } }
+                                ]
+                            }
+                        },
+                        {
+                            "musicResponsiveListItemRenderer": {
+                                "navigationEndpoint": {
+                                    "browseEndpoint": {
+                                        "browseId": "MPREb_s1",
+                                        "browseEndpointContextSupportedConfigs": {
+                                            "browseEndpointContextMusicConfig": {
+                                                "pageType": "MUSIC_PAGE_TYPE_ALBUM"
+                                            }
+                                        }
+                                    }
+                                },
+                                "flexColumns": [
+                                    { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Album S1" }] } } },
+                                    { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Album Artist" }] } } }
+                                ]
+                            }
+                        },
+                        {
+                            "musicResponsiveListItemRenderer": {
+                                "navigationEndpoint": {
+                                    "browseEndpoint": {
+                                        "browseId": "VLPL_s1",
+                                        "browseEndpointContextSupportedConfigs": {
+                                            "browseEndpointContextMusicConfig": {
+                                                "pageType": "MUSIC_PAGE_TYPE_PLAYLIST"
+                                            }
+                                        }
+                                    }
+                                },
+                                "flexColumns": [
+                                    { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Playlist S1" }] } } }
+                                ]
+                            }
+                        }
+                    ],
+                    "continuations": [
+                        { "nextContinuationData": { "continuation": "NEXT_SEARCH_TOKEN" } }
+                    ]
+                }
+            }
+        });
+
+        let results = parse_search_continuation_page("query".to_owned(), SearchFilter::All, &payload);
+        assert_eq!(results.tracks.len(), 1);
+        assert_eq!(results.albums.len(), 1);
+        assert_eq!(results.albums[0].id.as_str(), "MPREb_s1");
+        assert_eq!(results.playlists.len(), 1);
+        assert_eq!(results.playlists[0].id.as_str(), "PL_s1");
+        assert_eq!(results.continuation.as_deref(), Some("NEXT_SEARCH_TOKEN"));
     }
 }

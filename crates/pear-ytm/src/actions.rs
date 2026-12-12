@@ -1,6 +1,8 @@
+use std::collections::HashSet;
+
 use pear_core::{
-    AlbumId, AlbumRef, ArtistId, ArtistRef, LikeStatus, PlaylistId, PlaylistSummary, Thumbnail,
-    Track, TrackId, UserProfile,
+    AlbumId, AlbumRef, AlbumSummary, AlbumType, ArtistId, ArtistRef, ArtistSummary, LikeStatus,
+    PlaylistId, PlaylistSummary, Thumbnail, Track, TrackId, UserProfile,
 };
 use reqwest::{Client, header};
 use serde::{Deserialize, Serialize};
@@ -14,27 +16,9 @@ use crate::provider::YtmFuture;
 const INNERTUBE_BASE_URL: &str = "https://music.youtube.com/youtubei/v1";
 const WEB_REMIX_CLIENT_NAME: &str = "WEB_REMIX";
 pub(crate) const WEB_REMIX_CLIENT_VERSION: &str = "1.20250310.01.00";
+const MAX_LIBRARY_CONTINUATION_PAGES: usize = 5;
 
-/// Privacy level for a newly created YouTube Music playlist.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum PlaylistPrivacy {
-    Public,
-    Unlisted,
-    #[default]
-    Private,
-}
-
-impl PlaylistPrivacy {
-    #[must_use]
-    pub const fn as_api_str(self) -> &'static str {
-        match self {
-            Self::Public => "PUBLIC",
-            Self::Unlisted => "UNLISTED",
-            Self::Private => "PRIVATE",
-        }
-    }
-}
+pub use pear_core::PlaylistPrivacy;
 
 /// Snapshot of synced YouTube Music library and playback history.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,6 +26,12 @@ pub struct LibrarySnapshot {
     pub liked_tracks: Vec<Track>,
     pub playlists: Vec<PlaylistSummary>,
     pub history: Vec<Track>,
+    #[serde(default)]
+    pub albums: Vec<AlbumSummary>,
+    #[serde(default)]
+    pub artists: Vec<ArtistSummary>,
+    #[serde(default)]
+    pub subscriptions: Vec<ArtistSummary>,
 }
 
 /// Contract for authenticated YouTube Music mutations and library sync.
@@ -80,6 +70,37 @@ pub trait YtmActions: Send + Sync {
     /// Deletes a user playlist in YouTube Music.
     fn delete_playlist<'a>(&'a self, playlist_id: &'a PlaylistId) -> YtmFuture<'a, ()>;
 
+    /// Edits playlist metadata (title, optional description, optional privacy).
+    fn edit_playlist<'a>(
+        &'a self,
+        playlist_id: &'a PlaylistId,
+        title: &'a str,
+        description: Option<&'a str>,
+        privacy: Option<PlaylistPrivacy>,
+    ) -> YtmFuture<'a, ()>;
+
+    /// Moves a track within a playlist before `successor_set_video_id` (or to the end if `None`).
+    fn move_playlist_track<'a>(
+        &'a self,
+        playlist_id: &'a PlaylistId,
+        set_video_id: &'a str,
+        successor_set_video_id: Option<&'a str>,
+    ) -> YtmFuture<'a, ()>;
+
+    /// Subscribes or unsubscribes to a YouTube Music artist/channel.
+    fn set_subscription<'a>(
+        &'a self,
+        channel_id: &'a ArtistId,
+        subscribed: bool,
+    ) -> YtmFuture<'a, ()>;
+
+    /// Saves or removes an album (by its `audio_playlist_id`) or third-party playlist in the library.
+    fn set_library_item_saved<'a>(
+        &'a self,
+        playlist_id: &'a PlaylistId,
+        saved: bool,
+    ) -> YtmFuture<'a, ()>;
+
     /// Syncs liked tracks (`FEmusic_liked_videos`).
     fn sync_liked_songs(&self) -> YtmFuture<'_, Vec<Track>>;
 
@@ -88,6 +109,15 @@ pub trait YtmActions: Send + Sync {
 
     /// Syncs listening history (`FEmusic_history`).
     fn sync_history(&self) -> YtmFuture<'_, Vec<Track>>;
+
+    /// Syncs saved albums (`FEmusic_liked_albums`).
+    fn sync_library_albums(&self) -> YtmFuture<'_, Vec<AlbumSummary>>;
+
+    /// Syncs library track artists (`FEmusic_library_corpus_track_artists`).
+    fn sync_library_artists(&self) -> YtmFuture<'_, Vec<ArtistSummary>>;
+
+    /// Syncs subscribed artists/channels (`FEmusic_library_corpus_artists`).
+    fn sync_subscriptions(&self) -> YtmFuture<'_, Vec<ArtistSummary>>;
 
     /// Full library and listening history sync.
     fn sync_library(&self) -> YtmFuture<'_, LibrarySnapshot>;
@@ -162,6 +192,37 @@ impl InnerTubeActionsClient {
         resp.json::<Value>()
             .await
             .map_err(|err| YtmError::Client(err.to_string()))
+    }
+
+    async fn browse_paginated<T, F>(
+        &self,
+        browse_id: &str,
+        max_pages: usize,
+        mut extract: F,
+    ) -> YtmResult<Vec<T>>
+    where
+        F: FnMut(&Value, &mut Vec<T>),
+    {
+        let mut items = Vec::new();
+        let mut seen_tokens: HashSet<String> = HashSet::new();
+        let mut page = self
+            .post_innertube("browse", json!({ "browseId": browse_id }))
+            .await?;
+        extract(&page, &mut items);
+
+        for _ in 1..max_pages.max(1) {
+            let Some(token) = extract_continuation_token(&page) else {
+                break;
+            };
+            if !seen_tokens.insert(token.clone()) {
+                break;
+            }
+            page = self
+                .post_innertube("browse", json!({ "continuation": token }))
+                .await?;
+            extract(&page, &mut items);
+        }
+        Ok(items)
     }
 }
 
@@ -293,36 +354,179 @@ impl YtmActions for InnerTubeActionsClient {
         })
     }
 
+    fn edit_playlist<'a>(
+        &'a self,
+        playlist_id: &'a PlaylistId,
+        title: &'a str,
+        description: Option<&'a str>,
+        privacy: Option<PlaylistPrivacy>,
+    ) -> YtmFuture<'a, ()> {
+        let playlist_id = normalize_playlist_id(playlist_id.as_str());
+        let title = title.trim().to_owned();
+        let description = description.map(str::to_owned);
+        Box::pin(async move {
+            if playlist_id.is_empty() {
+                return Err(YtmError::InvalidQuery("playlist ID is empty".to_owned()));
+            }
+            if title.is_empty() {
+                return Err(YtmError::InvalidQuery(
+                    "playlist title cannot be empty".to_owned(),
+                ));
+            }
+            let payload = build_edit_playlist_payload(
+                &playlist_id,
+                &title,
+                description.as_deref(),
+                privacy,
+            );
+            let _ = self.post_innertube("browse/edit_playlist", payload).await?;
+            Ok(())
+        })
+    }
+
+    fn move_playlist_track<'a>(
+        &'a self,
+        playlist_id: &'a PlaylistId,
+        set_video_id: &'a str,
+        successor_set_video_id: Option<&'a str>,
+    ) -> YtmFuture<'a, ()> {
+        let playlist_id = normalize_playlist_id(playlist_id.as_str());
+        let set_video_id = set_video_id.trim().to_owned();
+        let successor = successor_set_video_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        Box::pin(async move {
+            if playlist_id.is_empty() {
+                return Err(YtmError::InvalidQuery("playlist ID is empty".to_owned()));
+            }
+            if set_video_id.is_empty() {
+                return Err(YtmError::InvalidQuery(
+                    "setVideoId is required to reorder a playlist track".to_owned(),
+                ));
+            }
+            let payload = build_move_playlist_track_payload(
+                &playlist_id,
+                &set_video_id,
+                successor.as_deref(),
+            );
+            let _ = self.post_innertube("browse/edit_playlist", payload).await?;
+            Ok(())
+        })
+    }
+
+    fn set_subscription<'a>(
+        &'a self,
+        channel_id: &'a ArtistId,
+        subscribed: bool,
+    ) -> YtmFuture<'a, ()> {
+        let raw_id = channel_id.as_str().trim();
+        let channel_id = raw_id
+            .strip_prefix("MPLA")
+            .filter(|rest| rest.starts_with("UC"))
+            .unwrap_or(raw_id)
+            .to_owned();
+        let endpoint = if subscribed {
+            "subscription/subscribe"
+        } else {
+            "subscription/unsubscribe"
+        };
+        Box::pin(async move {
+            if channel_id.is_empty() {
+                return Err(YtmError::InvalidQuery(
+                    "channelId cannot be empty".to_owned(),
+                ));
+            }
+            let _ = self
+                .post_innertube(endpoint, build_subscription_payload(&channel_id))
+                .await?;
+            Ok(())
+        })
+    }
+
+    fn set_library_item_saved<'a>(
+        &'a self,
+        playlist_id: &'a PlaylistId,
+        saved: bool,
+    ) -> YtmFuture<'a, ()> {
+        let playlist_id = normalize_playlist_id(playlist_id.as_str());
+        let endpoint = if saved { "like/like" } else { "like/removelike" };
+        Box::pin(async move {
+            if playlist_id.is_empty() {
+                return Err(YtmError::InvalidQuery(
+                    "playlistId cannot be empty".to_owned(),
+                ));
+            }
+            let _ = self
+                .post_innertube(endpoint, json!({ "target": { "playlistId": playlist_id } }))
+                .await?;
+            Ok(())
+        })
+    }
+
     fn sync_liked_songs(&self) -> YtmFuture<'_, Vec<Track>> {
         Box::pin(async move {
-            let resp = self
-                .post_innertube("browse", json!({ "browseId": "FEmusic_liked_videos" }))
-                .await?;
-            let mut tracks = Vec::new();
-            extract_tracks_recursive(&resp, LikeStatus::Like, &mut tracks);
-            Ok(tracks)
+            self.browse_paginated(
+                "FEmusic_liked_videos",
+                MAX_LIBRARY_CONTINUATION_PAGES,
+                |page, out| extract_tracks_recursive(page, LikeStatus::Like, out),
+            )
+            .await
         })
     }
 
     fn sync_library_playlists(&self) -> YtmFuture<'_, Vec<PlaylistSummary>> {
         Box::pin(async move {
-            let resp = self
-                .post_innertube("browse", json!({ "browseId": "FEmusic_liked_playlists" }))
-                .await?;
-            let mut playlists = Vec::new();
-            extract_playlists_recursive(&resp, &mut playlists);
-            Ok(playlists)
+            self.browse_paginated(
+                "FEmusic_liked_playlists",
+                MAX_LIBRARY_CONTINUATION_PAGES,
+                extract_playlists_recursive,
+            )
+            .await
         })
     }
 
     fn sync_history(&self) -> YtmFuture<'_, Vec<Track>> {
         Box::pin(async move {
-            let resp = self
-                .post_innertube("browse", json!({ "browseId": "FEmusic_history" }))
-                .await?;
-            let mut tracks = Vec::new();
-            extract_tracks_recursive(&resp, LikeStatus::Indifferent, &mut tracks);
-            Ok(tracks)
+            self.browse_paginated(
+                "FEmusic_history",
+                MAX_LIBRARY_CONTINUATION_PAGES,
+                |page, out| extract_tracks_recursive(page, LikeStatus::Indifferent, out),
+            )
+            .await
+        })
+    }
+
+    fn sync_library_albums(&self) -> YtmFuture<'_, Vec<AlbumSummary>> {
+        Box::pin(async move {
+            self.browse_paginated(
+                "FEmusic_liked_albums",
+                MAX_LIBRARY_CONTINUATION_PAGES,
+                extract_albums_recursive,
+            )
+            .await
+        })
+    }
+
+    fn sync_library_artists(&self) -> YtmFuture<'_, Vec<ArtistSummary>> {
+        Box::pin(async move {
+            self.browse_paginated(
+                "FEmusic_library_corpus_track_artists",
+                MAX_LIBRARY_CONTINUATION_PAGES,
+                extract_artists_recursive,
+            )
+            .await
+        })
+    }
+
+    fn sync_subscriptions(&self) -> YtmFuture<'_, Vec<ArtistSummary>> {
+        Box::pin(async move {
+            self.browse_paginated(
+                "FEmusic_library_corpus_artists",
+                MAX_LIBRARY_CONTINUATION_PAGES,
+                extract_artists_recursive,
+            )
+            .await
         })
     }
 
@@ -331,10 +535,28 @@ impl YtmActions for InnerTubeActionsClient {
             let liked_tracks = self.sync_liked_songs().await?;
             let playlists = self.sync_library_playlists().await?;
             let history = self.sync_history().await?;
+            let albums = match self.sync_library_albums().await {
+                Ok(v) => v,
+                Err(YtmError::AuthRequired) => return Err(YtmError::AuthRequired),
+                Err(_) => Vec::new(),
+            };
+            let artists = match self.sync_library_artists().await {
+                Ok(v) => v,
+                Err(YtmError::AuthRequired) => return Err(YtmError::AuthRequired),
+                Err(_) => Vec::new(),
+            };
+            let subscriptions = match self.sync_subscriptions().await {
+                Ok(v) => v,
+                Err(YtmError::AuthRequired) => return Err(YtmError::AuthRequired),
+                Err(_) => Vec::new(),
+            };
             Ok(LibrarySnapshot {
                 liked_tracks,
                 playlists,
                 history,
+                albums,
+                artists,
+                subscriptions,
             })
         })
     }
@@ -364,7 +586,333 @@ fn web_remix_context() -> Value {
 }
 
 fn normalize_playlist_id(raw: &str) -> String {
-    raw.strip_prefix("VL").unwrap_or(raw).to_owned()
+    let trimmed = raw.trim();
+    trimmed.strip_prefix("VL").unwrap_or(trimmed).to_owned()
+}
+
+pub(crate) fn build_subscription_payload(channel_id: &str) -> Value {
+    json!({ "channelIds": [channel_id] })
+}
+
+pub(crate) fn build_edit_playlist_payload(
+    playlist_id: &str,
+    title: &str,
+    description: Option<&str>,
+    privacy: Option<PlaylistPrivacy>,
+) -> Value {
+    let mut actions = vec![json!({
+        "action": "ACTION_SET_PLAYLIST_NAME",
+        "playlistName": title,
+    })];
+    if let Some(desc) = description {
+        actions.push(json!({
+            "action": "ACTION_SET_PLAYLIST_DESCRIPTION",
+            "playlistDescription": desc,
+        }));
+    }
+    if let Some(priv_level) = privacy {
+        actions.push(json!({
+            "action": "ACTION_SET_PLAYLIST_PRIVACY",
+            "playlistPrivacy": priv_level.as_api_str(),
+        }));
+    }
+    json!({
+        "playlistId": playlist_id,
+        "actions": actions,
+    })
+}
+
+pub(crate) fn build_move_playlist_track_payload(
+    playlist_id: &str,
+    set_video_id: &str,
+    successor_set_video_id: Option<&str>,
+) -> Value {
+    let mut action = json!({
+        "action": "ACTION_MOVE_VIDEO_BEFORE",
+        "setVideoId": set_video_id,
+    });
+    if let Some(successor) = successor_set_video_id
+        && let Some(obj) = action.as_object_mut()
+    {
+        obj.insert("movedSetVideoIdSuccessor".to_owned(), json!(successor));
+    }
+    json!({
+        "playlistId": playlist_id,
+        "actions": [action],
+    })
+}
+
+/// Extracts a page-level InnerTube continuation token (`nextContinuationData.continuation`
+/// or `continuationItemRenderer` -> `continuationCommand.token`) from a browse or search response,
+/// avoiding nested chip filters or unrelated tab tokens.
+pub(crate) fn extract_continuation_token(value: &Value) -> Option<String> {
+    fn from_continuations_array(arr: &[Value]) -> Option<String> {
+        for entry in arr {
+            if let Some(tok) = entry
+                .pointer("/nextContinuationData/continuation")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(tok.to_owned());
+            }
+        }
+        None
+    }
+
+    fn from_continuation_item(item: &Value) -> Option<String> {
+        item.pointer("/continuationEndpoint/continuationCommand/token")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    }
+
+    fn visit_page_containers(node: &Value) -> Option<String> {
+        match node {
+            Value::Object(map) => {
+                if let Some(arr) = map.get("continuations").and_then(Value::as_array)
+                    && let Some(tok) = from_continuations_array(arr)
+                {
+                    return Some(tok);
+                }
+                if let Some(item) = map.get("continuationItemRenderer")
+                    && let Some(tok) = from_continuation_item(item)
+                {
+                    return Some(tok);
+                }
+                for key in [
+                    "continuationContents",
+                    "onResponseReceivedActions",
+                    "appendContinuationItemsAction",
+                    "continuationItems",
+                    "contents",
+                    "singleColumnBrowseResultsRenderer",
+                    "twoColumnBrowseResultsRenderer",
+                    "tabs",
+                    "tabRenderer",
+                    "content",
+                    "secondaryContents",
+                    "sectionListRenderer",
+                    "sectionListContinuation",
+                    "musicShelfRenderer",
+                    "musicShelfContinuation",
+                    "musicPlaylistShelfRenderer",
+                    "musicPlaylistShelfContinuation",
+                    "gridRenderer",
+                    "gridContinuation",
+                    "items",
+                ] {
+                    if let Some(child) = map.get(key)
+                        && let Some(tok) = visit_page_containers(child)
+                    {
+                        return Some(tok);
+                    }
+                }
+                None
+            }
+            Value::Array(items) => {
+                for child in items {
+                    if let Some(tok) = visit_page_containers(child) {
+                        return Some(tok);
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    visit_page_containers(value)
+}
+
+pub(crate) fn extract_albums_recursive(value: &Value, out: &mut Vec<AlbumSummary>) {
+    match value {
+        Value::Object(map) => {
+            if let Some(item) = map.get("musicTwoRowItemRenderer")
+                && let Some(album) = parse_two_row_album(item)
+            {
+                out.push(album);
+                return;
+            }
+            for child in map.values() {
+                extract_albums_recursive(child, out);
+            }
+        }
+        Value::Array(items) => {
+            for child in items {
+                extract_albums_recursive(child, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn parse_two_row_album(item: &Value) -> Option<AlbumSummary> {
+    let browse_id = item
+        .pointer("/navigationEndpoint/browseEndpoint/browseId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())?;
+    let page_type = item
+        .pointer("/navigationEndpoint/browseEndpoint/browseEndpointContextSupportedConfigs/browseEndpointContextMusicConfig/pageType")
+        .and_then(Value::as_str);
+    if page_type != Some("MUSIC_PAGE_TYPE_ALBUM") && !browse_id.starts_with("MPREb_") {
+        return None;
+    }
+    let title = extract_text_value(item.get("title")?)?;
+    let mut artists = Vec::new();
+    let mut year = None;
+    let mut album_type = AlbumType::Album;
+    if let Some(runs) = item.pointer("/subtitle/runs").and_then(Value::as_array) {
+        for run in runs {
+            let Some(text) = run.get("text").and_then(Value::as_str).map(str::trim) else {
+                continue;
+            };
+            if text.is_empty() || text == "•" || text == "," {
+                continue;
+            }
+            match text.to_ascii_lowercase().as_str() {
+                "single" => {
+                    album_type = AlbumType::Single;
+                    continue;
+                }
+                "ep" => {
+                    album_type = AlbumType::Ep;
+                    continue;
+                }
+                "album" => {
+                    album_type = AlbumType::Album;
+                    continue;
+                }
+                _ => {}
+            }
+            if text.len() == 4
+                && let Ok(parsed_year) = text.parse::<u16>()
+                && (1900..=2100).contains(&parsed_year)
+            {
+                year = Some(parsed_year);
+                continue;
+            }
+            let artist_id = run
+                .pointer("/navigationEndpoint/browseEndpoint/browseId")
+                .and_then(Value::as_str)
+                .map(ArtistId::new);
+            artists.push(ArtistRef::new(artist_id, text));
+        }
+    }
+    let thumbnails = item
+        .pointer("/thumbnailRenderer/musicThumbnailRenderer/thumbnail/thumbnails")
+        .map(parse_thumbnails)
+        .unwrap_or_default();
+    Some(AlbumSummary {
+        id: AlbumId::new(browse_id),
+        title,
+        artists,
+        year,
+        album_type,
+        thumbnails,
+    })
+}
+
+pub(crate) fn extract_artists_recursive(value: &Value, out: &mut Vec<ArtistSummary>) {
+    match value {
+        Value::Object(map) => {
+            if let Some(item) = map.get("musicResponsiveListItemRenderer")
+                && let Some(artist) = parse_responsive_artist(item)
+            {
+                out.push(artist);
+                return;
+            }
+            if let Some(item) = map.get("musicTwoRowItemRenderer")
+                && let Some(artist) = parse_two_row_artist(item)
+            {
+                out.push(artist);
+                return;
+            }
+            for child in map.values() {
+                extract_artists_recursive(child, out);
+            }
+        }
+        Value::Array(items) => {
+            for child in items {
+                extract_artists_recursive(child, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn parse_responsive_artist(item: &Value) -> Option<ArtistSummary> {
+    let browse_id = item
+        .pointer("/navigationEndpoint/browseEndpoint/browseId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())?;
+    let page_type = item
+        .pointer("/navigationEndpoint/browseEndpoint/browseEndpointContextSupportedConfigs/browseEndpointContextMusicConfig/pageType")
+        .and_then(Value::as_str);
+    let is_artist = matches!(
+        page_type,
+        Some(
+            "MUSIC_PAGE_TYPE_ARTIST"
+                | "MUSIC_PAGE_TYPE_LIBRARY_ARTIST"
+                | "MUSIC_PAGE_TYPE_USER_CHANNEL"
+        )
+    ) || browse_id.starts_with("UC")
+        || browse_id.starts_with("MPLA");
+    if !is_artist {
+        return None;
+    }
+    let columns = item.get("flexColumns").and_then(Value::as_array)?;
+    let name = columns.first().and_then(extract_column_text)?;
+    let subscribers = columns.get(1).and_then(extract_column_text);
+    let thumbnails = item
+        .pointer("/thumbnail/musicThumbnailRenderer/thumbnail/thumbnails")
+        .map(parse_thumbnails)
+        .unwrap_or_default();
+    Some(ArtistSummary {
+        id: ArtistId::new(browse_id),
+        name,
+        subscribers,
+        thumbnails,
+    })
+}
+
+pub(crate) fn parse_two_row_artist(item: &Value) -> Option<ArtistSummary> {
+    let browse_id = item
+        .pointer("/navigationEndpoint/browseEndpoint/browseId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())?;
+    let page_type = item
+        .pointer("/navigationEndpoint/browseEndpoint/browseEndpointContextSupportedConfigs/browseEndpointContextMusicConfig/pageType")
+        .and_then(Value::as_str);
+    let is_artist = matches!(
+        page_type,
+        Some(
+            "MUSIC_PAGE_TYPE_ARTIST"
+                | "MUSIC_PAGE_TYPE_LIBRARY_ARTIST"
+                | "MUSIC_PAGE_TYPE_USER_CHANNEL"
+        )
+    ) || browse_id.starts_with("UC");
+    if !is_artist {
+        return None;
+    }
+    let name = extract_text_value(item.get("title")?)?;
+    let subscribers = item
+        .get("subtitle")
+        .and_then(extract_text_value);
+    let thumbnails = item
+        .pointer("/thumbnailRenderer/musicThumbnailRenderer/thumbnail/thumbnails")
+        .map(parse_thumbnails)
+        .unwrap_or_default();
+    Some(ArtistSummary {
+        id: ArtistId::new(browse_id),
+        name,
+        subscribers,
+        thumbnails,
+    })
 }
 
 fn extract_tracks_recursive(value: &Value, default_like: LikeStatus, out: &mut Vec<Track>) {
@@ -780,7 +1328,7 @@ mod tests {
         let paths_ref = Arc::clone(&recorded_paths);
 
         let server = thread::spawn(move || {
-            for _ in 0..8 {
+            for _ in 0..11 {
                 let Ok((mut stream, _)) = listener.accept() else {
                     break;
                 };
@@ -1124,6 +1672,165 @@ Connection: close
         let res = actions.fetch_account_profile().await;
         let _ = server.join();
         assert!(matches!(res, Err(YtmError::AuthRequired)));
+        Ok(())
+    }
+
+    #[test]
+    fn parse_library_albums_artists_and_continuations() {
+        let albums_json = json!({
+            "contents": [{
+                "musicTwoRowItemRenderer": {
+                    "title": { "runs": [{ "text": "Random Access Memories" }] },
+                    "subtitle": {
+                        "runs": [
+                            { "text": "Album" },
+                            { "text": " • " },
+                            {
+                                "text": "Daft Punk",
+                                "navigationEndpoint": { "browseEndpoint": { "browseId": "UC_daft" } }
+                            },
+                            { "text": " • " },
+                            { "text": "2013" }
+                        ]
+                    },
+                    "navigationEndpoint": {
+                        "browseEndpoint": {
+                            "browseId": "MPREb_ram123",
+                            "browseEndpointContextSupportedConfigs": {
+                                "browseEndpointContextMusicConfig": { "pageType": "MUSIC_PAGE_TYPE_ALBUM" }
+                            }
+                        }
+                    },
+                    "thumbnailRenderer": {
+                        "musicThumbnailRenderer": {
+                            "thumbnail": { "thumbnails": [{ "url": "https://yt.example/ram.jpg", "width": 256, "height": 256 }] }
+                        }
+                    }
+                }
+            }],
+            "continuations": [{
+                "nextContinuationData": { "continuation": "tok_page_2" }
+            }]
+        });
+
+        let mut albums = Vec::new();
+        extract_albums_recursive(&albums_json, &mut albums);
+        assert_eq!(albums.len(), 1);
+        assert_eq!(albums[0].id.as_str(), "MPREb_ram123");
+        assert_eq!(albums[0].title, "Random Access Memories");
+        assert_eq!(albums[0].year, Some(2013));
+        assert_eq!(albums[0].artists.len(), 1);
+        assert_eq!(albums[0].artists[0].name, "Daft Punk");
+        assert_eq!(
+            extract_continuation_token(&albums_json).as_deref(),
+            Some("tok_page_2")
+        );
+
+        let artists_json = json!({
+            "items": [{
+                "musicResponsiveListItemRenderer": {
+                    "navigationEndpoint": {
+                        "browseEndpoint": {
+                            "browseId": "MPLAUC_daft",
+                            "browseEndpointContextSupportedConfigs": {
+                                "browseEndpointContextMusicConfig": { "pageType": "MUSIC_PAGE_TYPE_LIBRARY_ARTIST" }
+                            }
+                        }
+                    },
+                    "flexColumns": [
+                        { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Daft Punk" }] } } },
+                        { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "12 songs" }] } } }
+                    ],
+                    "thumbnail": {
+                        "musicThumbnailRenderer": {
+                            "thumbnail": { "thumbnails": [{ "url": "https://yt.example/dp.jpg", "width": 120, "height": 120 }] }
+                        }
+                    }
+                }
+            }]
+        });
+        let mut artists = Vec::new();
+        extract_artists_recursive(&artists_json, &mut artists);
+        assert_eq!(artists.len(), 1);
+        assert_eq!(artists[0].id.as_str(), "MPLAUC_daft");
+        assert_eq!(artists[0].name, "Daft Punk");
+        assert_eq!(artists[0].subscribers.as_deref(), Some("12 songs"));
+    }
+
+    #[test]
+    fn mutation_payload_builders_produce_expected_innertube_shapes() {
+        let sub = build_subscription_payload("UC_chan_1");
+        assert_eq!(sub, json!({ "channelIds": ["UC_chan_1"] }));
+
+        let edit = build_edit_playlist_payload(
+            "PL_1",
+            "Renamed",
+            Some("New desc"),
+            Some(PlaylistPrivacy::Unlisted),
+        );
+        assert_eq!(edit["playlistId"], json!("PL_1"));
+        assert_eq!(edit["actions"][0]["action"], json!("ACTION_SET_PLAYLIST_NAME"));
+        assert_eq!(edit["actions"][0]["playlistName"], json!("Renamed"));
+        assert_eq!(
+            edit["actions"][1]["action"],
+            json!("ACTION_SET_PLAYLIST_DESCRIPTION")
+        );
+        assert_eq!(edit["actions"][2]["action"], json!("ACTION_SET_PLAYLIST_PRIVACY"));
+        assert_eq!(edit["actions"][2]["playlistPrivacy"], json!("UNLISTED"));
+
+        let mv = build_move_playlist_track_payload("PL_1", "set_a", Some("set_b"));
+        assert_eq!(mv["actions"][0]["action"], json!("ACTION_MOVE_VIDEO_BEFORE"));
+        assert_eq!(mv["actions"][0]["setVideoId"], json!("set_a"));
+        assert_eq!(mv["actions"][0]["movedSetVideoIdSuccessor"], json!("set_b"));
+
+        let mv_end = build_move_playlist_track_payload("PL_1", "set_a", None);
+        assert!(mv_end["actions"][0].get("movedSetVideoIdSuccessor").is_none());
+    }
+
+    #[tokio::test]
+    async fn browse_paginated_guards_against_continuation_cycles() -> YtmResult<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .map_err(|e| YtmError::Client(e.to_string()))?;
+        let addr = listener
+            .local_addr()
+            .map_err(|e| YtmError::Client(e.to_string()))?;
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+
+        let server = thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = read_http_request(&mut stream);
+                hits_srv.fetch_add(1, Ordering::AcqRel);
+                let body = json!({
+                    "continuations": [{
+                        "nextContinuationData": { "continuation": "loop_token" }
+                    }]
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let http = test_client()?;
+        let auth = YtmAuthManager::new(SecretVault::in_memory(), http.clone());
+        auth.save_cookie_header("SAPISID=cycle_test; SID=ok")?;
+        let actions = InnerTubeActionsClient::new(auth, http).with_base_url(format!("http://{addr}"));
+        let _ = actions
+            .browse_paginated::<Track, _>("FEmusic_liked_videos", 5, |_, _| {})
+            .await?;
+        // Page 1 returns "loop_token", page 2 returns "loop_token" again -> cycle guard stops at 2 requests!
+        assert_eq!(hits.load(Ordering::Acquire), 2);
+        let _ = server.join();
         Ok(())
     }
 }

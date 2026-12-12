@@ -10,7 +10,8 @@ const POSITION_TICK_HIGH_WATERMARK: usize = 192;
 use crate::config::{AppConfig, AudioQuality, PluginsConfig};
 use crate::error::{CoreError, CoreResult};
 use crate::models::{
-    AuthState, LikeStatus, PlaylistId, PlaylistSummary, QueueEntry, RepeatMode, Track, TrackId,
+    AlbumId, AlbumSummary, ArtistId, ArtistSummary, AuthState, LikeStatus, PlaylistId,
+    PlaylistPrivacy, PlaylistSummary, QueueEntry, RepeatMode, Track, TrackId,
 };
 use crate::state::{PlayerSnapshot, SponsorSegment};
 
@@ -109,6 +110,32 @@ pub enum AppCommand {
         playlist_id: PlaylistId,
         track_id: TrackId,
         set_video_id: Option<String>,
+    },
+    EditPlaylist {
+        playlist_id: PlaylistId,
+        title: String,
+        description: Option<String>,
+        privacy: Option<PlaylistPrivacy>,
+    },
+    ReorderPlaylistTrack {
+        playlist_id: PlaylistId,
+        from_index: usize,
+        to_index: usize,
+        set_video_id: Option<String>,
+        successor_set_video_id: Option<String>,
+    },
+    SetArtistSubscribed {
+        channel_id: ArtistId,
+        subscribed: bool,
+    },
+    SetAlbumSaved {
+        album_id: AlbumId,
+        audio_playlist_id: Option<PlaylistId>,
+        saved: bool,
+    },
+    SetPlaylistSaved {
+        playlist_id: PlaylistId,
+        saved: bool,
     },
     SetAudioQuality(AudioQuality),
     UpdateConfig(Box<AppConfig>),
@@ -225,6 +252,50 @@ impl std::fmt::Debug for AppCommand {
                 .field("playlist_id", playlist_id)
                 .field("track_id", track_id)
                 .finish(),
+            Self::EditPlaylist {
+                playlist_id,
+                title,
+                privacy,
+                ..
+            } => f
+                .debug_struct("EditPlaylist")
+                .field("playlist_id", playlist_id)
+                .field("title", title)
+                .field("privacy", privacy)
+                .finish(),
+            Self::ReorderPlaylistTrack {
+                playlist_id,
+                from_index,
+                to_index,
+                ..
+            } => f
+                .debug_struct("ReorderPlaylistTrack")
+                .field("playlist_id", playlist_id)
+                .field("from_index", from_index)
+                .field("to_index", to_index)
+                .finish(),
+            Self::SetArtistSubscribed {
+                channel_id,
+                subscribed,
+            } => f
+                .debug_struct("SetArtistSubscribed")
+                .field("channel_id", channel_id)
+                .field("subscribed", subscribed)
+                .finish(),
+            Self::SetAlbumSaved {
+                album_id,
+                saved,
+                ..
+            } => f
+                .debug_struct("SetAlbumSaved")
+                .field("album_id", album_id)
+                .field("saved", saved)
+                .finish(),
+            Self::SetPlaylistSaved { playlist_id, saved } => f
+                .debug_struct("SetPlaylistSaved")
+                .field("playlist_id", playlist_id)
+                .field("saved", saved)
+                .finish(),
             Self::SetAudioQuality(q) => f.debug_tuple("SetAudioQuality").field(q).finish(),
             Self::UpdateConfig(_) => f.write_str("UpdateConfig(..)"),
             Self::Shutdown(_) => f.write_str("Shutdown(..)"),
@@ -272,6 +343,17 @@ pub enum AppEvent {
         playlists: Vec<PlaylistSummary>,
         liked_tracks: Vec<Track>,
         history: Vec<Track>,
+        albums: Vec<AlbumSummary>,
+        artists: Vec<ArtistSummary>,
+        subscriptions: Vec<ArtistSummary>,
+    },
+    ArtistSubscriptionChanged {
+        channel_id: ArtistId,
+        subscribed: bool,
+    },
+    LibraryItemSavedChanged {
+        item_id: String,
+        saved: bool,
     },
     LibraryChanged,
 }

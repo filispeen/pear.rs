@@ -235,6 +235,7 @@ impl StorageDb {
             tracks: Vec::new(),
             is_local: true,
             updated_at: Some(now),
+            continuation: None,
         })
     }
 
@@ -310,6 +311,7 @@ impl StorageDb {
             tracks,
             is_local: true,
             updated_at,
+            continuation: None,
         }))
     }
 
@@ -335,6 +337,81 @@ impl StorageDb {
         if changed == 0 {
             return Err(StorageError::NotFound(id.as_str().to_owned()));
         }
+        Ok(())
+    }
+
+    /// Transactionally moves a track from `from_index` to `to_index` in a local playlist,
+    /// preserving contiguous `0..len` positions.
+    pub fn move_local_playlist_track(
+        &self,
+        playlist_id: &PlaylistId,
+        from_index: usize,
+        to_index: usize,
+    ) -> StorageResult<()> {
+        let now_ms = Timestamp::now().as_millisecond();
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+
+        let exists: bool = tx
+            .query_row(
+                "SELECT 1 FROM local_playlists WHERE id = ?1",
+                params![playlist_id.as_str()],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if !exists {
+            return Err(StorageError::NotFound(playlist_id.as_str().to_owned()));
+        }
+
+        let mut rows: Vec<(String, String, i64)> = {
+            let mut stmt = tx.prepare(
+                "SELECT track_id, track_json, added_at_ms
+                 FROM local_playlist_tracks
+                 WHERE playlist_id = ?1
+                 ORDER BY position ASC",
+            )?;
+            let mapped = stmt.query_map(params![playlist_id.as_str()], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })?;
+            let mut acc = Vec::new();
+            for item in mapped {
+                acc.push(item?);
+            }
+            acc
+        };
+
+        if from_index >= rows.len() || to_index >= rows.len() {
+            return Err(StorageError::InvalidData(format!(
+                "playlist track index out of bounds (from={from_index}, to={to_index}, len={})",
+                rows.len()
+            )));
+        }
+        if from_index == to_index {
+            return Ok(());
+        }
+
+        let moved = rows.remove(from_index);
+        rows.insert(to_index, moved);
+
+        tx.execute(
+            "DELETE FROM local_playlist_tracks WHERE playlist_id = ?1",
+            params![playlist_id.as_str()],
+        )?;
+        for (idx, (track_id, track_json, added_at_ms)) in rows.into_iter().enumerate() {
+            let pos = i64::try_from(idx)
+                .map_err(|_| StorageError::InvalidData("playlist index overflow".to_owned()))?;
+            tx.execute(
+                "INSERT INTO local_playlist_tracks (playlist_id, position, track_id, track_json, added_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![playlist_id.as_str(), pos, track_id, track_json, added_at_ms],
+            )?;
+        }
+        tx.execute(
+            "UPDATE local_playlists SET updated_at_ms = ?1 WHERE id = ?2",
+            params![now_ms, playlist_id.as_str()],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -436,6 +513,7 @@ impl StorageDb {
             tracks: tracks.to_vec(),
             is_local: true,
             updated_at: Some(now),
+            continuation: None,
         })
     }
 
@@ -1070,6 +1148,7 @@ mod tests {
             tracks: vec![track],
             is_local: false,
             updated_at: None,
+            continuation: None,
         };
         db.upsert_playlist_cache(&playlist)?;
         assert_eq!(db.get_playlist_cache(&playlist.id)?, Some(playlist));
@@ -1202,6 +1281,66 @@ mod tests {
 
         drop(db);
         let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn move_local_playlist_track_reorders_and_validates_bounds() -> StorageResult<()> {
+        let db = StorageDb::open_in_memory()?;
+        let pl = db.create_local_playlist("Reorder Test", None)?;
+        let t0 = sample_track("t0", "Zero");
+        let t1 = sample_track("t1", "One");
+        let t2 = sample_track("t2", "Two");
+        let t3 = sample_track("t3", "Three");
+        for t in [&t0, &t1, &t2, &t3] {
+            db.add_track_to_local_playlist(&pl.id, t)?;
+        }
+
+        // Move first to last: [t0, t1, t2, t3] -> [t1, t2, t3, t0]
+        db.move_local_playlist_track(&pl.id, 0, 3)?;
+        let ids = |p: Playlist| -> Vec<String> {
+            p.tracks.into_iter().map(|t| t.id.as_str().to_owned()).collect()
+        };
+        let loaded = db
+            .get_local_playlist(&pl.id)?
+            .ok_or_else(|| StorageError::NotFound("playlist".to_owned()))?;
+        assert_eq!(ids(loaded), vec!["t1", "t2", "t3", "t0"]);
+
+        // Move last to middle (index 1): [t1, t2, t3, t0] -> [t1, t0, t2, t3]
+        db.move_local_playlist_track(&pl.id, 3, 1)?;
+        let loaded = db
+            .get_local_playlist(&pl.id)?
+            .ok_or_else(|| StorageError::NotFound("playlist".to_owned()))?;
+        assert_eq!(ids(loaded), vec!["t1", "t0", "t2", "t3"]);
+
+        // Move middle to beginning: [t1, t0, t2, t3] -> [t2, t1, t0, t3]
+        db.move_local_playlist_track(&pl.id, 2, 0)?;
+        let loaded = db
+            .get_local_playlist(&pl.id)?
+            .ok_or_else(|| StorageError::NotFound("playlist".to_owned()))?;
+        assert_eq!(ids(loaded), vec!["t2", "t1", "t0", "t3"]);
+
+        // No-op move succeeds.
+        db.move_local_playlist_track(&pl.id, 1, 1)?;
+
+        // Out-of-bounds indices fail cleanly without corrupting positions.
+        assert!(matches!(
+            db.move_local_playlist_track(&pl.id, 4, 0),
+            Err(StorageError::InvalidData(_))
+        ));
+        assert!(matches!(
+            db.move_local_playlist_track(&pl.id, 0, 4),
+            Err(StorageError::InvalidData(_))
+        ));
+        assert!(matches!(
+            db.move_local_playlist_track(&PlaylistId::new("local:missing"), 0, 0),
+            Err(StorageError::NotFound(_))
+        ));
+
+        let loaded = db
+            .get_local_playlist(&pl.id)?
+            .ok_or_else(|| StorageError::NotFound("playlist".to_owned()))?;
+        assert_eq!(ids(loaded), vec!["t2", "t1", "t0", "t3"]);
         Ok(())
     }
 }

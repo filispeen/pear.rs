@@ -285,6 +285,8 @@ impl AppShell {
                         | AppEvent::SponsorSegmentsLoaded { .. }
                         | AppEvent::AuthStateChanged(_)
                         | AppEvent::LibrarySynced { .. }
+                        | AppEvent::ArtistSubscriptionChanged { .. }
+                        | AppEvent::LibraryItemSavedChanged { .. }
                         | AppEvent::LibraryChanged
                 ) {
                     continue;
@@ -1143,6 +1145,8 @@ impl AppShell {
             | AppEvent::DownloadTrackRequested(_)
             | AppEvent::AuthStateChanged(_)
             | AppEvent::LibrarySynced { .. }
+            | AppEvent::ArtistSubscriptionChanged { .. }
+            | AppEvent::LibraryItemSavedChanged { .. }
             | AppEvent::LibraryChanged => false,
         }
     }

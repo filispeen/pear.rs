@@ -11,9 +11,9 @@ use pear_audio::{
     NullAudioSink, PreparedTrack, StreamUrlResolver,
 };
 use pear_core::{
-    AuthState,
-    AppCommand, AppConfig, AppEvent, BotguardStatus, BrowseItem, EventBus, LikeStatus,
-    PlaybackQueue, PlaybackStatus, PlayerSnapshot, RepeatMode, ToastLevel, Track, TrackId,
+    AlbumId, AppCommand, AppConfig, AppEvent, ArtistId, AuthState, BotguardStatus, BrowseItem,
+    EventBus, LikeStatus, PlaybackQueue, PlaybackStatus, PlayerSnapshot, PlaylistId, RepeatMode,
+    ToastLevel, Track, TrackId,
 };
 use pear_plugins::{
     PluginContext, PluginManager, SharedLyricsStore, builtin_secret_setting_keys,
@@ -380,6 +380,18 @@ enum InternalMessage {
     },
     LibraryMutationDone {
         changed: bool,
+        refresh_remote: bool,
+        toast: Option<(ToastLevel, String)>,
+    },
+    ArtistSubscriptionDone {
+        channel_id: ArtistId,
+        subscribed: bool,
+        refresh_remote: bool,
+        toast: Option<(ToastLevel, String)>,
+    },
+    LibraryItemSavedDone {
+        item_id: String,
+        saved: bool,
         refresh_remote: bool,
         toast: Option<(ToastLevel, String)>,
     },
@@ -913,7 +925,7 @@ impl AppController {
                 .await
                 .ok()
                 .and_then(Result::ok)
-                .is_some_and(|st| matches!(st, AuthStatus::Cookie));
+                .is_some_and(AuthStatus::has_cookies);
             if !has_cookie_auth {
                 if notify_toast {
                     let _ = internal_tx.send(InternalMessage::LibraryMutationDone {
@@ -1369,6 +1381,348 @@ impl AppController {
                 }
             });
         }
+    }
+
+    fn spawn_edit_playlist(
+        &self,
+        playlist_id: PlaylistId,
+        title: String,
+        description: Option<String>,
+        privacy: Option<PlaylistPrivacy>,
+    ) {
+        let trimmed = title.trim().to_owned();
+        if trimmed.is_empty() {
+            self.bus.publish_event(AppEvent::Toast {
+                level: ToastLevel::Warning,
+                message: "Playlist title cannot be empty".to_owned(),
+            });
+            return;
+        }
+        let internal_tx = self.internal_tx.clone();
+        if playlist_id.as_str().starts_with("local:") {
+            let db = self.deps.db.clone();
+            self.handle.spawn(async move {
+                let res = tokio::task::spawn_blocking(move || {
+                    let effective_desc = match description {
+                        Some(desc) => Some(desc),
+                        None => db
+                            .get_local_playlist(&playlist_id)?
+                            .and_then(|pl| pl.description),
+                    };
+                    db.rename_local_playlist(&playlist_id, &trimmed, effective_desc.as_deref())
+                })
+                .await;
+                match res {
+                    Ok(Ok(())) => {
+                        let _ = internal_tx.send(InternalMessage::LibraryMutationDone {
+                            changed: true,
+                            refresh_remote: false,
+                            toast: Some((
+                                ToastLevel::Success,
+                                "Updated local playlist".to_owned(),
+                            )),
+                        });
+                    }
+                    Ok(Err(err)) => {
+                        let _ = internal_tx.send(InternalMessage::LibraryMutationDone {
+                            changed: false,
+                            refresh_remote: false,
+                            toast: Some((
+                                ToastLevel::Error,
+                                format!("Failed to update local playlist: {err}"),
+                            )),
+                        });
+                    }
+                    Err(err) => {
+                        let _ = internal_tx.send(InternalMessage::LibraryMutationDone {
+                            changed: false,
+                            refresh_remote: false,
+                            toast: Some((
+                                ToastLevel::Error,
+                                format!("Playlist worker failed: {err}"),
+                            )),
+                        });
+                    }
+                }
+            });
+        } else {
+            let actions = Arc::clone(&self.deps.ytm_actions);
+            self.handle.spawn(async move {
+                match actions
+                    .edit_playlist(&playlist_id, &trimmed, description.as_deref(), privacy)
+                    .await
+                {
+                    Ok(()) => {
+                        let _ = internal_tx.send(InternalMessage::LibraryMutationDone {
+                            changed: true,
+                            refresh_remote: true,
+                            toast: Some((ToastLevel::Success, "Updated playlist".to_owned())),
+                        });
+                    }
+                    Err(YtmError::AuthRequired) => {
+                        let _ = internal_tx.send(InternalMessage::LibraryMutationDone {
+                            changed: false,
+                            refresh_remote: false,
+                            toast: Some((
+                                ToastLevel::Warning,
+                                "Sign in to YouTube Music to edit remote playlists".to_owned(),
+                            )),
+                        });
+                    }
+                    Err(err) => {
+                        let _ = internal_tx.send(InternalMessage::LibraryMutationDone {
+                            changed: false,
+                            refresh_remote: false,
+                            toast: Some((
+                                ToastLevel::Error,
+                                format!("Failed to update playlist: {err}"),
+                            )),
+                        });
+                    }
+                }
+            });
+        }
+    }
+
+    fn spawn_reorder_playlist_track(
+        &self,
+        playlist_id: PlaylistId,
+        from_index: usize,
+        to_index: usize,
+        set_video_id: Option<String>,
+        successor_set_video_id: Option<String>,
+    ) {
+        let internal_tx = self.internal_tx.clone();
+        if playlist_id.as_str().starts_with("local:") {
+            let db = self.deps.db.clone();
+            self.handle.spawn(async move {
+                let res = tokio::task::spawn_blocking(move || {
+                    db.move_local_playlist_track(&playlist_id, from_index, to_index)
+                })
+                .await;
+                match res {
+                    Ok(Ok(())) => {
+                        let _ = internal_tx.send(InternalMessage::LibraryMutationDone {
+                            changed: true,
+                            refresh_remote: false,
+                            toast: None,
+                        });
+                    }
+                    Ok(Err(err)) => {
+                        let _ = internal_tx.send(InternalMessage::LibraryMutationDone {
+                            changed: false,
+                            refresh_remote: false,
+                            toast: Some((
+                                ToastLevel::Error,
+                                format!("Failed to reorder track: {err}"),
+                            )),
+                        });
+                    }
+                    Err(err) => {
+                        let _ = internal_tx.send(InternalMessage::LibraryMutationDone {
+                            changed: false,
+                            refresh_remote: false,
+                            toast: Some((
+                                ToastLevel::Error,
+                                format!("Playlist worker failed: {err}"),
+                            )),
+                        });
+                    }
+                }
+            });
+        } else {
+            let Some(set_id) = set_video_id.filter(|s| !s.trim().is_empty()) else {
+                self.bus.publish_event(AppEvent::Toast {
+                    level: ToastLevel::Warning,
+                    message: "Track cannot be reordered: missing playlist item ID".to_owned(),
+                });
+                return;
+            };
+            let actions = Arc::clone(&self.deps.ytm_actions);
+            self.handle.spawn(async move {
+                match actions
+                    .move_playlist_track(
+                        &playlist_id,
+                        &set_id,
+                        successor_set_video_id.as_deref(),
+                    )
+                    .await
+                {
+                    Ok(()) => {
+                        let _ = internal_tx.send(InternalMessage::LibraryMutationDone {
+                            changed: true,
+                            refresh_remote: true,
+                            toast: None,
+                        });
+                    }
+                    Err(YtmError::AuthRequired) => {
+                        let _ = internal_tx.send(InternalMessage::LibraryMutationDone {
+                            changed: false,
+                            refresh_remote: false,
+                            toast: Some((
+                                ToastLevel::Warning,
+                                "Sign in to YouTube Music to reorder remote playlists".to_owned(),
+                            )),
+                        });
+                    }
+                    Err(err) => {
+                        let _ = internal_tx.send(InternalMessage::LibraryMutationDone {
+                            changed: false,
+                            refresh_remote: false,
+                            toast: Some((
+                                ToastLevel::Error,
+                                format!("Failed to reorder track: {err}"),
+                            )),
+                        });
+                    }
+                }
+            });
+        }
+    }
+
+    fn spawn_set_artist_subscribed(&self, channel_id: ArtistId, subscribed: bool) {
+        let internal_tx = self.internal_tx.clone();
+        let actions = Arc::clone(&self.deps.ytm_actions);
+        self.handle.spawn(async move {
+            match actions.set_subscription(&channel_id, subscribed).await {
+                Ok(()) => {
+                    let msg = if subscribed {
+                        "Subscribed to artist"
+                    } else {
+                        "Unsubscribed from artist"
+                    };
+                    let _ = internal_tx.send(InternalMessage::ArtistSubscriptionDone {
+                        channel_id,
+                        subscribed,
+                        refresh_remote: true,
+                        toast: Some((ToastLevel::Success, msg.to_owned())),
+                    });
+                }
+                Err(YtmError::AuthRequired) => {
+                    let _ = internal_tx.send(InternalMessage::LibraryMutationDone {
+                        changed: false,
+                        refresh_remote: false,
+                        toast: Some((
+                            ToastLevel::Warning,
+                            "Sign in to YouTube Music to manage subscriptions".to_owned(),
+                        )),
+                    });
+                }
+                Err(err) => {
+                    let _ = internal_tx.send(InternalMessage::LibraryMutationDone {
+                        changed: false,
+                        refresh_remote: false,
+                        toast: Some((
+                            ToastLevel::Error,
+                            format!("Failed to update subscription: {err}"),
+                        )),
+                    });
+                }
+            }
+        });
+    }
+
+    fn spawn_set_album_saved(
+        &self,
+        album_id: AlbumId,
+        audio_playlist_id: Option<PlaylistId>,
+        saved: bool,
+    ) {
+        let Some(pl_id) = audio_playlist_id.filter(|id| !id.as_str().trim().is_empty()) else {
+            self.bus.publish_event(AppEvent::Toast {
+                level: ToastLevel::Warning,
+                message: "Album cannot be saved: missing audio playlist ID".to_owned(),
+            });
+            return;
+        };
+        let internal_tx = self.internal_tx.clone();
+        let actions = Arc::clone(&self.deps.ytm_actions);
+        self.handle.spawn(async move {
+            match actions.set_library_item_saved(&pl_id, saved).await {
+                Ok(()) => {
+                    let msg = if saved {
+                        "Saved album to library"
+                    } else {
+                        "Removed album from library"
+                    };
+                    let _ = internal_tx.send(InternalMessage::LibraryItemSavedDone {
+                        item_id: album_id.as_str().to_owned(),
+                        saved,
+                        refresh_remote: true,
+                        toast: Some((ToastLevel::Success, msg.to_owned())),
+                    });
+                }
+                Err(YtmError::AuthRequired) => {
+                    let _ = internal_tx.send(InternalMessage::LibraryMutationDone {
+                        changed: false,
+                        refresh_remote: false,
+                        toast: Some((
+                            ToastLevel::Warning,
+                            "Sign in to YouTube Music to save albums".to_owned(),
+                        )),
+                    });
+                }
+                Err(err) => {
+                    let _ = internal_tx.send(InternalMessage::LibraryMutationDone {
+                        changed: false,
+                        refresh_remote: false,
+                        toast: Some((
+                            ToastLevel::Error,
+                            format!("Failed to update saved album: {err}"),
+                        )),
+                    });
+                }
+            }
+        });
+    }
+
+    fn spawn_set_playlist_saved(&self, playlist_id: PlaylistId, saved: bool) {
+        if playlist_id.as_str().starts_with("local:") {
+            self.bus.publish_event(AppEvent::Toast {
+                level: ToastLevel::Warning,
+                message: "Local playlists are already stored in your library".to_owned(),
+            });
+            return;
+        }
+        let internal_tx = self.internal_tx.clone();
+        let actions = Arc::clone(&self.deps.ytm_actions);
+        self.handle.spawn(async move {
+            match actions.set_library_item_saved(&playlist_id, saved).await {
+                Ok(()) => {
+                    let msg = if saved {
+                        "Saved playlist to library"
+                    } else {
+                        "Removed playlist from library"
+                    };
+                    let _ = internal_tx.send(InternalMessage::LibraryItemSavedDone {
+                        item_id: playlist_id.as_str().to_owned(),
+                        saved,
+                        refresh_remote: true,
+                        toast: Some((ToastLevel::Success, msg.to_owned())),
+                    });
+                }
+                Err(YtmError::AuthRequired) => {
+                    let _ = internal_tx.send(InternalMessage::LibraryMutationDone {
+                        changed: false,
+                        refresh_remote: false,
+                        toast: Some((
+                            ToastLevel::Warning,
+                            "Sign in to YouTube Music to save playlists".to_owned(),
+                        )),
+                    });
+                }
+                Err(err) => {
+                    let _ = internal_tx.send(InternalMessage::LibraryMutationDone {
+                        changed: false,
+                        refresh_remote: false,
+                        toast: Some((
+                            ToastLevel::Error,
+                            format!("Failed to update saved playlist: {err}"),
+                        )),
+                    });
+                }
+            }
+        });
     }
 
     fn next_secret_gen(&mut self, plugin_id: &str, key: &str) -> u64 {
@@ -2091,6 +2445,45 @@ impl AppController {
             } => {
                 self.spawn_remove_track_from_playlist(playlist_id, track_id, set_video_id);
             }
+            AppCommand::EditPlaylist {
+                playlist_id,
+                title,
+                description,
+                privacy,
+            } => {
+                self.spawn_edit_playlist(playlist_id, title, description, privacy);
+            }
+            AppCommand::ReorderPlaylistTrack {
+                playlist_id,
+                from_index,
+                to_index,
+                set_video_id,
+                successor_set_video_id,
+            } => {
+                self.spawn_reorder_playlist_track(
+                    playlist_id,
+                    from_index,
+                    to_index,
+                    set_video_id,
+                    successor_set_video_id,
+                );
+            }
+            AppCommand::SetArtistSubscribed {
+                channel_id,
+                subscribed,
+            } => {
+                self.spawn_set_artist_subscribed(channel_id, subscribed);
+            }
+            AppCommand::SetAlbumSaved {
+                album_id,
+                audio_playlist_id,
+                saved,
+            } => {
+                self.spawn_set_album_saved(album_id, audio_playlist_id, saved);
+            }
+            AppCommand::SetPlaylistSaved { playlist_id, saved } => {
+                self.spawn_set_playlist_saved(playlist_id, saved);
+            }
             AppCommand::SetAudioQuality(quality) => {
                 if self.config.audio.audio_quality != quality {
                     self.config.audio.audio_quality = quality;
@@ -2457,6 +2850,9 @@ impl AppController {
                     playlists: snapshot.playlists,
                     liked_tracks: snapshot.liked_tracks,
                     history: snapshot.history,
+                    albums: snapshot.albums,
+                    artists: snapshot.artists,
+                    subscriptions: snapshot.subscriptions,
                 });
                 if notify_toast {
                     self.bus.publish_event(AppEvent::Toast {
@@ -2473,6 +2869,37 @@ impl AppController {
                 if changed {
                     self.bus.publish_event(AppEvent::LibraryChanged);
                 }
+                if refresh_remote {
+                    self.spawn_library_sync(false);
+                }
+                if let Some((level, message)) = toast {
+                    self.bus.publish_event(AppEvent::Toast { level, message });
+                }
+            }
+            InternalMessage::ArtistSubscriptionDone {
+                channel_id,
+                subscribed,
+                refresh_remote,
+                toast,
+            } => {
+                self.bus.publish_event(AppEvent::ArtistSubscriptionChanged {
+                    channel_id,
+                    subscribed,
+                });
+                if refresh_remote {
+                    self.spawn_library_sync(false);
+                }
+                if let Some((level, message)) = toast {
+                    self.bus.publish_event(AppEvent::Toast { level, message });
+                }
+            }
+            InternalMessage::LibraryItemSavedDone {
+                item_id,
+                saved,
+                refresh_remote,
+                toast,
+            } => {
+                self.bus.publish_event(AppEvent::LibraryItemSavedChanged { item_id, saved });
                 if refresh_remote {
                     self.spawn_library_sync(false);
                 }
@@ -3171,8 +3598,9 @@ mod tests {
     use std::sync::Mutex;
 
     use pear_core::{
-        Album, AlbumId, Artist, ArtistId, BrowseSection, BufferedRange, Playlist, PlaylistId,
-        PlaylistSummary, SearchFilter, SearchResults, SponsorCategory, SponsorSegment,
+        Album, AlbumId, AlbumSummary, Artist, ArtistId, ArtistSummary, BrowseSection,
+        BufferedRange, Playlist, PlaylistId, PlaylistSummary, SearchFilter, SearchResults,
+        SponsorCategory, SponsorSegment,
     };
     use pear_ytm::{AudioQuality, LibrarySnapshot, LyricsResult, MoodCategory, PlaylistPrivacy, YtmFuture};
 
@@ -3265,6 +3693,69 @@ mod tests {
             Box::pin(async { Err(YtmError::AuthRequired) })
         }
 
+        fn edit_playlist<'a>(
+            &'a self,
+            _playlist_id: &'a PlaylistId,
+            _title: &'a str,
+            _description: Option<&'a str>,
+            _privacy: Option<PlaylistPrivacy>,
+        ) -> YtmFuture<'a, ()> {
+            let outcome = self.outcome.clone();
+            Box::pin(async move {
+                match outcome {
+                    MockLikeOutcome::Ok => Ok(()),
+                    MockLikeOutcome::AuthRequired => Err(YtmError::AuthRequired),
+                    MockLikeOutcome::ClientError(msg) => Err(YtmError::Client(msg)),
+                }
+            })
+        }
+
+        fn move_playlist_track<'a>(
+            &'a self,
+            _playlist_id: &'a PlaylistId,
+            _set_video_id: &'a str,
+            _successor_set_video_id: Option<&'a str>,
+        ) -> YtmFuture<'a, ()> {
+            let outcome = self.outcome.clone();
+            Box::pin(async move {
+                match outcome {
+                    MockLikeOutcome::Ok => Ok(()),
+                    MockLikeOutcome::AuthRequired => Err(YtmError::AuthRequired),
+                    MockLikeOutcome::ClientError(msg) => Err(YtmError::Client(msg)),
+                }
+            })
+        }
+
+        fn set_subscription<'a>(
+            &'a self,
+            _channel_id: &'a ArtistId,
+            _subscribed: bool,
+        ) -> YtmFuture<'a, ()> {
+            let outcome = self.outcome.clone();
+            Box::pin(async move {
+                match outcome {
+                    MockLikeOutcome::Ok => Ok(()),
+                    MockLikeOutcome::AuthRequired => Err(YtmError::AuthRequired),
+                    MockLikeOutcome::ClientError(msg) => Err(YtmError::Client(msg)),
+                }
+            })
+        }
+
+        fn set_library_item_saved<'a>(
+            &'a self,
+            _playlist_id: &'a PlaylistId,
+            _saved: bool,
+        ) -> YtmFuture<'a, ()> {
+            let outcome = self.outcome.clone();
+            Box::pin(async move {
+                match outcome {
+                    MockLikeOutcome::Ok => Ok(()),
+                    MockLikeOutcome::AuthRequired => Err(YtmError::AuthRequired),
+                    MockLikeOutcome::ClientError(msg) => Err(YtmError::Client(msg)),
+                }
+            })
+        }
+
         fn sync_liked_songs(&self) -> YtmFuture<'_, Vec<Track>> {
             Box::pin(async { Ok(Vec::new()) })
         }
@@ -3274,6 +3765,18 @@ mod tests {
         }
 
         fn sync_history(&self) -> YtmFuture<'_, Vec<Track>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn sync_library_albums(&self) -> YtmFuture<'_, Vec<AlbumSummary>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn sync_library_artists(&self) -> YtmFuture<'_, Vec<ArtistSummary>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn sync_subscriptions(&self) -> YtmFuture<'_, Vec<ArtistSummary>> {
             Box::pin(async { Ok(Vec::new()) })
         }
 
@@ -5792,6 +6295,179 @@ mod tests {
         ctrl.secret_tx.take();
         ctrl.auth_tx.take();
         let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn edit_and_reorder_local_playlist_persists_changes_in_sqlite() -> anyhow::Result<()> {
+        let root = temp_test_dir("local-edit-reorder");
+        let db = StorageDb::open_in_memory()?;
+        let t1 = Track::new(TrackId::new("lt-1"), "First");
+        let t2 = Track::new(TrackId::new("lt-2"), "Second");
+        let t3 = Track::new(TrackId::new("lt-3"), "Third");
+        let playlist_id = db
+            .create_local_playlist_with_tracks("Initial Name", Some("Old desc"), &[t1, t2, t3])?
+            .id;
+
+        let handle = Handle::current();
+        let (bus, _cmd_rx) = EventBus::new();
+        let events = bus.subscribe_events();
+        let (deps, _db, _cfg_store) = make_test_deps_with(
+            &bus,
+            &handle,
+            &root,
+            Vec::new(),
+            None,
+            Arc::new(MockYtmActions::new(MockLikeOutcome::Ok)),
+            db.clone(),
+        )?;
+        let (internal_tx, internal_rx) = flume::unbounded();
+        let mut ctrl = AppController::new(handle, bus, AppConfig::default(), deps, internal_tx);
+
+        ctrl.handle_command(AppCommand::EditPlaylist {
+            playlist_id: playlist_id.clone(),
+            title: "Renamed Local".to_owned(),
+            description: None,
+            privacy: None,
+        });
+        let msg = tokio::time::timeout(Duration::from_secs(2), internal_rx.recv_async()).await??;
+        ctrl.handle_internal(msg);
+
+        ctrl.handle_command(AppCommand::ReorderPlaylistTrack {
+            playlist_id: playlist_id.clone(),
+            from_index: 2,
+            to_index: 0,
+            set_video_id: None,
+            successor_set_video_id: None,
+        });
+        let msg = tokio::time::timeout(Duration::from_secs(2), internal_rx.recv_async()).await??;
+        ctrl.handle_internal(msg);
+
+        let updated = db
+            .get_local_playlist(&playlist_id)?
+            .ok_or_else(|| anyhow::anyhow!("local playlist should exist"))?;
+        assert_eq!(updated.title, "Renamed Local");
+        assert_eq!(updated.description.as_deref(), Some("Old desc"));
+        let ids: Vec<&str> = updated.tracks.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, vec!["lt-3", "lt-1", "lt-2"]);
+
+        let mut saw_library_changed = false;
+        while let Ok(ev) = events.try_recv() {
+            if matches!(ev, AppEvent::LibraryChanged) {
+                saw_library_changed = true;
+            }
+        }
+        assert!(saw_library_changed);
+
+        ctrl.persist_tx.take();
+        ctrl.secret_tx.take();
+        ctrl.auth_tx.take();
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn subscription_and_saved_library_commands_emit_events_and_handle_guest_mode()
+    -> anyhow::Result<()> {
+        let root = temp_test_dir("sub-save");
+        let db = StorageDb::open_in_memory()?;
+        let handle = Handle::current();
+        let (bus, _cmd_rx) = EventBus::new();
+        let events = bus.subscribe_events();
+        let (deps, _db, _cfg_store) = make_test_deps_with(
+            &bus,
+            &handle,
+            &root,
+            Vec::new(),
+            None,
+            Arc::new(MockYtmActions::new(MockLikeOutcome::Ok)),
+            db,
+        )?;
+        let (internal_tx, internal_rx) = flume::unbounded();
+        let mut ctrl = AppController::new(handle, bus, AppConfig::default(), deps, internal_tx);
+
+        ctrl.handle_command(AppCommand::SetArtistSubscribed {
+            channel_id: ArtistId::new("UC_test_1"),
+            subscribed: true,
+        });
+        let msg = tokio::time::timeout(Duration::from_secs(2), internal_rx.recv_async()).await??;
+        ctrl.handle_internal(msg);
+
+        ctrl.handle_command(AppCommand::SetAlbumSaved {
+            album_id: AlbumId::new("MPREb_test_1"),
+            audio_playlist_id: Some(PlaylistId::new("OLAK5uy_test")),
+            saved: true,
+        });
+        let msg = tokio::time::timeout(Duration::from_secs(2), internal_rx.recv_async()).await??;
+        ctrl.handle_internal(msg);
+
+        let mut saw_sub = false;
+        let mut saw_saved = false;
+        while let Ok(ev) = events.try_recv() {
+            match ev {
+                AppEvent::ArtistSubscriptionChanged {
+                    channel_id,
+                    subscribed,
+                } if channel_id.as_str() == "UC_test_1" && subscribed => {
+                    saw_sub = true;
+                }
+                AppEvent::LibraryItemSavedChanged { item_id, saved }
+                    if item_id == "MPREb_test_1" && saved =>
+                {
+                    saw_saved = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_sub);
+        assert!(saw_saved);
+
+        let guest_root = temp_test_dir("sub-save-guest");
+        let (guest_bus, _g_cmd_rx) = EventBus::new();
+        let guest_events = guest_bus.subscribe_events();
+        let guest_handle = Handle::current();
+        let (guest_deps, _gdb, _gcfg) = make_test_deps_with(
+            &guest_bus,
+            &guest_handle,
+            &guest_root,
+            Vec::new(),
+            None,
+            Arc::new(MockYtmActions::new(MockLikeOutcome::AuthRequired)),
+            StorageDb::open_in_memory()?,
+        )?;
+        let (g_tx, g_rx) = flume::unbounded();
+        let mut guest_ctrl =
+            AppController::new(guest_handle, guest_bus, AppConfig::default(), guest_deps, g_tx);
+
+        guest_ctrl.handle_command(AppCommand::SetPlaylistSaved {
+            playlist_id: PlaylistId::new("PL_remote_guest"),
+            saved: true,
+        });
+        let msg = tokio::time::timeout(Duration::from_secs(2), g_rx.recv_async()).await??;
+        guest_ctrl.handle_internal(msg);
+
+        let mut saw_warning = false;
+        while let Ok(ev) = guest_events.try_recv() {
+            if matches!(
+                ev,
+                AppEvent::Toast {
+                    level: ToastLevel::Warning,
+                    ..
+                }
+            ) {
+                saw_warning = true;
+            }
+        }
+        assert!(saw_warning);
+
+        ctrl.persist_tx.take();
+        ctrl.secret_tx.take();
+        ctrl.auth_tx.take();
+        guest_ctrl.persist_tx.take();
+        guest_ctrl.secret_tx.take();
+        guest_ctrl.auth_tx.take();
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&guest_root);
         Ok(())
     }
 }
