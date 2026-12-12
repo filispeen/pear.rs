@@ -656,7 +656,7 @@ impl CatalogStore {
                         if let Some(url) = pick_thumbnail_url(&artist.thumbnails, 256) {
                             urls.push(url.to_owned());
                         }
-                        for track in &artist.top_tracks {
+                        for track in artist.top_tracks.iter().chain(artist.videos.iter().take(20)) {
                             if let Some(url) = track.best_thumbnail(120).map(|t| t.url.clone()) {
                                 urls.push(url);
                             }
@@ -743,7 +743,7 @@ impl CatalogStore {
                     if let Some(url) = pick_thumbnail_url(&artist.thumbnails, 256) {
                         urls.push(url.to_owned());
                     }
-                    for track in &artist.top_tracks {
+                    for track in artist.top_tracks.iter().chain(artist.videos.iter().take(20)) {
                         if let Some(url) = track.best_thumbnail(120).map(|t| t.url.clone()) {
                             urls.push(url);
                         }

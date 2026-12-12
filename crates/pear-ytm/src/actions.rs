@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::time::Duration;
 
 use pear_core::{
     AlbumId, AlbumRef, AlbumSummary, AlbumType, ArtistId, ArtistRef, ArtistSummary, LikeStatus,
@@ -124,6 +125,16 @@ pub trait YtmActions: Send + Sync {
 
     /// Fetches the signed-in YouTube Music account profile via `account/account_menu`.
     fn fetch_account_profile(&self) -> YtmFuture<'_, Option<UserProfile>>;
+
+    /// Reports playback telemetry (`stats/playback` and `stats/watchtime`) so played tracks
+    /// appear in YouTube Music listening history. No-op when not authenticated with cookies.
+    fn report_playback<'a>(
+        &'a self,
+        track_id: &'a TrackId,
+        cpn: &'a str,
+        duration_secs: f64,
+        played_secs: f64,
+    ) -> YtmFuture<'a, ()>;
 }
 
 /// Thin client for authenticated InnerTube `WEB_REMIX` mutations over `reqwest` and `YtmAuthManager`.
@@ -572,6 +583,121 @@ impl YtmActions for InnerTubeActionsClient {
             Ok(parse_account_profile(&resp))
         })
     }
+
+    fn report_playback<'a>(
+        &'a self,
+        track_id: &'a TrackId,
+        cpn: &'a str,
+        duration_secs: f64,
+        played_secs: f64,
+    ) -> YtmFuture<'a, ()> {
+        let video_id = track_id.as_str().trim().to_owned();
+        let cpn = cpn.trim().to_owned();
+        Box::pin(async move {
+            if video_id.is_empty() || cpn.is_empty() {
+                return Ok(());
+            }
+            let auth = self.auth.clone();
+            let creds = tokio::task::spawn_blocking(move || auth.load_cookies())
+                .await
+                .map_err(|err| YtmError::Client(format!("auth worker join error: {err}")))??;
+            let Some(creds) = creds else {
+                // Guest mode: silently skip telemetry.
+                return Ok(());
+            };
+            let auth_header = creds.authorization_header(YTM_ORIGIN);
+            let cookie_header = creds.cookie_header();
+            let raw_played = if played_secs.is_finite() && played_secs >= 0.0 {
+                played_secs
+            } else {
+                0.0
+            };
+            let safe_len = if duration_secs.is_finite() && duration_secs > 0.0 {
+                duration_secs
+            } else {
+                raw_played.max(1.0)
+            };
+            let safe_played = raw_played.min(safe_len);
+            let len_str = format!("{safe_len:.3}");
+            let played_str = format!("{safe_played:.3}");
+
+            let base = self.base_url.trim_end_matches('/');
+            let origin = base.strip_suffix("/youtubei/v1").unwrap_or(base);
+            let playback_url = format!("{origin}/api/stats/playback");
+            let watchtime_url = format!("{origin}/api/stats/watchtime");
+
+            let common_query = [
+                ("ns", "yt"),
+                ("el", "detailpage"),
+                ("ver", "2"),
+                ("c", "WEB_REMIX"),
+                ("cver", WEB_REMIX_CLIENT_VERSION),
+                ("docid", video_id.as_str()),
+                ("cpn", cpn.as_str()),
+                ("len", len_str.as_str()),
+                ("cmt", played_str.as_str()),
+                ("state", "playing"),
+            ];
+
+            let pb_resp = self
+                .http
+                .get(&playback_url)
+                .timeout(Duration::from_secs(8))
+                .query(&common_query)
+                .header(reqwest::header::COOKIE, &cookie_header)
+                .header(reqwest::header::AUTHORIZATION, &auth_header)
+                .header(reqwest::header::ORIGIN, YTM_ORIGIN)
+                .header(reqwest::header::REFERER, format!("{YTM_ORIGIN}/"))
+                .header("X-Origin", YTM_ORIGIN)
+                .header("X-Goog-AuthUser", "0")
+                .send()
+                .await
+                .map_err(|err| YtmError::Client(err.to_string()))?;
+            if !pb_resp.status().is_success() {
+                debug!(
+                    status = %pb_resp.status(),
+                    "stats/playback returned non-success status"
+                );
+            }
+
+            let wt_resp = self
+                .http
+                .get(&watchtime_url)
+                .timeout(Duration::from_secs(8))
+                .query(&common_query)
+                .query(&[("st", "0"), ("et", played_str.as_str()), ("final", "1")])
+                .header(reqwest::header::COOKIE, &cookie_header)
+                .header(reqwest::header::AUTHORIZATION, &auth_header)
+                .header(reqwest::header::ORIGIN, YTM_ORIGIN)
+                .header(reqwest::header::REFERER, format!("{YTM_ORIGIN}/"))
+                .header("X-Origin", YTM_ORIGIN)
+                .header("X-Goog-AuthUser", "0")
+                .send()
+                .await
+                .map_err(|err| YtmError::Client(err.to_string()))?;
+            if !wt_resp.status().is_success() {
+                debug!(
+                    status = %wt_resp.status(),
+                    "stats/watchtime returned non-success status"
+                );
+            }
+            Ok(())
+        })
+    }
+}
+
+/// Generates a random 16-character URL-safe YouTube playback nonce (`cpn`).
+#[must_use]
+pub fn generate_cpn() -> String {
+    const ALPHABET: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let bytes = *uuid::Uuid::new_v4().as_bytes();
+    let mut out = String::with_capacity(16);
+    for b in bytes {
+        let idx = usize::from(b & 0x3F);
+        out.push(char::from(ALPHABET[idx]));
+    }
+    out
 }
 
 fn web_remix_context() -> Value {
@@ -1395,7 +1521,7 @@ mod tests {
         let http = test_client()?;
         let auth = YtmAuthManager::new(SecretVault::in_memory(), http.clone());
         auth.save_cookie_header("SAPISID=mock_secret; SID=ok")?;
-        let actions = InnerTubeActionsClient::new(auth, http).with_base_url(format!("http://{addr}"));
+        let actions = InnerTubeActionsClient::new(auth, http).with_base_url(format!("http://{addr}/youtubei/v1"));
 
         actions.set_like_status(&TrackId::new("v1"), LikeStatus::Like).await?;
         let pl_id = actions
@@ -1831,6 +1957,72 @@ Connection: close
         // Page 1 returns "loop_token", page 2 returns "loop_token" again -> cycle guard stops at 2 requests!
         assert_eq!(hits.load(Ordering::Acquire), 2);
         let _ = server.join();
+        Ok(())
+    }
+
+    #[test]
+    fn generate_cpn_has_16_url_safe_chars() {
+        let cpn1 = generate_cpn();
+        let cpn2 = generate_cpn();
+        assert_eq!(cpn1.len(), 16);
+        assert_eq!(cpn2.len(), 16);
+        assert_ne!(cpn1, cpn2);
+        assert!(cpn1.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
+    }
+
+    #[tokio::test]
+    async fn report_playback_sends_stats_with_sapisidhash_and_skips_in_guest_mode() -> YtmResult<()> {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .map_err(|e| YtmError::Client(e.to_string()))?;
+        let addr = listener
+            .local_addr()
+            .map_err(|e| YtmError::Client(e.to_string()))?;
+
+        let captured = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let captured_srv = Arc::clone(&captured);
+        let server = thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let req = read_http_request(&mut stream);
+                if let Ok(mut guard) = captured_srv.lock() {
+                    guard.push(req);
+                }
+                let resp = "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let http = test_client()?;
+        let guest_auth = YtmAuthManager::new(SecretVault::in_memory(), http.clone());
+        let guest_actions =
+            InnerTubeActionsClient::new(guest_auth, http.clone()).with_base_url(format!("http://{addr}/youtubei/v1"));
+        guest_actions
+            .report_playback(&TrackId::new("vid_guest"), "1234567890abcdef", 180.0, 45.0)
+            .await?;
+
+        let auth = YtmAuthManager::new(SecretVault::in_memory(), http.clone());
+        auth.save_cookie_header("SAPISID=stat_secret; SID=ok")?;
+        let actions =
+            InnerTubeActionsClient::new(auth, http).with_base_url(format!("http://{addr}"));
+        let cpn = generate_cpn();
+        actions
+            .report_playback(&TrackId::new("vid_hist_1"), &cpn, 200.0, 62.5)
+            .await?;
+
+        let _ = server.join();
+        let reqs = captured
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        assert_eq!(reqs.len(), 2);
+        assert!(reqs[0].contains("/api/stats/playback"));
+        assert!(reqs[0].contains("docid=vid_hist_1"));
+        assert!(reqs[0].contains(&format!("cpn={cpn}")));
+        assert!(reqs[0].to_ascii_lowercase().contains("authorization: sapisidhash "));
+        assert!(reqs[1].contains("/api/stats/watchtime"));
+        assert!(reqs[1].contains("final=1"));
         Ok(())
     }
 }

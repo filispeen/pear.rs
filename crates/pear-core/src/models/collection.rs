@@ -140,6 +140,8 @@ pub struct Artist {
     #[serde(default)]
     pub top_tracks: Vec<Track>,
     #[serde(default)]
+    pub videos: Vec<Track>,
+    #[serde(default)]
     pub albums: Vec<AlbumSummary>,
     #[serde(default)]
     pub singles: Vec<AlbumSummary>,

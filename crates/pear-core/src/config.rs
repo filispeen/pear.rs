@@ -120,6 +120,23 @@ pub struct PluginsConfig {
     pub settings: BTreeMap<String, serde_json::Value>,
 }
 
+/// Privacy and telemetry controls.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PrivacyConfig {
+    /// Whether to report playback history (`stats/playback` & `stats/watchtime`) to YouTube Music
+    /// when signed in with cookies.
+    pub report_playback_history: bool,
+}
+
+impl Default for PrivacyConfig {
+    fn default() -> Self {
+        Self {
+            report_playback_history: true,
+        }
+    }
+}
+
 /// Full `pear-rs` application configuration supporting TOML and `settings.json` export.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -128,6 +145,9 @@ pub struct AppConfig {
     pub theme: ThemeConfig,
     pub audio: AudioConfig,
     pub plugins: PluginsConfig,
+    /// Privacy and YouTube Music telemetry preferences.
+    #[serde(default)]
+    pub privacy: PrivacyConfig,
     /// Optional path override for the `rustypipe-botguard` sidecar binary.
     #[serde(default)]
     pub botguard_bin: Option<String>,
@@ -140,6 +160,7 @@ impl Default for AppConfig {
             theme: ThemeConfig::default(),
             audio: AudioConfig::default(),
             plugins: PluginsConfig::default(),
+            privacy: PrivacyConfig::default(),
             botguard_bin: None,
         }
     }
@@ -236,6 +257,11 @@ mod tests {
         assert_eq!(from_json, config);
         assert!(from_json.is_plugin_enabled("sponsorblock", false));
         assert!(!from_json.is_plugin_enabled("unknown", false));
+        assert!(from_toml.privacy.report_playback_history);
+
+        let legacy_toml = "schema_version = 1\n";
+        let parsed_legacy = AppConfig::from_toml_str(legacy_toml)?;
+        assert!(parsed_legacy.privacy.report_playback_history);
 
         Ok(())
     }

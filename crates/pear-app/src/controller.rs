@@ -1838,6 +1838,25 @@ impl AppController {
     }
 
     fn record_history_async(&self, track: Track, played_ms: u64) {
+        if self.config.privacy.report_playback_history && played_ms >= 5_000 {
+            let actions = Arc::clone(&self.deps.ytm_actions);
+            let track_id = track.id.clone();
+            let duration_secs = track
+                .duration_ms
+                .filter(|&d| d > 0)
+                .unwrap_or(played_ms) as f64
+                / 1_000.0;
+            let played_secs = played_ms as f64 / 1_000.0;
+            let cpn = pear_ytm::generate_cpn();
+            self.handle.spawn(async move {
+                if let Err(err) = actions
+                    .report_playback(&track_id, &cpn, duration_secs, played_secs)
+                    .await
+                {
+                    debug!(%track_id, %err, "playback history reporting failed");
+                }
+            });
+        }
         if let Some(tx) = &self.persist_tx {
             let _ = tx.send(PersistOp::RecordHistory {
                 track: Box::new(track),
@@ -3623,6 +3642,8 @@ mod tests {
     struct MockYtmActions {
         outcome: MockLikeOutcome,
         calls: Arc<Mutex<Vec<(TrackId, LikeStatus)>>>,
+        reported_playbacks: Arc<Mutex<Vec<(TrackId, String, f64, f64)>>>,
+        report_notify: Arc<tokio::sync::Notify>,
         profile: Option<pear_core::UserProfile>,
     }
 
@@ -3631,6 +3652,8 @@ mod tests {
             Self {
                 outcome,
                 calls: Arc::new(Mutex::new(Vec::new())),
+                reported_playbacks: Arc::new(Mutex::new(Vec::new())),
+                report_notify: Arc::new(tokio::sync::Notify::new()),
                 profile: None,
             }
         }
@@ -3792,6 +3815,26 @@ mod tests {
                     return Err(YtmError::AuthRequired);
                 }
                 Ok(profile)
+            })
+        }
+
+        fn report_playback<'a>(
+            &'a self,
+            track_id: &'a TrackId,
+            cpn: &'a str,
+            duration_secs: f64,
+            played_secs: f64,
+        ) -> YtmFuture<'a, ()> {
+            let track_id = track_id.clone();
+            let cpn = cpn.to_owned();
+            let reported = Arc::clone(&self.reported_playbacks);
+            let notify = Arc::clone(&self.report_notify);
+            Box::pin(async move {
+                if let Ok(mut guard) = reported.lock() {
+                    guard.push((track_id, cpn, duration_secs, played_secs));
+                }
+                notify.notify_one();
+                Ok(())
             })
         }
     }
@@ -6468,6 +6511,64 @@ mod tests {
         guest_ctrl.auth_tx.take();
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&guest_root);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn playback_history_reporting_respects_privacy_config() -> anyhow::Result<()> {
+        let root = temp_test_dir("playback-report");
+        let db = StorageDb::open_in_memory()?;
+        let handle = Handle::current();
+        let (bus, _cmd_rx) = EventBus::new();
+        let mock = Arc::new(MockYtmActions::new(MockLikeOutcome::Ok));
+        let (deps, _db, _cfg) = make_test_deps_with(
+            &bus,
+            &handle,
+            &root,
+            Vec::new(),
+            None,
+            Arc::clone(&mock) as Arc<dyn YtmActions>,
+            db,
+        )?;
+        let (internal_tx, _internal_rx) = flume::unbounded();
+        let mut config = AppConfig::default();
+        config.privacy.report_playback_history = true;
+        let mut ctrl = AppController::new(handle, bus, config, deps, internal_tx);
+
+        let mut track = Track::new(TrackId::new("rep-1"), "Reported Song");
+        track.duration_ms = Some(180_000);
+        // Short play (<5s) is skipped.
+        ctrl.record_history_async(track.clone(), 2_000);
+        // Valid play (>=5s) is reported.
+        let notified = mock.report_notify.notified();
+        ctrl.record_history_async(track.clone(), 42_000);
+        tokio::time::timeout(Duration::from_secs(2), notified).await?;
+        {
+            let guard = mock
+                .reported_playbacks
+                .lock()
+                .map_err(|_| anyhow::anyhow!("poisoned"))?;
+            assert_eq!(guard.len(), 1);
+            assert_eq!(guard[0].0.as_str(), "rep-1");
+            assert_eq!(guard[0].1.len(), 16);
+        }
+
+        // Disabled via privacy config -> no additional report.
+        ctrl.config.privacy.report_playback_history = false;
+        ctrl.record_history_async(track, 90_000);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        {
+            let guard = mock
+                .reported_playbacks
+                .lock()
+                .map_err(|_| anyhow::anyhow!("poisoned"))?;
+            assert_eq!(guard.len(), 1);
+        }
+
+        ctrl.persist_tx.take();
+        ctrl.secret_tx.take();
+        ctrl.auth_tx.take();
+        let _ = std::fs::remove_dir_all(&root);
         Ok(())
     }
 }

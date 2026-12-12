@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 use pear_audio::{AudioError, ResolveUrlFuture, StreamUrlResolver};
 use pear_core::{
-    Album, AlbumId, Artist, ArtistId, BrowsePage, BrowseSection, Playlist, PlaylistId,
+    Album, AlbumId, AlbumSummary, Artist, ArtistId, BrowsePage, BrowseSection, Playlist, PlaylistId,
     PlaylistPage, SearchFilter, SearchResults, Track, TrackId,
 };
 use serde::{Deserialize, Serialize};
@@ -123,6 +123,11 @@ pub trait YtmProvider: Send + Sync {
         _continuation: &'a str,
     ) -> YtmFuture<'a, PlaylistPage> {
         Box::pin(async { Ok(PlaylistPage::default()) })
+    }
+
+    /// Fetches the full artist discography (all albums, EPs, and singles).
+    fn artist_discography<'a>(&'a self, _id: &'a ArtistId) -> YtmFuture<'a, Vec<AlbumSummary>> {
+        Box::pin(async { Ok(Vec::new()) })
     }
 
     /// Returns whether the `rustypipe-botguard` sidecar is active for PO token generation.

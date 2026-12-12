@@ -7,7 +7,7 @@ pub mod models;
 pub mod state;
 
 pub use config::{
-    AppConfig, AudioConfig, AudioQuality, CONFIG_SCHEMA_VERSION, PluginsConfig, ThemeConfig,
+    AppConfig, AudioConfig, AudioQuality, CONFIG_SCHEMA_VERSION, PluginsConfig, PrivacyConfig, ThemeConfig,
     ThemeMode,
 };
 pub use error::{CoreError, CoreResult};

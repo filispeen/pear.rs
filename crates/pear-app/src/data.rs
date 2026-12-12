@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use flume::Receiver;
 use pear_core::{
-    Album, AlbumId, Artist, ArtistId, BrowsePage, BrowseSection, LikeStatus, Playlist, PlaylistId,
+    Album, AlbumId, AlbumSummary, Artist, ArtistId, BrowsePage, BrowseSection, LikeStatus, Playlist, PlaylistId,
     PlaylistPage, PlaylistSummary, SearchFilter, SearchResults, Track, TrackId,
 };
 use pear_storage::{CoverCache, HistoryEntry, StorageDb};
@@ -385,6 +385,25 @@ impl UiDataClient {
         let provider = Arc::clone(&self.provider);
         self.handle.spawn(async move {
             let res = provider.artist(&id).await.map_err(|err| err.to_string());
+            let _ = tx.send(res);
+        });
+        rx
+    }
+
+    /// Fetches the full discography (albums, EPs, singles) for an artist.
+    #[allow(dead_code)]
+    #[must_use]
+    pub fn fetch_artist_discography(
+        &self,
+        id: ArtistId,
+    ) -> Receiver<Result<Vec<AlbumSummary>, String>> {
+        let (tx, rx) = flume::bounded(1);
+        let provider = Arc::clone(&self.provider);
+        self.handle.spawn(async move {
+            let res = provider
+                .artist_discography(&id)
+                .await
+                .map_err(|err| err.to_string());
             let _ = tx.send(res);
         });
         rx

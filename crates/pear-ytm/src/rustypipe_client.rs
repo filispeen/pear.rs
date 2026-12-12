@@ -175,6 +175,54 @@ impl RustyPipeYtmProvider {
         self
     }
 
+    /// Sends a `WEB_REMIX` `browse` request, attaching user cookies + `SAPISIDHASH` when signed in
+    /// and falling back to an unauthenticated request in guest mode.
+    async fn post_web_remix_browse(&self, browse_id: &str) -> Option<serde_json::Value> {
+        let payload = serde_json::json!({
+            "context": {
+                "client": {
+                    "clientName": "WEB_REMIX",
+                    "clientVersion": WEB_REMIX_CLIENT_VERSION,
+                    "hl": "en",
+                    "gl": "US",
+                }
+            },
+            "browseId": browse_id,
+        });
+        let mut req = self
+            .http
+            .post(WEB_REMIX_BROWSE_URL)
+            .timeout(Duration::from_secs(10))
+            .header(reqwest::header::ORIGIN, YTM_ORIGIN)
+            .header(reqwest::header::REFERER, format!("{YTM_ORIGIN}/"))
+            .header("X-Origin", YTM_ORIGIN)
+            .header("X-YouTube-Client-Name", "67")
+            .header("X-YouTube-Client-Version", WEB_REMIX_CLIENT_VERSION)
+            .json(&payload);
+
+        if let Some(auth) = self.auth.clone()
+            && let Ok(Ok(Some(creds))) =
+                tokio::task::spawn_blocking(move || auth.load_cookies()).await
+        {
+            let auth_header = creds.authorization_header(YTM_ORIGIN);
+            req = req
+                .header(reqwest::header::COOKIE, creds.cookie_header())
+                .header(reqwest::header::AUTHORIZATION, auth_header)
+                .header("X-Goog-AuthUser", "0");
+        }
+
+        let resp = req.send().await.ok()?;
+        if !resp.status().is_success() {
+            debug!(
+                browse_id,
+                status = %resp.status(),
+                "WEB_REMIX browse returned non-success status"
+            );
+            return None;
+        }
+        resp.json().await.ok()
+    }
+
     async fn post_authenticated_web_remix_browse(
         &self,
         browse_id: &str,
@@ -270,7 +318,7 @@ impl RustyPipeYtmProvider {
         let resp = req
             .send()
             .await
-            .map_err(|err| YtmError::Network(err.to_string()))?;
+            .map_err(|err| YtmError::Client(err.to_string()))?;
         if !resp.status().is_success() {
             return Err(YtmError::Client(format!(
                 "WEB_REMIX continuation returned HTTP {}",
@@ -675,7 +723,16 @@ impl YtmProvider for RustyPipeYtmProvider {
     }
 
     fn explore(&self) -> YtmFuture<'_, Vec<BrowseSection>> {
-        Box::pin(async move { self.guest_home_sections().await })
+        Box::pin(async move {
+            if let Some(value) = self.post_web_remix_browse("FEmusic_explore").await {
+                let sections = parse_home_browse_sections(&value);
+                if !sections.is_empty() {
+                    return Ok(sections);
+                }
+                debug!("FEmusic_explore returned no sections; falling back to guest_home_sections");
+            }
+            self.guest_home_sections().await
+        })
     }
 
     fn charts<'a>(&'a self, country_code: Option<&'a str>) -> YtmFuture<'a, Vec<BrowseSection>> {
@@ -922,12 +979,11 @@ impl YtmProvider for RustyPipeYtmProvider {
     fn artist<'a>(&'a self, id: &'a ArtistId) -> YtmFuture<'a, Artist> {
         let artist_id = id.as_str().to_owned();
         Box::pin(async move {
-            let artist = self
-                .client
-                .query()
-                .music_artist(&artist_id, false)
-                .await
-                .map_err(map_rp_error)?;
+            let (artist_res, browse_payload) = tokio::join!(
+                self.client.query().music_artist(&artist_id, false),
+                self.post_web_remix_browse(&artist_id),
+            );
+            let artist = artist_res.map_err(map_rp_error)?;
             let mut albums = Vec::new();
             let mut singles = Vec::new();
             for item in artist.albums {
@@ -938,6 +994,10 @@ impl YtmProvider for RustyPipeYtmProvider {
                     albums.push(summary);
                 }
             }
+            let videos = browse_payload
+                .as_ref()
+                .map(parse_artist_videos)
+                .unwrap_or_default();
             Ok(Artist {
                 id: ArtistId::new(artist.id),
                 name: artist.name,
@@ -945,6 +1005,7 @@ impl YtmProvider for RustyPipeYtmProvider {
                 subscribers: artist.subscriber_count.map(format_subscribers),
                 thumbnails: map_thumbnails(artist.header_image),
                 top_tracks: artist.tracks.into_iter().map(map_track_item).collect(),
+                videos,
                 albums,
                 singles,
                 related_artists: artist
@@ -953,6 +1014,19 @@ impl YtmProvider for RustyPipeYtmProvider {
                     .map(map_artist_item)
                     .collect(),
             })
+        })
+    }
+
+    fn artist_discography<'a>(&'a self, id: &'a ArtistId) -> YtmFuture<'a, Vec<AlbumSummary>> {
+        let artist_id = id.as_str().to_owned();
+        Box::pin(async move {
+            let artist = self
+                .client
+                .query()
+                .music_artist(&artist_id, true)
+                .await
+                .map_err(map_rp_error)?;
+            Ok(artist.albums.into_iter().map(map_album_item).collect())
         })
     }
 
@@ -2413,6 +2487,27 @@ fn parse_search_continuation_page(
     results
 }
 
+/// Extracts music videos from the "Videos" carousel/shelf on a `WEB_REMIX` artist browse response.
+fn parse_artist_videos(value: &serde_json::Value) -> Vec<Track> {
+    let sections = parse_home_browse_sections(value);
+    let mut videos = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for section in sections {
+        let title_lower = section.title.to_ascii_lowercase();
+        if !title_lower.contains("video") && !title_lower.contains("відео") {
+            continue;
+        }
+        for item in section.items {
+            if let BrowseItem::Track(track) = item
+                && seen.insert(track.id.clone())
+            {
+                videos.push(track);
+            }
+        }
+    }
+    videos
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3082,5 +3177,124 @@ mod tests {
         assert_eq!(results.playlists.len(), 1);
         assert_eq!(results.playlists[0].id.as_str(), "PL_s1");
         assert_eq!(results.continuation.as_deref(), Some("NEXT_SEARCH_TOKEN"));
+    }
+
+    #[test]
+    fn parse_artist_videos_extracts_tracks_only_from_videos_shelf() {
+        let payload = serde_json::json!({
+            "contents": {
+                "singleColumnBrowseResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "content": {
+                                "sectionListRenderer": {
+                                    "contents": [
+                                        {
+                                            "musicShelfRenderer": {
+                                                "title": { "runs": [{ "text": "Songs" }] },
+                                                "contents": [{
+                                                    "musicResponsiveListItemRenderer": {
+                                                        "playlistItemData": { "videoId": "song_1" },
+                                                        "flexColumns": [{
+                                                            "musicResponsiveListItemFlexColumnRenderer": {
+                                                                "text": { "runs": [{ "text": "Top Song" }] }
+                                                            }
+                                                        }]
+                                                    }
+                                                }]
+                                            }
+                                        },
+                                        {
+                                            "musicCarouselShelfRenderer": {
+                                                "header": {
+                                                    "musicCarouselShelfBasicHeaderRenderer": {
+                                                        "title": { "runs": [{ "text": "Videos" }] }
+                                                    }
+                                                },
+                                                "contents": [{
+                                                    "musicTwoRowItemRenderer": {
+                                                        "title": { "runs": [{ "text": "Official Music Video" }] },
+                                                        "subtitle": { "runs": [{ "text": "Artist Name" }] },
+                                                        "navigationEndpoint": {
+                                                            "watchEndpoint": { "videoId": "mv_12345678" }
+                                                        },
+                                                        "thumbnailRenderer": {
+                                                            "musicThumbnailRenderer": {
+                                                                "thumbnail": {
+                                                                    "thumbnails": [{ "url": "https://img/mv.jpg", "width": 320, "height": 180 }]
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }]
+                                            }
+                                        }
+                                    ]
+                                }
+                            }
+                        }
+                    }]
+                }
+            }
+        });
+
+        let videos = parse_artist_videos(&payload);
+        assert_eq!(videos.len(), 1);
+        assert_eq!(videos[0].id.as_str(), "mv_12345678");
+        assert_eq!(videos[0].title, "Official Music Video");
+    }
+
+    #[test]
+    fn parse_explore_sections_extracts_new_albums_and_trending_shelves() {
+        let payload = serde_json::json!({
+            "contents": {
+                "singleColumnBrowseResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "content": {
+                                "sectionListRenderer": {
+                                    "contents": [{
+                                        "musicCarouselShelfRenderer": {
+                                            "header": {
+                                                "musicCarouselShelfBasicHeaderRenderer": {
+                                                    "title": { "runs": [{ "text": "New albums & singles" }] }
+                                                }
+                                            },
+                                            "contents": [{
+                                                "musicTwoRowItemRenderer": {
+                                                    "title": { "runs": [{ "text": "Fresh LP" }] },
+                                                    "subtitle": { "runs": [{ "text": "Album • Artist" }] },
+                                                    "navigationEndpoint": {
+                                                        "browseEndpoint": {
+                                                            "browseId": "MPREb_explore_1",
+                                                            "browseEndpointContextSupportedConfigs": {
+                                                                "browseEndpointContextMusicConfig": {
+                                                                    "pageType": "MUSIC_PAGE_TYPE_ALBUM"
+                                                                }
+                                                            }
+                                                        }
+                                                    },
+                                                    "thumbnailRenderer": {
+                                                        "musicThumbnailRenderer": {
+                                                            "thumbnail": {
+                                                                "thumbnails": [{ "url": "https://img/lp.jpg", "width": 256, "height": 256 }]
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }]
+                                        }
+                                    }]
+                                }
+                            }
+                        }
+                    }]
+                }
+            }
+        });
+        let sections = parse_home_browse_sections(&payload);
+        assert_eq!(sections.len(), 1);
+        assert_eq!(sections[0].title, "New albums & singles");
+        assert_eq!(sections[0].items.len(), 1);
     }
 }
