@@ -1400,6 +1400,8 @@ mod tests {
             while !stop_srv.load(Ordering::Acquire) {
                 match listener.accept() {
                     Ok((mut conn, _)) => {
+                        let _ = conn.set_nonblocking(false);
+                        let _ = conn.set_read_timeout(Some(Duration::from_secs(2)));
                         let mut buf = [0u8; 1024];
                         let _ = conn.read(&mut buf);
                         // Claim bytes 0-4095/8192 (4096 bytes) via Content-Range,
@@ -1516,6 +1518,8 @@ mod tests {
             while !shutdown_srv.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                         let mut buf = [0u8; 2048];
                         let _ = stream.read(&mut buf);
                         let n = attempts_srv.fetch_add(1, Ordering::SeqCst);

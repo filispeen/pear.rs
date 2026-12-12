@@ -2275,6 +2275,8 @@ mod tests {
             while !stop_srv.load(Ordering::Acquire) {
                 match listener.accept() {
                     Ok((mut conn, _)) => {
+                        let _ = conn.set_nonblocking(false);
+                        let _ = conn.set_read_timeout(Some(Duration::from_secs(2)));
                         let mut req = [0u8; 2048];
                         let _ = conn.read(&mut req);
                         let text = String::from_utf8_lossy(&req);
@@ -2547,6 +2549,8 @@ mod tests {
             while !stop_srv.load(Ordering::Acquire) {
                 match listener.accept() {
                     Ok((mut conn, _)) => {
+                        let _ = conn.set_nonblocking(false);
+                        let _ = conn.set_read_timeout(Some(Duration::from_secs(2)));
                         let mut req = [0u8; 2048];
                         let _ = conn.read(&mut req);
                         let text = String::from_utf8_lossy(&req);
