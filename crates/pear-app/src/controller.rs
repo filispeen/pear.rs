@@ -3686,10 +3686,12 @@ mod tests {
         ClientError(String),
     }
 
+    type ReportedPlaybacks = Arc<Mutex<Vec<(TrackId, String, f64, f64)>>>;
+
     struct MockYtmActions {
         outcome: MockLikeOutcome,
         calls: Arc<Mutex<Vec<(TrackId, LikeStatus)>>>,
-        reported_playbacks: Arc<Mutex<Vec<(TrackId, String, f64, f64)>>>,
+        reported_playbacks: ReportedPlaybacks,
         report_notify: Arc<tokio::sync::Notify>,
         profile: Option<pear_core::UserProfile>,
     }

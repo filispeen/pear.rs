@@ -32,6 +32,8 @@ pub struct PlayerBarView {
     seek_bar_bounds: Rc<Cell<Bounds<Pixels>>>,
     seek_scrub_ms: Option<u64>,
     last_track_id: Option<TrackId>,
+    #[cfg(test)]
+    pub notify_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -53,6 +55,9 @@ impl PlayerBarView {
                 this.last_track_id = current_id;
                 this.seek_scrub_ms = None;
             }
+            #[cfg(test)]
+            this.notify_count
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             cx.notify();
         });
         Self {
@@ -62,6 +67,8 @@ impl PlayerBarView {
             seek_bar_bounds: Rc::new(Cell::new(Bounds::default())),
             seek_scrub_ms: None,
             last_track_id: None,
+            #[cfg(test)]
+            notify_count: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             _subscriptions: vec![player_obs],
         }
     }

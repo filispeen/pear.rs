@@ -172,7 +172,7 @@ pub struct AppShell {
     last_observed_playback_speed: f32,
     window_bounds_save_gen: u64,
     #[cfg(test)]
-    pub render_count: Arc<std::sync::atomic::AtomicUsize>,
+    pub player_notify_count: Arc<std::sync::atomic::AtomicUsize>,
     pub(crate) os_integration: OsIntegration,
     _subscriptions: Vec<Subscription>,
 }
@@ -347,6 +347,10 @@ impl AppShell {
             }
 
             if needs_shell_notify {
+                #[cfg(test)]
+                shell
+                    .player_notify_count
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 cx.notify();
             }
         });
@@ -516,7 +520,7 @@ impl AppShell {
             last_observed_playback_speed: 1.0,
             window_bounds_save_gen: 0,
             #[cfg(test)]
-            render_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            player_notify_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             os_integration,
             _subscriptions: vec![
                 player_obs,
@@ -1344,10 +1348,6 @@ impl Focusable for AppShell {
 
 impl Render for AppShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        #[cfg(test)]
-        self.render_count
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-
         v_flex()
             .relative()
             .size_full()
@@ -2160,13 +2160,17 @@ mod tests {
         }));
         h.visual_cx.run_until_parked();
 
-        let render_counter = h
-            .visual_cx
-            .update(|_window, cx| h.shell.read(cx).render_count.clone());
-        let renders_before = render_counter.load(Ordering::Relaxed);
+        let (shell_notifies, bar_notifies) = h.visual_cx.update(|_window, cx| {
+            let shell = h.shell.read(cx);
+            (
+                shell.player_notify_count.clone(),
+                shell.player_bar_view.read(cx).notify_count.clone(),
+            )
+        });
+        let shell_before = shell_notifies.load(Ordering::Relaxed);
+        let bar_before = bar_notifies.load(Ordering::Relaxed);
 
-        // Pure playback position ticks must update PlayerStore (and PlayerBarView)
-        // without triggering a full AppShell root re-render.
+        // Pure playback position ticks must notify PlayerBarView without notifying AppShell.
         for sec in 2..=6 {
             h.bus.publish_event(AppEvent::PlaybackPositionTick {
                 position_ms: sec * 1_000,
@@ -2175,10 +2179,15 @@ mod tests {
         }
         h.visual_cx.run_until_parked();
 
-        let renders_after = render_counter.load(Ordering::Relaxed);
+        let shell_after = shell_notifies.load(Ordering::Relaxed);
+        let bar_after = bar_notifies.load(Ordering::Relaxed);
         assert_eq!(
-            renders_before, renders_after,
-            "AppShell must not re-render on pure PlaybackPositionTick updates"
+            shell_before, shell_after,
+            "AppShell must not emit cx.notify() on pure PlaybackPositionTick updates"
+        );
+        assert!(
+            bar_after > bar_before,
+            "PlayerBarView must receive notifications on PlaybackPositionTick updates"
         );
         h.visual_cx.update(|window, cx| {
             assert_eq!(
