@@ -51,7 +51,6 @@ pub struct SabrStreamParams {
     pub itag: u32,
     pub last_modified: u64,
     pub xtags: Option<String>,
-    pub duration_ms: Option<u64>,
     pub client_name: i32,
     pub client_version: String,
 }
@@ -910,7 +909,9 @@ async fn run_sabr_fetch_loop(
             }
 
             let seg_len = seg.data.len();
-            let head_hex = if seg.header.is_init_seg || seg.header.sequence_number <= 1 {
+            let head_hex = if tracing::enabled!(tracing::Level::DEBUG)
+                && (seg.header.is_init_seg || seg.header.sequence_number <= 1)
+            {
                 Some(format_hex_preview(&seg.data, 16))
             } else {
                 None
@@ -1367,7 +1368,6 @@ fn read_ump_varint(buf: &[u8], offset: &mut usize) -> Option<u32> {
 struct MediaHeader {
     header_id: u32,
     itag: u32,
-    lmt: u64,
     start_range: Option<u64>,
     compression_algorithm: u32,
     is_init_seg: bool,
@@ -1465,10 +1465,12 @@ fn parse_ump_response(buf: &[u8]) -> ParsedUmpResponse {
         };
         offset = part_end;
         parsed.ump_part_ids.push(part_type);
-        if !matches!(
-            part_type,
-            UMP_PART_MEDIA_HEADER | UMP_PART_MEDIA | UMP_PART_MEDIA_END
-        ) {
+        if tracing::enabled!(tracing::Level::DEBUG)
+            && !matches!(
+                part_type,
+                UMP_PART_MEDIA_HEADER | UMP_PART_MEDIA | UMP_PART_MEDIA_END
+            )
+        {
             parsed.control_part_hex.push((
                 part_type,
                 payload.len(),
@@ -1702,19 +1704,14 @@ fn pb_read_varint(buf: &[u8], offset: &mut usize) -> Option<u64> {
     while shift < 64 {
         let byte = *buf.get(*offset)?;
         *offset = offset.checked_add(1)?;
+        if shift == 63 && byte > 1 {
+            return None;
+        }
         result |= u64::from(byte & 0x7F) << shift;
         if (byte & 0x80) == 0 {
             return Some(result);
         }
         shift += 7;
-    }
-    // Consume remaining continuation bytes for 64-bit negative varints (up to 10 bytes total).
-    for _ in 0..2 {
-        let byte = *buf.get(*offset)?;
-        *offset = offset.checked_add(1)?;
-        if (byte & 0x80) == 0 {
-            return Some(result);
-        }
     }
     None
 }
@@ -1769,19 +1766,22 @@ fn decode_time_range(buf: &[u8]) -> TimeRange {
         let wire = (tag & 0x07) as u8;
         match (field, wire) {
             (1, 0) => {
-                if let Some(v) = pb_read_varint(buf, &mut offset) {
-                    tr.start_ticks = v;
-                }
+                let Some(v) = pb_read_varint(buf, &mut offset) else {
+                    break;
+                };
+                tr.start_ticks = v;
             }
             (2, 0) => {
-                if let Some(v) = pb_read_varint(buf, &mut offset) {
-                    tr.duration_ticks = v;
-                }
+                let Some(v) = pb_read_varint(buf, &mut offset) else {
+                    break;
+                };
+                tr.duration_ticks = v;
             }
             (3, 0) => {
-                if let Some(v) = pb_read_varint(buf, &mut offset) {
-                    tr.timescale = v as u32;
-                }
+                let Some(v) = pb_read_varint(buf, &mut offset) else {
+                    break;
+                };
+                tr.timescale = v as u32;
             }
             _ => {
                 if pb_skip_field(buf, &mut offset, wire).is_none() {
@@ -1804,59 +1804,64 @@ fn decode_media_header(buf: &[u8]) -> MediaHeader {
         let wire = (tag & 0x07) as u8;
         match (field, wire) {
             (1, 0) => {
-                if let Some(v) = pb_read_varint(buf, &mut offset) {
-                    hdr.header_id = v as u32;
-                }
+                let Some(v) = pb_read_varint(buf, &mut offset) else {
+                    break;
+                };
+                hdr.header_id = v as u32;
             }
             (3, 0) => {
-                if let Some(v) = pb_read_varint(buf, &mut offset) {
-                    hdr.itag = v as u32;
-                }
-            }
-            (4, 0) => {
-                if let Some(v) = pb_read_varint(buf, &mut offset) {
-                    hdr.lmt = v;
-                }
+                let Some(v) = pb_read_varint(buf, &mut offset) else {
+                    break;
+                };
+                hdr.itag = v as u32;
             }
             (6, 0) => {
-                if let Some(v) = pb_read_varint(buf, &mut offset) {
-                    hdr.start_range = Some(v);
-                }
+                let Some(v) = pb_read_varint(buf, &mut offset) else {
+                    break;
+                };
+                hdr.start_range = Some(v);
             }
             (7, 0) => {
-                if let Some(v) = pb_read_varint(buf, &mut offset) {
-                    hdr.compression_algorithm = v as u32;
-                }
+                let Some(v) = pb_read_varint(buf, &mut offset) else {
+                    break;
+                };
+                hdr.compression_algorithm = v as u32;
             }
             (8, 0) => {
-                if let Some(v) = pb_read_varint(buf, &mut offset) {
-                    hdr.is_init_seg = v != 0;
-                }
+                let Some(v) = pb_read_varint(buf, &mut offset) else {
+                    break;
+                };
+                hdr.is_init_seg = v != 0;
             }
             (9, 0) => {
-                if let Some(v) = pb_read_varint(buf, &mut offset) {
-                    hdr.sequence_number = v;
-                }
+                let Some(v) = pb_read_varint(buf, &mut offset) else {
+                    break;
+                };
+                hdr.sequence_number = v;
             }
             (11, 0) => {
-                if let Some(v) = pb_read_varint(buf, &mut offset) {
-                    hdr.start_ms = v;
-                }
+                let Some(v) = pb_read_varint(buf, &mut offset) else {
+                    break;
+                };
+                hdr.start_ms = v;
             }
             (12, 0) => {
-                if let Some(v) = pb_read_varint(buf, &mut offset) {
-                    hdr.duration_ms = v;
-                }
+                let Some(v) = pb_read_varint(buf, &mut offset) else {
+                    break;
+                };
+                hdr.duration_ms = v;
             }
             (14, 0) => {
-                if let Some(v) = pb_read_varint(buf, &mut offset) {
-                    hdr.content_length = Some(v);
-                }
+                let Some(v) = pb_read_varint(buf, &mut offset) else {
+                    break;
+                };
+                hdr.content_length = Some(v);
             }
             (15, 2) => {
-                if let Some(raw) = pb_read_bytes(buf, &mut offset) {
-                    hdr.time_range = Some(decode_time_range(raw));
-                }
+                let Some(raw) = pb_read_bytes(buf, &mut offset) else {
+                    break;
+                };
+                hdr.time_range = Some(decode_time_range(raw));
             }
             _ => {
                 if pb_skip_field(buf, &mut offset, wire).is_none() {
@@ -1879,14 +1884,16 @@ fn decode_next_request_policy(buf: &[u8]) -> NextRequestPolicy {
         let wire = (tag & 0x07) as u8;
         match (field, wire) {
             (4, 0) => {
-                if let Some(v) = pb_read_varint(buf, &mut offset) {
-                    policy.backoff_time_ms = v;
-                }
+                let Some(v) = pb_read_varint(buf, &mut offset) else {
+                    break;
+                };
+                policy.backoff_time_ms = v;
             }
             (7, 2) => {
-                if let Some(raw) = pb_read_bytes(buf, &mut offset) {
-                    policy.playback_cookie = Some(raw.to_vec());
-                }
+                let Some(raw) = pb_read_bytes(buf, &mut offset) else {
+                    break;
+                };
+                policy.playback_cookie = Some(raw.to_vec());
             }
             _ => {
                 if pb_skip_field(buf, &mut offset, wire).is_none() {
@@ -1909,9 +1916,10 @@ fn decode_format_id_itag(buf: &[u8]) -> u32 {
         let wire = (tag & 0x07) as u8;
         match (field, wire) {
             (1, 0) => {
-                if let Some(v) = pb_read_varint(buf, &mut offset) {
-                    itag = v as u32;
-                }
+                let Some(v) = pb_read_varint(buf, &mut offset) else {
+                    break;
+                };
+                itag = v as u32;
             }
             _ => {
                 if pb_skip_field(buf, &mut offset, wire).is_none() {
@@ -1934,19 +1942,22 @@ fn decode_format_init_metadata(buf: &[u8]) -> FormatInitializationMetadata {
         let wire = (tag & 0x07) as u8;
         match (field, wire) {
             (2, 2) => {
-                if let Some(raw) = pb_read_bytes(buf, &mut offset) {
-                    meta.itag = decode_format_id_itag(raw);
-                }
+                let Some(raw) = pb_read_bytes(buf, &mut offset) else {
+                    break;
+                };
+                meta.itag = decode_format_id_itag(raw);
             }
             (3, 0) => {
-                if let Some(v) = pb_read_varint(buf, &mut offset) {
-                    meta.end_time_ms = Some(v);
-                }
+                let Some(v) = pb_read_varint(buf, &mut offset) else {
+                    break;
+                };
+                meta.end_time_ms = Some(v);
             }
             (4, 0) => {
-                if let Some(v) = pb_read_varint(buf, &mut offset) {
-                    meta.end_segment_number = Some(v);
-                }
+                let Some(v) = pb_read_varint(buf, &mut offset) else {
+                    break;
+                };
+                meta.end_segment_number = Some(v);
             }
             _ => {
                 if pb_skip_field(buf, &mut offset, wire).is_none() {
@@ -1969,9 +1980,10 @@ fn decode_sabr_redirect(buf: &[u8]) -> SabrRedirect {
         let wire = (tag & 0x07) as u8;
         match (field, wire) {
             (1, 2) => {
-                if let Some(raw) = pb_read_bytes(buf, &mut offset) {
-                    redirect.url = String::from_utf8_lossy(raw).into_owned();
-                }
+                let Some(raw) = pb_read_bytes(buf, &mut offset) else {
+                    break;
+                };
+                redirect.url = String::from_utf8_lossy(raw).into_owned();
             }
             _ => {
                 if pb_skip_field(buf, &mut offset, wire).is_none() {
@@ -1994,14 +2006,16 @@ fn decode_sabr_error(buf: &[u8]) -> SabrError {
         let wire = (tag & 0x07) as u8;
         match (field, wire) {
             (1, 2) => {
-                if let Some(raw) = pb_read_bytes(buf, &mut offset) {
-                    err.error_type = String::from_utf8_lossy(raw).into_owned();
-                }
+                let Some(raw) = pb_read_bytes(buf, &mut offset) else {
+                    break;
+                };
+                err.error_type = String::from_utf8_lossy(raw).into_owned();
             }
             (2, 0) => {
-                if let Some(v) = pb_read_varint(buf, &mut offset) {
-                    err.code = v as i32;
-                }
+                let Some(v) = pb_read_varint(buf, &mut offset) else {
+                    break;
+                };
+                err.code = v as i32;
             }
             _ => {
                 if pb_skip_field(buf, &mut offset, wire).is_none() {
@@ -2034,29 +2048,34 @@ fn decode_sabr_context_update(buf: &[u8]) -> SabrContextUpdate {
         let wire = (tag & 0x07) as u8;
         match (field, wire) {
             (1, 0) => {
-                if let Some(v) = pb_read_varint(buf, &mut offset) {
-                    update.context_type = v as i32;
-                }
+                let Some(v) = pb_read_varint(buf, &mut offset) else {
+                    break;
+                };
+                update.context_type = v as i32;
             }
             (2, 0) => {
-                if let Some(v) = pb_read_varint(buf, &mut offset) {
-                    update.scope = v as i32;
-                }
+                let Some(v) = pb_read_varint(buf, &mut offset) else {
+                    break;
+                };
+                update.scope = v as i32;
             }
             (3, 2) => {
-                if let Some(raw) = pb_read_bytes(buf, &mut offset) {
-                    update.value = raw.to_vec();
-                }
+                let Some(raw) = pb_read_bytes(buf, &mut offset) else {
+                    break;
+                };
+                update.value = raw.to_vec();
             }
             (4, 0) => {
-                if let Some(v) = pb_read_varint(buf, &mut offset) {
-                    update.send_by_default = v != 0;
-                }
+                let Some(v) = pb_read_varint(buf, &mut offset) else {
+                    break;
+                };
+                update.send_by_default = v != 0;
             }
             (5, 0) => {
-                if let Some(v) = pb_read_varint(buf, &mut offset) {
-                    update.write_policy = v as i32;
-                }
+                let Some(v) = pb_read_varint(buf, &mut offset) else {
+                    break;
+                };
+                update.write_policy = v as i32;
             }
             _ => {
                 if pb_skip_field(buf, &mut offset, wire).is_none() {
@@ -2079,34 +2098,40 @@ fn decode_sabr_context_sending_policy(buf: &[u8]) -> SabrContextSendingPolicy {
         let wire = (tag & 0x07) as u8;
         match (field, wire) {
             (1, 0) => {
-                if let Some(v) = pb_read_varint(buf, &mut offset) {
-                    policy.start_policy.push(v as i32);
-                }
+                let Some(v) = pb_read_varint(buf, &mut offset) else {
+                    break;
+                };
+                policy.start_policy.push(v as i32);
             }
             (1, 2) => {
-                if let Some(raw) = pb_read_bytes(buf, &mut offset) {
-                    pb_read_packed_i32s(raw, &mut policy.start_policy);
-                }
+                let Some(raw) = pb_read_bytes(buf, &mut offset) else {
+                    break;
+                };
+                pb_read_packed_i32s(raw, &mut policy.start_policy);
             }
             (2, 0) => {
-                if let Some(v) = pb_read_varint(buf, &mut offset) {
-                    policy.stop_policy.push(v as i32);
-                }
+                let Some(v) = pb_read_varint(buf, &mut offset) else {
+                    break;
+                };
+                policy.stop_policy.push(v as i32);
             }
             (2, 2) => {
-                if let Some(raw) = pb_read_bytes(buf, &mut offset) {
-                    pb_read_packed_i32s(raw, &mut policy.stop_policy);
-                }
+                let Some(raw) = pb_read_bytes(buf, &mut offset) else {
+                    break;
+                };
+                pb_read_packed_i32s(raw, &mut policy.stop_policy);
             }
             (3, 0) => {
-                if let Some(v) = pb_read_varint(buf, &mut offset) {
-                    policy.discard_policy.push(v as i32);
-                }
+                let Some(v) = pb_read_varint(buf, &mut offset) else {
+                    break;
+                };
+                policy.discard_policy.push(v as i32);
             }
             (3, 2) => {
-                if let Some(raw) = pb_read_bytes(buf, &mut offset) {
-                    pb_read_packed_i32s(raw, &mut policy.discard_policy);
-                }
+                let Some(raw) = pb_read_bytes(buf, &mut offset) else {
+                    break;
+                };
+                pb_read_packed_i32s(raw, &mut policy.discard_policy);
             }
             _ => {
                 if pb_skip_field(buf, &mut offset, wire).is_none() {
@@ -2129,9 +2154,10 @@ fn decode_stream_protection_status(buf: &[u8]) -> i32 {
         let wire = (tag & 0x07) as u8;
         match (field, wire) {
             (1, 0) => {
-                if let Some(v) = pb_read_varint(buf, &mut offset) {
-                    status = v as i32;
-                }
+                let Some(v) = pb_read_varint(buf, &mut offset) else {
+                    break;
+                };
+                status = v as i32;
             }
             _ => {
                 if pb_skip_field(buf, &mut offset, wire).is_none() {
@@ -2224,7 +2250,6 @@ mod tests {
             itag: 251,
             last_modified: 1_700_000_000_000,
             xtags: Some("acont=original".to_owned()),
-            duration_ms: Some(180_000),
             client_name: 1,
             client_version: "2.20261001.00.00".to_owned(),
         };
@@ -2602,7 +2627,6 @@ mod tests {
             itag: 251,
             last_modified: 0,
             xtags: None,
-            duration_ms: Some(10_000),
             client_name: 1,
             client_version: "2.20261001.00.00".to_owned(),
         };
@@ -2743,7 +2767,6 @@ mod tests {
             itag: 251,
             last_modified: 0,
             xtags: None,
-            duration_ms: None,
             client_name: 1,
             client_version: "2.20261001.00.00".to_owned(),
         };
@@ -3094,7 +3117,6 @@ mod tests {
             itag: 251,
             last_modified: 0,
             xtags: None,
-            duration_ms: Some(10_000),
             client_name: 1,
             client_version: "2.20261001.00.00".to_owned(),
         };
@@ -3323,7 +3345,6 @@ mod tests {
             itag: 251,
             last_modified: 0,
             xtags: None,
-            duration_ms: Some(10_000),
             client_name: 1,
             client_version: "2.20261001.00.00".to_owned(),
         };
@@ -3396,7 +3417,6 @@ mod tests {
             itag: 251,
             last_modified: 0,
             xtags: None,
-            duration_ms: Some(10_000),
             client_name: 1,
             client_version: "2.20261001.00.00".to_owned(),
         };
@@ -3685,7 +3705,6 @@ mod tests {
             itag: 251,
             last_modified: 1_700_000_000,
             xtags: None,
-            duration_ms: Some(40_000),
             client_name: 1,
             client_version: "2.20261001.00.00".to_owned(),
         };
@@ -3697,7 +3716,6 @@ mod tests {
             itag: 251,
             last_modified: 1_700_000_000,
             xtags: None,
-            duration_ms: Some(40_000),
             client_name: 1,
             client_version: "2.20261001.00.01".to_owned(),
         };
@@ -3740,5 +3758,56 @@ mod tests {
         assert_eq!(extract_player_time_ms(&bodies[0]), Some(20_000));
 
         Ok(())
+    }
+
+    #[test]
+    fn pb_read_varint_rejects_overlong_and_malformed_tenth_byte() {
+        // Valid 10-byte varint for u64::MAX (9 bytes of 0xFF + 0x01).
+        let valid_max = [0xFFu8, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01];
+        let mut offset = 0usize;
+        assert_eq!(pb_read_varint(&valid_max, &mut offset), Some(u64::MAX));
+        assert_eq!(offset, 10);
+
+        // 10th byte has continuation bit set (11-byte varint): must return None.
+        let overlong = [0x80u8, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x81, 0x00];
+        let mut offset = 0usize;
+        assert_eq!(pb_read_varint(&overlong, &mut offset), None);
+
+        // 10th byte overflows 64-bit value (0x02 > 1): must return None.
+        let overflow_tenth = [0x80u8, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02];
+        let mut offset = 0usize;
+        assert_eq!(pb_read_varint(&overflow_tenth, &mut offset), None);
+    }
+
+    #[test]
+    fn decode_functions_stop_cleanly_on_truncated_length_delimited_fields() {
+        // NextRequestPolicy: field 7 (wire 2, tag 0x3A) declares length 10,
+        // but only 2 bytes follow that look like field 4 (wire 0, tag 0x20, value 99).
+        // Decoder must break cleanly without re-parsing payload bytes as field 4.
+        let truncated_policy = [0x3Au8, 10, 0x20, 99];
+        let policy = decode_next_request_policy(&truncated_policy);
+        assert_eq!(policy.playback_cookie, None);
+        assert_eq!(policy.backoff_time_ms, 0);
+
+        // SabrError: field 1 (wire 2, tag 0x0A) declares length 10,
+        // followed by bytes that look like field 2 (wire 0, tag 0x10, value 42).
+        let truncated_err = [0x0Au8, 10, 0x10, 42];
+        let err = decode_sabr_error(&truncated_err);
+        assert!(err.error_type.is_empty());
+        assert_eq!(err.code, 0);
+
+        // SabrContextUpdate: field 3 (wire 2, tag 0x1A) declares length 8,
+        // followed by bytes that look like field 4 (wire 0, tag 0x20, value 1).
+        let truncated_ctx = [0x1Au8, 8, 0x20, 1];
+        let ctx = decode_sabr_context_update(&truncated_ctx);
+        assert!(ctx.value.is_empty());
+        assert!(!ctx.send_by_default);
+
+        // MediaHeader: field 15 (wire 2, tag 0x7A) declares length 10,
+        // followed by bytes that look like field 3 (wire 0, tag 0x18, value 140).
+        let truncated_hdr = [0x7Au8, 10, 0x18, 140];
+        let hdr = decode_media_header(&truncated_hdr);
+        assert_eq!(hdr.time_range, None);
+        assert_eq!(hdr.itag, 0);
     }
 }

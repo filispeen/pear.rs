@@ -125,12 +125,14 @@ pub struct SymphoniaDecoder {
     time_base: Option<TimeBase>,
     info: AudioStreamInfo,
     position_frames: u64,
+    is_seekable: bool,
 }
 
 impl SymphoniaDecoder {
     /// Opens any [`MediaSource`] (such as [`crate::HttpRangeStream`]
     /// or a local file), selects the audio track, and initializes the decoder.
     pub fn open(source: Box<dyn MediaSource>, decode_hint: &DecodeHint) -> AudioResult<Self> {
+        let is_seekable = source.is_seekable();
         let mss = MediaSourceStream::new(source, MediaSourceStreamOptions::default());
         let hint = decode_hint.to_symphonia_hint();
         let format = symphonia::default::get_probe()
@@ -192,6 +194,7 @@ impl SymphoniaDecoder {
             time_base,
             info,
             position_frames: 0,
+            is_seekable,
         })
     }
 
@@ -204,6 +207,12 @@ impl SymphoniaDecoder {
     #[must_use]
     pub const fn info(&self) -> &AudioStreamInfo {
         &self.info
+    }
+
+    /// Returns `true` if the underlying media source supports seeking.
+    #[must_use]
+    pub const fn is_seekable(&self) -> bool {
+        self.is_seekable
     }
 
     /// Current decoder position in milliseconds.

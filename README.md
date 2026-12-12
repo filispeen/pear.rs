@@ -9,7 +9,7 @@ The project replaces Electron and Chromium with GPU rendering (120 FPS), low mem
 
 ## Key technologies
 
-- Rust: Edition 2024, MSRV `1.92+` (verified on `1.100.1`), Cargo Workspace (`resolver = "3"`).
+- Rust: Edition 2024, MSRV `1.93+` (verified on `1.100.1`), Cargo Workspace (`resolver = "3"`).
 - UI: `gpui-kit = "0.12"` (the sole UI dependency, re-exporting `gpui`, `gpui-base`, `gpui-component`, and assets; `gpui-pre` backend).
 - Async runtime: background `tokio` runtime with a non-blocking `EventBus` on `flume` (no blocking operations on the GPUI UI thread).
 - Audio and DSP: HTTP Range streaming (`reqwest 0.12`), `symphonia 0.6` with 100% pure-Rust Opus (`symphonia-opus 0.1`), a lock-free DSP chain (`ringbuf 0.4`, `rustfft 6`, RBJ biquad EQ, dynamic compressor, silence detector, resampler), and real-time `cpal 0.18` output.
@@ -38,7 +38,7 @@ pear-rs/
 
 ### Prerequisites
 
-- Rust `1.92+` (`rustup` picks up `rust-toolchain.toml` automatically).
+- Rust `1.93+` (`rustup` picks up `rust-toolchain.toml` automatically).
 - Standard system graphics libraries for GPUI (Windows: DirectX / Vulkan SDK if needed; Linux: Wayland/X11 and Vulkan; macOS: Metal).
 
 ### Commands

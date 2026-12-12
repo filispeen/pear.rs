@@ -136,7 +136,7 @@ pub fn select_best_audio_stream(
         None => pool
             .iter()
             .copied()
-            .max_by_key(|c| (codec_priority(c), c.bitrate_bps))
+            .max_by_key(|c| (effective_best_bitrate(c), codec_priority(c), c.bitrate_bps))
             .ok_or(YtmError::NoAudioStream)?,
     };
 
@@ -158,6 +158,15 @@ fn codec_priority(candidate: &StreamCandidate) -> u8 {
         1
     } else {
         0
+    }
+}
+
+fn effective_best_bitrate(candidate: &StreamCandidate) -> u64 {
+    let bps = u64::from(candidate.bitrate_bps);
+    if candidate.is_opus() {
+        bps.saturating_mul(5) / 4
+    } else {
+        bps
     }
 }
 
@@ -267,7 +276,6 @@ mod tests {
             itag: 251,
             last_modified: 1_700_000_000,
             xtags: None,
-            duration_ms: Some(180_000),
             client_name: 1,
             client_version: "2.20261001.00.00".to_owned(),
         };
@@ -303,6 +311,59 @@ mod tests {
         assert_eq!(resolved.sabr.as_deref(), Some(&sabr_params));
         assert_eq!(resolved.mime_type.as_deref(), Some("audio/webm"));
         assert_eq!(resolved.content_length, Some(3_200_000));
+        Ok(())
+    }
+
+    #[test]
+    fn best_quality_prefers_high_bitrate_aac_over_low_bitrate_opus() -> YtmResult<()> {
+        let candidates = vec![
+            StreamCandidate {
+                url: "https://cdn/opus-50".to_owned(),
+                mime_type: "audio/webm".to_owned(),
+                codec: "opus".to_owned(),
+                bitrate_bps: 50_000,
+                content_length: Some(1_000_000),
+                drm: false,
+                sabr: None,
+            },
+            StreamCandidate {
+                url: "https://cdn/aac-256".to_owned(),
+                mime_type: "audio/mp4".to_owned(),
+                codec: "mp4a.40.2".to_owned(),
+                bitrate_bps: 256_000,
+                content_length: Some(5_000_000),
+                drm: false,
+                sabr: None,
+            },
+        ];
+
+        let best = select_best_audio_stream(&candidates, AudioQuality::Best)?;
+        assert_eq!(best.url, "https://cdn/aac-256");
+        assert!(!best.is_opus);
+
+        let comparable = vec![
+            StreamCandidate {
+                url: "https://cdn/aac-131".to_owned(),
+                mime_type: "audio/mp4".to_owned(),
+                codec: "mp4a.40.2".to_owned(),
+                bitrate_bps: 131_000,
+                content_length: Some(2_600_000),
+                drm: false,
+                sabr: None,
+            },
+            StreamCandidate {
+                url: "https://cdn/opus-128".to_owned(),
+                mime_type: "audio/webm".to_owned(),
+                codec: "opus".to_owned(),
+                bitrate_bps: 128_000,
+                content_length: Some(2_500_000),
+                drm: false,
+                sabr: None,
+            },
+        ];
+        let best_comparable = select_best_audio_stream(&comparable, AudioQuality::Best)?;
+        assert_eq!(best_comparable.url, "https://cdn/opus-128");
+        assert!(best_comparable.is_opus);
         Ok(())
     }
 }

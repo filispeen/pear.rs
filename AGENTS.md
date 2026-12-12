@@ -5,7 +5,7 @@ This file defines the technical constraints, verified API patterns, pair-develop
 ## 1. Architectural constraints
 
 1. Toolchain and lints:
-   - Rust `1.92+`, Edition 2024, Cargo `resolver = "3"`.
+   - Rust `1.93+`, Edition 2024, Cargo `resolver = "3"`.
    - `[workspace.lints]` forbids `unsafe_code = "deny"`, `clippy::unwrap_used = "deny"`, and `clippy::expect_used = "deny"`.
    - Error handling: `thiserror` in library crates (`pear-core`, `pear-audio`, `pear-ytm`, `pear-storage`, `pear-plugins`), `anyhow` in `pear-app`.
    - Logging: `tracing` and `tracing-subscriber` (`RUST_LOG`).

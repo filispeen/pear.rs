@@ -81,7 +81,7 @@ pub struct RustyPipeYtmProvider {
     client: RustyPipe,
     http: reqwest::Client,
     botguard_active: Arc<AtomicBool>,
-    visitor_data_cache: Arc<tokio::sync::RwLock<Option<(String, Instant)>>>,
+    visitor_data_cache: Arc<tokio::sync::Mutex<Option<(String, Instant)>>>,
 }
 
 fn build_http_client() -> Result<reqwest::Client, reqwest::Error> {
@@ -99,7 +99,7 @@ impl RustyPipeYtmProvider {
             client: RustyPipe::new(),
             http: build_http_client().unwrap_or_else(|_| reqwest::Client::new()),
             botguard_active: Arc::new(AtomicBool::new(false)),
-            visitor_data_cache: Arc::new(tokio::sync::RwLock::new(None)),
+            visitor_data_cache: Arc::new(tokio::sync::Mutex::new(None)),
         }
     }
 
@@ -125,7 +125,7 @@ impl RustyPipeYtmProvider {
             client,
             http,
             botguard_active: Arc::new(AtomicBool::new(botguard_bin.is_some())),
-            visitor_data_cache: Arc::new(tokio::sync::RwLock::new(None)),
+            visitor_data_cache: Arc::new(tokio::sync::Mutex::new(None)),
         })
     }
 
@@ -143,7 +143,7 @@ impl RustyPipeYtmProvider {
             client,
             http,
             botguard_active: Arc::new(AtomicBool::new(botguard_bin.is_some())),
-            visitor_data_cache: Arc::new(tokio::sync::RwLock::new(None)),
+            visitor_data_cache: Arc::new(tokio::sync::Mutex::new(None)),
         })
     }
 
@@ -161,13 +161,13 @@ impl RustyPipeYtmProvider {
     }
 
     async fn get_visitor_data(&self, force_refresh: bool) -> Option<String> {
-        if !force_refresh {
-            let guard = self.visitor_data_cache.read().await;
-            if let Some((ref cached, cached_at)) = *guard
-                && cached_at.elapsed() < VISITOR_DATA_TTL
-            {
-                return Some(cached.clone());
-            }
+        let mut guard = self.visitor_data_cache.lock().await;
+        if force_refresh {
+            *guard = None;
+        } else if let Some((ref cached, cached_at)) = *guard
+            && cached_at.elapsed() < VISITOR_DATA_TTL
+        {
+            return Some(cached.clone());
         }
 
         let fetched = match self.fetch_visitor_data_from_sw_js().await {
@@ -175,11 +175,7 @@ impl RustyPipeYtmProvider {
             None => self.fetch_visitor_data_from_endpoint().await,
         }?;
 
-        {
-            let mut guard = self.visitor_data_cache.write().await;
-            *guard = Some((fetched.clone(), Instant::now()));
-        }
-
+        *guard = Some((fetched.clone(), Instant::now()));
         Some(fetched)
     }
 
@@ -187,6 +183,7 @@ impl RustyPipeYtmProvider {
         let resp = match self
             .http
             .get(YOUTUBE_SW_JS_DATA_URL)
+            .timeout(VISIONOS_REQUEST_TIMEOUT)
             .header(reqwest::header::USER_AGENT, VISIONOS_USER_AGENT)
             .send()
             .await
@@ -240,6 +237,7 @@ impl RustyPipeYtmProvider {
         let resp = match self
             .http
             .post(YOUTUBE_VISITOR_ID_URL)
+            .timeout(VISIONOS_REQUEST_TIMEOUT)
             .header(reqwest::header::USER_AGENT, VISIONOS_USER_AGENT)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .json(&payload)
@@ -304,6 +302,7 @@ impl RustyPipeYtmProvider {
         let resp = match self
             .http
             .post(VISIONOS_PLAYER_URL)
+            .timeout(VISIONOS_REQUEST_TIMEOUT)
             .header(reqwest::header::USER_AGENT, VISIONOS_USER_AGENT)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .header("X-YouTube-Client-Name", VISIONOS_CLIENT_NAME_HEADER)
@@ -372,7 +371,7 @@ impl RustyPipeYtmProvider {
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("unknown");
 
-            if playability == "LOGIN_REQUIRED" && version == "1.02" && !refreshed_visitor_data {
+            if playability == "LOGIN_REQUIRED" && !refreshed_visitor_data {
                 refreshed_visitor_data = true;
                 debug!(
                     track_id,
@@ -397,6 +396,18 @@ impl RustyPipeYtmProvider {
             }
 
             if playability != "OK" {
+                let is_terminal = matches!(playability, "UNPLAYABLE" | "ERROR")
+                    || (playability == "LOGIN_REQUIRED" && refreshed_visitor_data);
+                if is_terminal {
+                    debug!(
+                        track_id,
+                        client = "VISIONOS",
+                        client_version = version,
+                        playability,
+                        "VISIONOS player returned terminal playability status, falling back"
+                    );
+                    break;
+                }
                 debug!(
                     track_id,
                     client = "VISIONOS",
@@ -933,7 +944,6 @@ impl YtmProvider for RustyPipeYtmProvider {
                                     itag: s.itag,
                                     last_modified: s.last_modified.unwrap_or(0),
                                     xtags: s.xtags,
-                                    duration_ms: s.duration_ms.map(u64::from),
                                     client_name: sabr_client_name,
                                     client_version: sabr_client_version.to_owned(),
                                 }),
@@ -1001,48 +1011,17 @@ impl YtmProvider for RustyPipeYtmProvider {
                             );
                             return Ok(chosen);
                         }
-                        if botguard_active {
-                            debug!(
-                                track_id = %id,
-                                client = ?player.client_type,
-                                content_length = ?chosen.content_length,
-                                "adaptive stream lacks PO token above 1 MiB limit, trying next client"
-                            );
-                            if unauthenticated_fallback.is_none() {
-                                unauthenticated_fallback = Some(chosen);
-                            }
-                            continue;
-                        }
                         debug!(
                             track_id = %id,
                             client = ?player.client_type,
                             content_length = ?chosen.content_length,
-                            "adaptive stream lacks PO token above 1 MiB limit, trying progressive format 18"
+                            botguard_active,
+                            "adaptive stream lacks PO token above 1 MiB limit, trying next client"
                         );
-                        if let Some((progressive, prog_client)) =
-                            resolve_progressive_innertube_stream(&self.http, &id).await
-                        {
-                            debug!(
-                                track_id = %id,
-                                client = prog_client,
-                                codec = %progressive.codec,
-                                bitrate_bps = progressive.bitrate_bps,
-                                content_length = ?progressive.content_length,
-                                "selected progressive YouTube audio stream"
-                            );
-                            return Ok(progressive);
+                        if unauthenticated_fallback.is_none() {
+                            unauthenticated_fallback = Some(chosen);
                         }
-                        debug!(
-                            track_id = %id,
-                            client = ?player.client_type,
-                            codec = %chosen.codec,
-                            bitrate_bps = chosen.bitrate_bps,
-                            content_length = ?chosen.content_length,
-                            has_pot,
-                            is_sabr,
-                            "selected YouTube Music audio stream"
-                        );
-                        return Ok(chosen);
+                        continue;
                     }
                     Err(err) => {
                         debug!(
@@ -1312,28 +1291,38 @@ const VISIONOS_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3
 const VISIONOS_CLIENT_NAME_HEADER: &str = "101";
 const VISIONOS_CLIENT_VERSIONS: [&str; 3] = ["1.02", "1.03", "1.01"];
 const VISITOR_DATA_TTL: Duration = Duration::from_secs(6 * 60 * 60);
+const VISIONOS_REQUEST_TIMEOUT: Duration = Duration::from_secs(6);
 
 fn strip_xssi_prefix(raw: &str) -> &str {
     let trimmed = raw.trim_start();
     trimmed.strip_prefix(")]}'").unwrap_or(trimmed).trim_start()
 }
 
-fn extract_visitor_data_from_json(value: &serde_json::Value) -> Option<String> {
+fn is_valid_visitor_data(s: &str) -> bool {
+    s.starts_with("Cg")
+        && (16..=256).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'=' | b'%'))
+}
+
+fn find_visitor_data_recursive(value: &serde_json::Value) -> Option<String> {
     match value {
-        serde_json::Value::String(s) => {
-            if s.starts_with("Cgt")
-                && s.len() >= 20
-                && !s.chars().any(char::is_whitespace)
-            {
-                Some(s.clone())
-            } else {
-                None
-            }
-        }
-        serde_json::Value::Array(items) => items.iter().find_map(extract_visitor_data_from_json),
-        serde_json::Value::Object(map) => map.values().find_map(extract_visitor_data_from_json),
+        serde_json::Value::String(s) if is_valid_visitor_data(s) => Some(s.clone()),
+        serde_json::Value::Array(items) => items.iter().find_map(find_visitor_data_recursive),
+        serde_json::Value::Object(map) => map.values().find_map(find_visitor_data_recursive),
         _ => None,
     }
+}
+
+fn extract_visitor_data_from_json(value: &serde_json::Value) -> Option<String> {
+    if let Some(candidate) = value
+        .pointer("/0/2/0/0/13")
+        .and_then(serde_json::Value::as_str)
+        && is_valid_visitor_data(candidate)
+    {
+        return Some(candidate.to_owned());
+    }
+    find_visitor_data_recursive(value)
 }
 
 fn parse_mime_and_codec(raw_mime: &str) -> (String, String) {
@@ -1374,8 +1363,8 @@ fn select_visionos_audio_format(
 
         let (mime_type, codec) = parse_mime_and_codec(raw_mime);
         let bitrate_bps = fmt
-            .get("averageBitrate")
-            .or_else(|| fmt.get("bitrate"))
+            .get("bitrate")
+            .or_else(|| fmt.get("averageBitrate"))
             .and_then(serde_json::Value::as_u64)
             .and_then(|b| u32::try_from(b).ok())
             .unwrap_or(0);
@@ -1824,7 +1813,6 @@ mod tests {
             itag: 251,
             last_modified: 0,
             xtags: None,
-            duration_ms: Some(180_000),
             client_name: 1,
             client_version: "2.20261001.00.00".to_owned(),
         };
@@ -1866,6 +1854,31 @@ mod tests {
 
         let no_token = serde_json::json!(["other", {"key": "CgtTooShort"}]);
         assert_eq!(extract_visitor_data_from_json(&no_token), None);
+
+        // Known sw.js_data pointer /0/2/0/0/13 takes precedence over earlier matching strings.
+        let sw_js_structured = serde_json::json!([
+            [
+                "CgEarlierDecoyToken123456",
+                null,
+                [[[
+                    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
+                    "CgsPreferredPointer_12345%3D"
+                ]]]
+            ]
+        ]);
+        assert_eq!(
+            extract_visitor_data_from_json(&sw_js_structured).as_deref(),
+            Some("CgsPreferredPointer_12345%3D")
+        );
+
+        // Reject invalid characters and oversized (>256 byte) strings.
+        let oversized = format!("Cg{}", "a".repeat(255));
+        let invalid_payload = serde_json::json!([
+            "CgtInvalid!Chars?1234567890",
+            "CgtSlash/NotAllowed1234567",
+            oversized
+        ]);
+        assert_eq!(extract_visitor_data_from_json(&invalid_payload), None);
         Ok(())
     }
 

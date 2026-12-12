@@ -795,26 +795,57 @@ fn open_track_blocking(
     let (decoder, buffer_handle, effective_id, reopen) = match source {
         AudioSource::HttpStream {
             track_id: stream_track_id,
-            resolved,
+            mut resolved,
             mut hint,
             resolver,
         } => {
-            let (media_source, handle) = open_network_stream(
-                stream_track_id.clone(),
-                resolved,
-                http_client.clone(),
-                runtime.clone(),
-                stream_config.clone(),
-                resolver.clone(),
-                cancel_token.clone(),
-            )?;
-            if hint.mime_type.is_none() {
-                hint.mime_type = handle.mime_type();
-            }
-            let dec = match SymphoniaDecoder::open(media_source, &hint) {
-                Ok(dec) => dec,
-                Err(_) if cancel_token.is_cancelled() => return Err(AudioError::Cancelled),
-                Err(err) => return Err(err),
+            let mut format_changed_retried = false;
+            let (dec, handle) = loop {
+                if cancel_token.is_cancelled() {
+                    return Err(AudioError::Cancelled);
+                }
+                let (media_source, handle) = match open_network_stream(
+                    stream_track_id.clone(),
+                    resolved,
+                    http_client.clone(),
+                    runtime.clone(),
+                    stream_config.clone(),
+                    resolver.clone(),
+                    cancel_token.clone(),
+                ) {
+                    Ok(pair) => pair,
+                    Err(_) if cancel_token.is_cancelled() => return Err(AudioError::Cancelled),
+                    Err(AudioError::StreamFormatChanged { fresh, .. })
+                        if !format_changed_retried =>
+                    {
+                        format_changed_retried = true;
+                        hint = DecodeHint {
+                            extension: None,
+                            mime_type: fresh.mime_type.clone(),
+                        };
+                        resolved = *fresh;
+                        continue;
+                    }
+                    Err(err) => return Err(err),
+                };
+                if hint.mime_type.is_none() {
+                    hint.mime_type = handle.mime_type();
+                }
+                match SymphoniaDecoder::open(media_source, &hint) {
+                    Ok(dec) => break (dec, handle),
+                    Err(_) if cancel_token.is_cancelled() => return Err(AudioError::Cancelled),
+                    Err(AudioError::StreamFormatChanged { fresh, .. })
+                        if !format_changed_retried =>
+                    {
+                        format_changed_retried = true;
+                        hint = DecodeHint {
+                            extension: None,
+                            mime_type: fresh.mime_type.clone(),
+                        };
+                        resolved = *fresh;
+                    }
+                    Err(err) => return Err(err),
+                }
             };
             let reopen_info = ReopenableSource {
                 track_id: stream_track_id.clone(),
@@ -1093,6 +1124,13 @@ impl EngineWorker {
                 self.maybe_emit_tick(true);
             }
             EngineCommand::Seek { position_ms } => {
+                let Some(track) = self.primary.as_ref() else {
+                    return;
+                };
+                if !track.decoder.is_seekable() {
+                    debug!(position_ms, "ignoring seek on non-seekable audio stream");
+                    return;
+                }
                 self.secondary = None;
                 self.crossfade = None;
                 {
@@ -1239,7 +1277,7 @@ impl EngineWorker {
         }
         let mut decoder = match SymphoniaDecoder::open(media_source, &hint) {
             Ok(d) => d,
-            Err(AudioError::Cancelled) => {
+            Err(err) if matches!(err, AudioError::Cancelled) || cancel_token.is_cancelled() => {
                 debug!("decoder reopen cancelled");
                 return;
             }
@@ -2311,6 +2349,203 @@ mod tests {
 
         let pos = worker.audible_position_ms();
         assert_eq!(pos, landed - 300);
+        Ok(())
+    }
+
+    #[test]
+    fn seek_on_non_seekable_stream_keeps_playback_running() -> AudioResult<()> {
+        struct NonSeekableWavSource {
+            inner: std::io::Cursor<Vec<u8>>,
+        }
+
+        impl std::io::Read for NonSeekableWavSource {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.inner.read(buf)
+            }
+        }
+
+        impl std::io::Seek for NonSeekableWavSource {
+            fn seek(&mut self, _pos: std::io::SeekFrom) -> std::io::Result<u64> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "seek unsupported",
+                ))
+            }
+        }
+
+        impl MediaSource for NonSeekableWavSource {
+            fn is_seekable(&self) -> bool {
+                false
+            }
+
+            fn byte_len(&self) -> Option<u64> {
+                Some(self.inner.get_ref().len() as u64)
+            }
+        }
+
+        let (bus, _cmd_rx) = EventBus::new();
+        let (_cmd_tx, cmd_rx) = flume::unbounded();
+        let rt = test_runtime()?;
+        let format = OutputFormat {
+            sample_rate: 48_000,
+            channels: 2,
+            device_channels: 2,
+        };
+        let (dsp, _dsp_tx, _analyzer) = DspPipeline::new(48_000, 2, 16);
+        let telemetry = Arc::new(SharedTelemetry::new(format));
+        let cancel_tokens = Arc::new(Mutex::new(CancelTokens::new()));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let tok = StreamCancelToken::new(1, shutdown);
+
+        let wav = build_sine_wav(48_000, 48_000, 440.0);
+        let source = NonSeekableWavSource {
+            inner: std::io::Cursor::new(wav),
+        };
+        let dec = SymphoniaDecoder::open(Box::new(source), &DecodeHint::from_extension("wav"))?;
+        assert!(!dec.is_seekable());
+
+        let mut worker = EngineWorker::new(
+            Box::new(NullAudioSink::new(48_000, 2)),
+            dsp,
+            cmd_rx,
+            bus,
+            Arc::clone(&telemetry),
+            cancel_tokens,
+            test_client()?,
+            rt.handle().clone(),
+            AudioEngineConfig::default(),
+        );
+        worker.status = PlaybackStatus::Playing;
+        telemetry.set_state(PlaybackStatus::Playing, 0, 1_000);
+        worker.sink.set_playing(true);
+        worker.primary = Some(ActiveTrack::new(
+            Some(TrackId::new("non-seekable")),
+            dec,
+            None,
+            tok,
+            None,
+            0,
+            Some(1_000),
+        ));
+
+        worker.handle_command(EngineCommand::Seek { position_ms: 500 });
+
+        assert_eq!(worker.status, PlaybackStatus::Playing);
+        assert!(worker.primary.is_some());
+        assert_eq!(
+            decode_status(telemetry.status.load(Ordering::Acquire)),
+            PlaybackStatus::Playing
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn open_track_blocking_recovers_from_stream_format_changed_on_initial_open() -> AudioResult<()> {
+        let wav = build_sine_wav(48_000, 24_000, 440.0);
+        let wav_srv = wav.clone();
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        listener.set_nonblocking(true)?;
+
+        let srv = thread::spawn(move || {
+            while !stop_srv.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut conn, _)) => {
+                        let mut req = [0u8; 2048];
+                        let _ = conn.read(&mut req);
+                        let text = String::from_utf8_lossy(&req);
+                        let first_line = text.lines().next().unwrap_or("");
+                        if first_line.contains("/expired.webm") {
+                            let resp = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                            let _ = conn.write_all(resp.as_bytes());
+                            continue;
+                        }
+                        let mut range_start = 0usize;
+                        let mut range_end = wav_srv.len().saturating_sub(1);
+                        for line in text.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("range")
+                                && let Some(b) = v.trim().strip_prefix("bytes=")
+                                && let Some((s, e)) = b.split_once('-')
+                                && let (Ok(sv), Ok(ev)) = (s.parse::<usize>(), e.parse::<usize>())
+                            {
+                                range_start = sv;
+                                range_end = ev.min(wav_srv.len().saturating_sub(1));
+                            }
+                        }
+                        let slice = &wav_srv[range_start..=range_end];
+                        let total = wav_srv.len();
+                        let header = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Type: audio/wav\r\nContent-Range: bytes {range_start}-{range_end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            slice.len()
+                        );
+                        let _ = conn.write_all(header.as_bytes());
+                        let _ = conn.write_all(slice);
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        struct FreshWavResolver {
+            fresh_url: String,
+            fresh_len: u64,
+        }
+
+        impl StreamUrlResolver for FreshWavResolver {
+            fn resolve_stream_url<'a>(&'a self, _track_id: &'a TrackId) -> ResolveUrlFuture<'a> {
+                let url = self.fresh_url.clone();
+                let len = self.fresh_len;
+                Box::pin(async move {
+                    Ok(ResolvedStreamUrl {
+                        url,
+                        content_length: Some(len),
+                        mime_type: Some("audio/wav".to_owned()),
+                        sabr: None,
+                    })
+                })
+            }
+        }
+
+        let rt = test_runtime()?;
+        let client = test_client()?;
+        let cancel = StreamCancelToken::new(7, Arc::new(AtomicBool::new(false)));
+        let resolver: Arc<dyn StreamUrlResolver> = Arc::new(FreshWavResolver {
+            fresh_url: format!("http://{addr}/fresh.wav"),
+            fresh_len: wav.len() as u64,
+        });
+        let source = AudioSource::HttpStream {
+            track_id: TrackId::new("fmt-change-open"),
+            resolved: ResolvedStreamUrl {
+                url: format!("http://{addr}/expired.webm"),
+                content_length: Some(wav.len() as u64),
+                mime_type: Some("audio/webm".to_owned()),
+                sabr: None,
+            },
+            hint: DecodeHint::from_mime_type("audio/webm"),
+            resolver: Some(resolver),
+        };
+
+        let track = open_track_blocking(
+            source,
+            Some(TrackId::new("fmt-change-open")),
+            Some(500),
+            cancel,
+            &client,
+            rt.handle(),
+            &StreamConfig::default(),
+        )?;
+
+        assert_eq!(track.decoder.info().sample_rate, 48_000);
+        assert_eq!(track.decoder.info().channels, 2);
+
+        stop.store(true, Ordering::Release);
+        let _ = srv.join();
         Ok(())
     }
 }

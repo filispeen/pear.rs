@@ -34,6 +34,8 @@ fn format_error_chain(err: &dyn std::error::Error) -> String {
 pub fn effective_stream_user_agent<'a>(url: &str, default_ua: &'a str) -> &'a str {
     if url.contains("c=ANDROID_VR") {
         "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
+    } else if url.contains("c=VISIONOS") {
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
     } else if url.contains("c=IOS") {
         "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
     } else if url.contains("c=ANDROID") {
