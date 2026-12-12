@@ -126,6 +126,7 @@ pub struct AppShell {
     pub library_tab: LibraryTab,
     pub search_input: Entity<InputState>,
     pub auth_cookie_input: Entity<InputState>,
+    pub auth_advanced_expanded: bool,
     pub focus_handle: FocusHandle,
     pub palette_open: bool,
     pub palette_input: Entity<InputState>,
@@ -401,6 +402,7 @@ impl AppShell {
             library_tab: LibraryTab::Playlists,
             search_input,
             auth_cookie_input,
+            auth_advanced_expanded: false,
             focus_handle,
             palette_open: false,
             palette_input,
@@ -745,6 +747,23 @@ impl AppShell {
         self.auth_cookie_input.update(cx, |state, cx| {
             state.set_value("", window, cx);
         });
+    }
+
+    pub fn start_browser_sign_in(&mut self) {
+        self.dispatch(AppCommand::StartBrowserSignIn);
+    }
+
+    pub fn cancel_browser_sign_in(&mut self) {
+        self.dispatch(AppCommand::CancelBrowserSignIn);
+    }
+
+    pub fn import_firefox_cookies(&mut self) {
+        self.dispatch(AppCommand::ImportFirefoxCookies { profile_path: None });
+    }
+
+    pub fn toggle_auth_advanced(&mut self, cx: &mut Context<Self>) {
+        self.auth_advanced_expanded = !self.auth_advanced_expanded;
+        cx.notify();
     }
 
     pub fn refresh_auth(&mut self) {
@@ -1878,9 +1897,40 @@ mod tests {
                     state.set_value(".youtube.com\tTRUE\t/\tTRUE\t0\tSAPISID\txyz", window, cx);
                 });
                 s.submit_cookies_txt(window, cx);
+                assert!(!s.auth_advanced_expanded);
+                s.toggle_auth_advanced(cx);
+                assert!(s.auth_advanced_expanded);
+
+                s.start_browser_sign_in();
+                s.cancel_browser_sign_in();
+                s.import_firefox_cookies();
                 s.refresh_auth();
                 s.sign_out();
             });
+        });
+
+        h.bus.publish_event(AppEvent::AuthStateChanged(
+            pear_core::AuthState::SigningIn {
+                browser_name: "Microsoft Edge".to_owned(),
+            },
+        ));
+        h.visual_cx.run_until_parked();
+        h.visual_cx.update(|_window, cx| {
+            assert_eq!(
+                h.shell.read(cx).library_store.read(cx).auth_state,
+                pear_core::AuthState::SigningIn {
+                    browser_name: "Microsoft Edge".to_owned()
+                }
+            );
+        });
+
+        h.bus.publish_event(AppEvent::AuthStateChanged(pear_core::AuthState::Expired));
+        h.visual_cx.run_until_parked();
+        h.visual_cx.update(|_window, cx| {
+            assert_eq!(
+                h.shell.read(cx).library_store.read(cx).auth_state,
+                pear_core::AuthState::Expired
+            );
         });
 
         let mut cmds = Vec::new();
@@ -1889,6 +1939,9 @@ mod tests {
         }
         assert!(cmds.iter().any(|c| matches!(c, AppCommand::SaveCookieHeader(v) if v == "SAPISID=abc; SID=def")));
         assert!(cmds.iter().any(|c| matches!(c, AppCommand::ImportCookiesTxt(_))));
+        assert!(cmds.iter().any(|c| matches!(c, AppCommand::StartBrowserSignIn)));
+        assert!(cmds.iter().any(|c| matches!(c, AppCommand::CancelBrowserSignIn)));
+        assert!(cmds.iter().any(|c| matches!(c, AppCommand::ImportFirefoxCookies { profile_path: None })));
         assert!(cmds.iter().any(|c| matches!(c, AppCommand::RefreshAuth)));
         assert!(cmds.iter().any(|c| matches!(c, AppCommand::SignOut)));
     }

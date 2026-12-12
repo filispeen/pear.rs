@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use flume::{Receiver, Sender, TrySendError};
@@ -77,6 +78,11 @@ pub enum AppCommand {
     RequestDownload(Track),
     SaveCookieHeader(String),
     ImportCookiesTxt(String),
+    StartBrowserSignIn,
+    CancelBrowserSignIn,
+    ImportFirefoxCookies {
+        profile_path: Option<PathBuf>,
+    },
     SignOut,
     RefreshAuth,
     SyncLibrary,
@@ -114,6 +120,12 @@ impl std::fmt::Debug for AppCommand {
         match self {
             Self::SaveCookieHeader(_) => f.write_str("SaveCookieHeader(<redacted>)"),
             Self::ImportCookiesTxt(_) => f.write_str("ImportCookiesTxt(<redacted>)"),
+            Self::StartBrowserSignIn => f.write_str("StartBrowserSignIn"),
+            Self::CancelBrowserSignIn => f.write_str("CancelBrowserSignIn"),
+            Self::ImportFirefoxCookies { profile_path } => f
+                .debug_struct("ImportFirefoxCookies")
+                .field("profile_path", profile_path)
+                .finish(),
             Self::SavePluginSecret { plugin_id, key, .. } => f
                 .debug_struct("SavePluginSecret")
                 .field("plugin_id", plugin_id)

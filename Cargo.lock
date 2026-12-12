@@ -6727,6 +6727,7 @@ dependencies = [
  "pear-core",
  "pear-storage",
  "reqwest 0.12.28",
+ "rusqlite",
  "rustypipe",
  "serde",
  "serde_json",

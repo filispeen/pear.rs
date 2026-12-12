@@ -1,4 +1,4 @@
-use gpui_kit::component::button::Button;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::{ActiveTheme as _, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
@@ -33,8 +33,14 @@ pub fn render_settings(shell: &AppShell, cx: &mut Context<AppShell>) -> impl Int
     let schema_ver = shell.config.schema_version;
     let auth_state = shell.library_store.read(cx).auth_state.clone();
     let is_signed_in = auth_state.is_signed_in();
+    let is_signing_in = auth_state.is_signing_in();
+    let is_expired = auth_state.is_expired();
+    let auth_advanced_expanded = shell.auth_advanced_expanded;
     let auth_status_label = match &auth_state {
         AuthState::SignedOut => "Signed out (guest mode)".to_owned(),
+        AuthState::SigningIn { browser_name } => {
+            format!("Waiting for sign-in in {browser_name}...")
+        }
         AuthState::SignedIn(Some(profile)) => {
             let mut parts = vec![profile.name.clone()];
             if let Some(handle) = &profile.handle {
@@ -45,6 +51,7 @@ pub fn render_settings(shell: &AppShell, cx: &mut Context<AppShell>) -> impl Int
             format!("Signed in as {}", parts.join(" • "))
         }
         AuthState::SignedIn(None) => "Signed in (profile unavailable)".to_owned(),
+        AuthState::Expired => "Session expired - reconnect to restore library sync".to_owned(),
     };
     let botguard_label = match &shell.botguard_status {
         BotguardStatus::Checking => "Checking...".to_owned(),
@@ -119,7 +126,7 @@ pub fn render_settings(shell: &AppShell, cx: &mut Context<AppShell>) -> impl Int
                                             this.refresh_auth();
                                         })),
                                 )
-                                .when(is_signed_in, |el| {
+                                .when(is_signed_in || is_expired, |el| {
                                     el.child(
                                         Button::new("auth-sign-out")
                                             .outline()
@@ -133,38 +140,116 @@ pub fn render_settings(shell: &AppShell, cx: &mut Context<AppShell>) -> impl Int
                         ),
                 )
                 .child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child("Paste a Cookie header (containing SAPISID / __Secure-3PAPISID) or Netscape cookies.txt content / file path. Stored in system keyring."),
-                )
-                .child(
-                    Input::new(&shell.auth_cookie_input)
-                        .small()
-                        .mask_toggle(),
-                )
-                .child(
                     h_flex()
                         .gap_2()
-                        .child(
-                            Button::new("auth-save-cookie-header")
-                                .outline()
-                                .small()
-                                .label("Save Cookie Header")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.submit_cookie_header(window, cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("auth-import-cookies-txt")
-                                .outline()
-                                .small()
-                                .label("Import cookies.txt")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.submit_cookies_txt(window, cx);
-                                })),
-                        ),
-                ),
+                        .flex_wrap()
+                        .when(is_signing_in, |el| {
+                            el.child(
+                                Button::new("auth-cancel-browser-signin")
+                                    .outline()
+                                    .small()
+                                    .label("Cancel")
+                                    .on_click(cx.listener(|this, _, _, _| {
+                                        this.cancel_browser_sign_in();
+                                    })),
+                            )
+                        })
+                        .when(!is_signing_in && is_expired, |el| {
+                            el.child(
+                                Button::new("auth-reconnect-browser")
+                                    .primary()
+                                    .small()
+                                    .label("Reconnect")
+                                    .on_click(cx.listener(|this, _, _, _| {
+                                        this.start_browser_sign_in();
+                                    })),
+                            )
+                            .child(
+                                Button::new("auth-import-firefox")
+                                    .outline()
+                                    .small()
+                                    .label("Import from Firefox")
+                                    .on_click(cx.listener(|this, _, _, _| {
+                                        this.import_firefox_cookies();
+                                    })),
+                            )
+                        })
+                        .when(!is_signing_in && !is_expired, |el| {
+                            el.child(
+                                Button::new("auth-browser-signin")
+                                    .primary()
+                                    .small()
+                                    .label("Sign in with Google")
+                                    .on_click(cx.listener(|this, _, _, _| {
+                                        this.start_browser_sign_in();
+                                    })),
+                            )
+                            .child(
+                                Button::new("auth-import-firefox")
+                                    .outline()
+                                    .small()
+                                    .label("Import from Firefox")
+                                    .on_click(cx.listener(|this, _, _, _| {
+                                        this.import_firefox_cookies();
+                                    })),
+                            )
+                        }),
+                )
+                .child(
+                    h_flex().child(
+                        Button::new("auth-toggle-advanced")
+                            .ghost()
+                            .xsmall()
+                            .label(if auth_advanced_expanded {
+                                "Hide Advanced / Manual cookie sign-in"
+                            } else {
+                                "Advanced / Manual cookie sign-in"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_auth_advanced(cx);
+                            })),
+                    ),
+                )
+                .when(auth_advanced_expanded, |el| {
+                    el.child(
+                        v_flex()
+                            .gap_2()
+                            .pt_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("Paste a Cookie header (containing SAPISID / __Secure-3PAPISID) or Netscape cookies.txt content / file path. Stored in system keyring."),
+                            )
+                            .child(
+                                Input::new(&shell.auth_cookie_input)
+                                    .small()
+                                    .mask_toggle(),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .child(
+                                        Button::new("auth-save-cookie-header")
+                                            .outline()
+                                            .small()
+                                            .label("Save Cookie Header")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.submit_cookie_header(window, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("auth-import-cookies-txt")
+                                            .outline()
+                                            .small()
+                                            .label("Import cookies.txt")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.submit_cookies_txt(window, cx);
+                                            })),
+                                    ),
+                            ),
+                    )
+                }),
         )
         // Appearance section
         .child(

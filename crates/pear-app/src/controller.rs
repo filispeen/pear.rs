@@ -1,5 +1,7 @@
 use std::collections::HashMap;
-use std::path::Path;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -19,9 +21,11 @@ use pear_plugins::{
 };
 use pear_storage::{AppPaths, ConfigStore, CoverCache, SecretVault, StorageDb};
 use pear_ytm::{
-    AuthStatus, InnerTubeActionsClient, LibrarySnapshot, PlaylistPrivacy, ResolvedAudioStream,
-    RustyPipeYtmProvider, YtmActions, YtmAuthManager, YtmError, YtmProvider, YtmStreamUrlResolver,
-    resolve_botguard_bin_path,
+    AuthStatus, BrowserAuthError, BrowserAuthOutcome, ChromiumBrowser, FirefoxCookiesError,
+    FirefoxImportOutcome, InnerTubeActionsClient, LibrarySnapshot, PlaylistPrivacy,
+    ResolvedAudioStream, RustyPipeYtmProvider, YtmActions, YtmAuthManager, YtmError, YtmProvider,
+    YtmStreamUrlResolver, discover_chromium_browsers, import_firefox_cookies,
+    resolve_botguard_bin_path, sign_in_with_browser,
 };
 use reqwest::Client;
 use tokio::runtime::Handle;
@@ -31,12 +35,58 @@ const COVER_CACHE_MAX_BYTES: u64 = 128 * 1024 * 1024;
 const COVER_CACHE_MAX_DIMENSION: u32 = 512;
 const INITIAL_FEED_TRACK_LIMIT: usize = 25;
 
+/// Boxed future returned by [`ExternalAuthDriver::start_browser_sign_in`].
+pub type BrowserSignInFuture =
+    Pin<Box<dyn Future<Output = Result<BrowserAuthOutcome, BrowserAuthError>> + Send>>;
+
+/// Abstraction over Chromium CDP sign-in and Firefox-family cookie import so
+/// controller logic can be tested deterministically without launching real browsers.
+pub trait ExternalAuthDriver: Send + Sync {
+    fn discover_chromium_browser(&self) -> Option<ChromiumBrowser>;
+
+    fn start_browser_sign_in(
+        &self,
+        browser: ChromiumBrowser,
+        cancel_rx: tokio::sync::watch::Receiver<bool>,
+    ) -> BrowserSignInFuture;
+
+    fn import_firefox_cookies(
+        &self,
+        profile_path: Option<PathBuf>,
+    ) -> Result<FirefoxImportOutcome, FirefoxCookiesError>;
+}
+
+/// Default production driver delegating to `pear_ytm::browser_auth` and `pear_ytm::firefox_cookies`.
+pub struct SystemExternalAuthDriver;
+
+impl ExternalAuthDriver for SystemExternalAuthDriver {
+    fn discover_chromium_browser(&self) -> Option<ChromiumBrowser> {
+        discover_chromium_browsers().into_iter().next()
+    }
+
+    fn start_browser_sign_in(
+        &self,
+        browser: ChromiumBrowser,
+        cancel_rx: tokio::sync::watch::Receiver<bool>,
+    ) -> BrowserSignInFuture {
+        Box::pin(async move { sign_in_with_browser(&browser, cancel_rx).await })
+    }
+
+    fn import_firefox_cookies(
+        &self,
+        profile_path: Option<PathBuf>,
+    ) -> Result<FirefoxImportOutcome, FirefoxCookiesError> {
+        import_firefox_cookies(profile_path.as_deref())
+    }
+}
+
 /// Runtime dependencies injected into [`spawn_app_controller`].
 pub struct ControllerDeps {
     pub provider: Arc<dyn YtmProvider>,
     pub rustypipe_provider: Option<Arc<RustyPipeYtmProvider>>,
     pub auth: YtmAuthManager,
     pub ytm_actions: Arc<dyn YtmActions>,
+    pub external_auth: Arc<dyn ExternalAuthDriver>,
     pub db: StorageDb,
     pub config_store: ConfigStore,
     pub cover_cache: CoverCache,
@@ -197,6 +247,7 @@ pub fn bootstrap_production(bus: &EventBus, handle: &Handle) -> anyhow::Result<A
             rustypipe_provider: Some(provider_impl),
             auth,
             ytm_actions,
+            external_auth: Arc::new(SystemExternalAuthDriver),
             db,
             config_store,
             cover_cache,
@@ -312,6 +363,14 @@ enum InternalMessage {
         state: Option<AuthState>,
         toast: Option<(ToastLevel, String)>,
     },
+    BrowserSignInStarted {
+        generation: u64,
+        browser_name: String,
+    },
+    BrowserSignInCompleted {
+        generation: u64,
+        result: Result<BrowserAuthOutcome, BrowserAuthError>,
+    },
     LibrarySynced {
         generation: u64,
         notify_toast: bool,
@@ -329,7 +388,21 @@ enum AuthOp {
     Refresh,
     SaveCookieHeader(String),
     ImportCookiesTxt(String),
+    SaveBrowserCookies {
+        cookie_header: String,
+        browser_name: String,
+    },
+    ImportFirefoxCookies {
+        profile_path: Option<PathBuf>,
+    },
     SignOut,
+}
+
+struct ActiveBrowserAuth {
+    generation: u64,
+    cancel_tx: tokio::sync::watch::Sender<bool>,
+    join_handle: tokio::task::JoinHandle<()>,
+    fallback_state: AuthState,
 }
 
 enum SecretOp {
@@ -396,6 +469,9 @@ struct AppController {
     plugin_manager: PluginManager,
     plugin_ctx: PluginContext,
     auth_state: AuthState,
+    auth_fallback_state: AuthState,
+    auth_generation: u64,
+    active_browser_auth: Option<ActiveBrowserAuth>,
     auth_tx: Option<flume::Sender<AuthOp>>,
     auth_handle: Option<tokio::task::JoinHandle<()>>,
 }
@@ -523,6 +599,7 @@ impl AppController {
         let auth_worker_mgr = deps.auth.clone();
         let auth_worker_rp = deps.rustypipe_provider.clone();
         let auth_worker_actions = Arc::clone(&deps.ytm_actions);
+        let auth_worker_external = Arc::clone(&deps.external_auth);
         let auth_worker_internal_tx = internal_tx.clone();
         let auth_handle = handle.spawn(async move {
             while let Ok(op) = auth_rx.recv_async().await {
@@ -531,6 +608,7 @@ impl AppController {
                     &auth_worker_mgr,
                     auth_worker_rp.as_ref(),
                     &auth_worker_actions,
+                    &auth_worker_external,
                     &auth_worker_internal_tx,
                 )
                 .await;
@@ -573,6 +651,9 @@ impl AppController {
             plugin_manager,
             plugin_ctx,
             auth_state: AuthState::SignedOut,
+            auth_fallback_state: AuthState::SignedOut,
+            auth_generation: 0,
+            active_browser_auth: None,
             auth_tx: Some(auth_tx),
             auth_handle: Some(auth_handle),
         }
@@ -668,6 +749,102 @@ impl AppController {
         }
     }
 
+    fn start_browser_sign_in(&mut self) {
+        if self.active_browser_auth.is_some() {
+            debug!("ignoring duplicate StartBrowserSignIn while sign-in is already active");
+            return;
+        }
+        self.auth_generation = self.auth_generation.wrapping_add(1);
+        let generation = self.auth_generation;
+        let fallback_state = Self::restore_fallback_state(self.auth_state.clone());
+        self.auth_fallback_state = fallback_state.clone();
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+
+        let initial_state = AuthState::SigningIn {
+            browser_name: "browser".to_owned(),
+        };
+        self.auth_state = initial_state.clone();
+        self.bus
+            .publish_event(AppEvent::AuthStateChanged(initial_state));
+
+        let driver = Arc::clone(&self.deps.external_auth);
+        let internal_tx = self.internal_tx.clone();
+        let join_handle = self.handle.spawn(async move {
+            let discover_driver = Arc::clone(&driver);
+            let discovered =
+                tokio::task::spawn_blocking(move || discover_driver.discover_chromium_browser())
+                    .await;
+            let browser = match discovered {
+                Ok(Some(browser)) => browser,
+                Ok(None) => {
+                    let _ = internal_tx.send(InternalMessage::BrowserSignInCompleted {
+                        generation,
+                        result: Err(BrowserAuthError::NoBrowserFound),
+                    });
+                    return;
+                }
+                Err(err) => {
+                    let _ = internal_tx.send(InternalMessage::BrowserSignInCompleted {
+                        generation,
+                        result: Err(BrowserAuthError::LaunchFailed(format!(
+                            "browser discovery task failed: {err}"
+                        ))),
+                    });
+                    return;
+                }
+            };
+
+            if *cancel_rx.borrow() {
+                let _ = internal_tx.send(InternalMessage::BrowserSignInCompleted {
+                    generation,
+                    result: Err(BrowserAuthError::Cancelled),
+                });
+                return;
+            }
+
+            let _ = internal_tx.send(InternalMessage::BrowserSignInStarted {
+                generation,
+                browser_name: browser.name.clone(),
+            });
+
+            let result = driver.start_browser_sign_in(browser, cancel_rx).await;
+            let _ = internal_tx.send(InternalMessage::BrowserSignInCompleted { generation, result });
+        });
+
+        self.active_browser_auth = Some(ActiveBrowserAuth {
+            generation,
+            cancel_tx,
+            join_handle,
+            fallback_state,
+        });
+    }
+
+    fn restore_fallback_state(fallback: AuthState) -> AuthState {
+        if fallback.is_signed_in() || fallback.is_expired() {
+            fallback
+        } else {
+            AuthState::SignedOut
+        }
+    }
+
+    fn cancel_active_browser_sign_in(&mut self, publish_state: bool) {
+        self.auth_generation = self.auth_generation.wrapping_add(1);
+        if let Some(active) = self.active_browser_auth.take() {
+            debug!(
+                generation = active.generation,
+                "cancelling active browser sign-in session"
+            );
+            let _ = active.cancel_tx.send(true);
+            self.auth_fallback_state = Self::restore_fallback_state(active.fallback_state);
+            if publish_state {
+                let next_state = self.auth_fallback_state.clone();
+                self.auth_state = next_state.clone();
+                self.bus
+                    .publish_event(AppEvent::AuthStateChanged(next_state));
+            }
+        }
+    }
+
     fn spawn_library_sync(&mut self, notify_toast: bool) {
         self.library_sync_gen = self.library_sync_gen.wrapping_add(1);
         let generation = self.library_sync_gen;
@@ -715,16 +892,16 @@ impl AppController {
                     });
                 }
                 Err(YtmError::AuthRequired) => {
-                    if notify_toast {
-                        let _ = internal_tx.send(InternalMessage::LibraryMutationDone {
-                            changed: false,
-                            refresh_remote: false,
-                            toast: Some((
-                                ToastLevel::Warning,
-                                "YouTube Music session expired — please sign in again".to_owned(),
-                            )),
-                        });
-                    }
+                    let toast = notify_toast.then(|| {
+                        (
+                            ToastLevel::Warning,
+                            "YouTube Music session expired - please reconnect".to_owned(),
+                        )
+                    });
+                    let _ = internal_tx.send(InternalMessage::AuthStateResolved {
+                        state: Some(AuthState::Expired),
+                        toast,
+                    });
                 }
                 Err(err) => {
                     if notify_toast {
@@ -1797,12 +1974,25 @@ impl AppController {
                     .publish_event(AppEvent::DownloadTrackRequested(track));
             }
             AppCommand::SaveCookieHeader(raw) => {
+                self.cancel_active_browser_sign_in(false);
                 self.enqueue_auth_op(AuthOp::SaveCookieHeader(raw));
             }
             AppCommand::ImportCookiesTxt(raw) => {
+                self.cancel_active_browser_sign_in(false);
                 self.enqueue_auth_op(AuthOp::ImportCookiesTxt(raw));
             }
+            AppCommand::StartBrowserSignIn => {
+                self.start_browser_sign_in();
+            }
+            AppCommand::CancelBrowserSignIn => {
+                self.cancel_active_browser_sign_in(true);
+            }
+            AppCommand::ImportFirefoxCookies { profile_path } => {
+                self.cancel_active_browser_sign_in(false);
+                self.enqueue_auth_op(AuthOp::ImportFirefoxCookies { profile_path });
+            }
             AppCommand::SignOut => {
+                self.cancel_active_browser_sign_in(false);
                 self.enqueue_auth_op(AuthOp::SignOut);
             }
             AppCommand::RefreshAuth => {
@@ -2083,16 +2273,97 @@ impl AppController {
                 }
             },
             InternalMessage::AuthStateResolved { state, toast } => {
-                if let Some(next_state) = state {
-                    if !next_state.is_signed_in() {
-                        self.library_sync_gen = self.library_sync_gen.wrapping_add(1);
+                if self.active_browser_auth.is_none() {
+                    if let Some(next_state) = state {
+                        if !next_state.is_signed_in() {
+                            self.library_sync_gen = self.library_sync_gen.wrapping_add(1);
+                        }
+                        if !next_state.is_signing_in() {
+                            self.auth_fallback_state = next_state.clone();
+                        }
+                        self.auth_state = next_state.clone();
+                        self.bus
+                            .publish_event(AppEvent::AuthStateChanged(next_state));
+                    } else if self.auth_state.is_signing_in() {
+                        // A subsequent auth op or browser-cookie save failed after
+                        // active_browser_auth was cleared: restore pre-sign-in state
+                        // so the UI cannot remain wedged in SigningIn.
+                        let restored =
+                            Self::restore_fallback_state(self.auth_fallback_state.clone());
+                        self.auth_state = restored.clone();
+                        self.bus
+                            .publish_event(AppEvent::AuthStateChanged(restored));
                     }
-                    self.auth_state = next_state.clone();
-                    self.bus
-                        .publish_event(AppEvent::AuthStateChanged(next_state));
                 }
                 if let Some((level, message)) = toast {
                     self.bus.publish_event(AppEvent::Toast { level, message });
+                }
+            }
+            InternalMessage::BrowserSignInStarted {
+                generation,
+                browser_name,
+            } => {
+                if generation != self.auth_generation || self.active_browser_auth.is_none() {
+                    debug!(generation, "ignoring stale browser sign-in start event");
+                    return;
+                }
+                let next_state = AuthState::SigningIn { browser_name };
+                self.auth_state = next_state.clone();
+                self.bus
+                    .publish_event(AppEvent::AuthStateChanged(next_state));
+            }
+            InternalMessage::BrowserSignInCompleted { generation, result } => {
+                if generation != self.auth_generation {
+                    debug!(generation, "ignoring stale browser sign-in completion");
+                    return;
+                }
+                let fallback_state = self
+                    .active_browser_auth
+                    .take()
+                    .map_or(AuthState::SignedOut, |active| active.fallback_state);
+                let restored_state = Self::restore_fallback_state(fallback_state);
+                self.auth_fallback_state = restored_state.clone();
+                match result {
+                    Ok(outcome) => {
+                        self.enqueue_auth_op(AuthOp::SaveBrowserCookies {
+                            cookie_header: outcome.cookie_header,
+                            browser_name: outcome.browser_name,
+                        });
+                    }
+                    Err(BrowserAuthError::WindowClosed | BrowserAuthError::Cancelled) => {
+                        self.auth_state = restored_state.clone();
+                        self.bus
+                            .publish_event(AppEvent::AuthStateChanged(restored_state));
+                    }
+                    Err(BrowserAuthError::NoBrowserFound) => {
+                        self.auth_state = restored_state.clone();
+                        self.bus
+                            .publish_event(AppEvent::AuthStateChanged(restored_state));
+                        self.bus.publish_event(AppEvent::Toast {
+                            level: ToastLevel::Warning,
+                            message: "No supported Chromium browser found. Try Import from Firefox or manual cookie sign-in under Advanced."
+                                .to_owned(),
+                        });
+                    }
+                    Err(BrowserAuthError::Timeout) => {
+                        self.auth_state = restored_state.clone();
+                        self.bus
+                            .publish_event(AppEvent::AuthStateChanged(restored_state));
+                        self.bus.publish_event(AppEvent::Toast {
+                            level: ToastLevel::Warning,
+                            message: "Browser sign-in timed out. Please try again.".to_owned(),
+                        });
+                    }
+                    Err(err) => {
+                        warn!(%err, "browser sign-in failed");
+                        self.auth_state = restored_state.clone();
+                        self.bus
+                            .publish_event(AppEvent::AuthStateChanged(restored_state));
+                        self.bus.publish_event(AppEvent::Toast {
+                            level: ToastLevel::Error,
+                            message: format!("Browser sign-in failed: {err}"),
+                        });
+                    }
                 }
             }
             InternalMessage::LibrarySynced {
@@ -2419,12 +2690,17 @@ async fn run_auth_op(
     auth: &YtmAuthManager,
     rp: Option<&Arc<RustyPipeYtmProvider>>,
     actions: &Arc<dyn YtmActions>,
+    external_auth: &Arc<dyn ExternalAuthDriver>,
     internal_tx: &flume::Sender<InternalMessage>,
 ) {
     let is_initialize = matches!(op, AuthOp::Initialize);
     let is_mutation = matches!(
         op,
-        AuthOp::SaveCookieHeader(_) | AuthOp::ImportCookiesTxt(_) | AuthOp::SignOut
+        AuthOp::SaveCookieHeader(_)
+            | AuthOp::ImportCookiesTxt(_)
+            | AuthOp::SaveBrowserCookies { .. }
+            | AuthOp::ImportFirefoxCookies { .. }
+            | AuthOp::SignOut
     );
     let user_initiated = !is_initialize;
     type AuthOpOutcome = (Option<bool>, Option<(ToastLevel, String)>);
@@ -2465,6 +2741,68 @@ async fn run_auth_op(
                     Some((ToastLevel::Success, "Imported cookies.txt".to_owned())),
                 )
             })
+        }
+        AuthOp::SaveBrowserCookies {
+            cookie_header,
+            browser_name,
+        } => {
+            let auth_c = auth.clone();
+            tokio::task::spawn_blocking(move || auth_c.save_cookie_header(&cookie_header))
+                .await
+                .map_err(|err| format!("auth worker failed: {err}"))
+                .and_then(|res| res.map_err(|err| err.to_string()))
+                .map(|_| {
+                    (
+                        Some(true),
+                        Some((
+                            ToastLevel::Success,
+                            format!("Signed in to YouTube Music via {browser_name}"),
+                        )),
+                    )
+                })
+        }
+        AuthOp::ImportFirefoxCookies { profile_path } => {
+            enum FirefoxOpError {
+                Warning(String),
+                Error(String),
+            }
+
+            let driver = Arc::clone(external_auth);
+            let auth_c = auth.clone();
+            let import_res = tokio::task::spawn_blocking(move || {
+                let outcome = driver.import_firefox_cookies(profile_path).map_err(|err| {
+                    match err {
+                        FirefoxCookiesError::NoProfileFound | FirefoxCookiesError::NotSignedIn => {
+                            FirefoxOpError::Warning(err.to_string())
+                        }
+                        other => FirefoxOpError::Error(other.to_string()),
+                    }
+                })?;
+                auth_c
+                    .save_cookie_header(&outcome.cookie_header)
+                    .map_err(|err| FirefoxOpError::Error(err.to_string()))?;
+                Ok::<(String, String), FirefoxOpError>((outcome.browser, outcome.profile_name))
+            })
+            .await;
+
+            match import_res {
+                Ok(Ok((browser, profile_name))) => Ok((
+                    Some(true),
+                    Some((
+                        ToastLevel::Success,
+                        format!("Imported YouTube Music session from {browser} ({profile_name})"),
+                    )),
+                )),
+                Ok(Err(FirefoxOpError::Warning(msg))) => {
+                    let _ = internal_tx.send(InternalMessage::AuthStateResolved {
+                        state: None,
+                        toast: Some((ToastLevel::Warning, msg)),
+                    });
+                    return;
+                }
+                Ok(Err(FirefoxOpError::Error(msg))) => Err(msg),
+                Err(err) => Err(format!("auth worker failed: {err}")),
+            }
         }
         AuthOp::SignOut => {
             let auth_c = auth.clone();
@@ -2568,7 +2906,7 @@ async fn run_auth_op(
                         },
                     ));
                 }
-                AuthState::SignedIn(None)
+                AuthState::Expired
             }
             Err(err) => {
                 debug!(%err, "unable to fetch YouTube Music account profile");
@@ -2647,6 +2985,20 @@ pub fn spawn_app_controller(
                         drop(controller.secret_tx.take());
                         if let Some(h) = controller.secret_handle.take() {
                             let _ = h.await;
+                        }
+                        controller.auth_generation =
+                            controller.auth_generation.wrapping_add(1);
+                        if let Some(mut active) = controller.active_browser_auth.take() {
+                            let _ = active.cancel_tx.send(true);
+                            if tokio::time::timeout(
+                                Duration::from_millis(1500),
+                                &mut active.join_handle,
+                            )
+                            .await
+                            .is_err()
+                            {
+                                active.join_handle.abort();
+                            }
                         }
                         drop(controller.auth_tx.take());
                         if let Some(mut h) = controller.auth_handle.take()
@@ -2967,6 +3319,7 @@ mod tests {
             rustypipe_provider: None,
             auth,
             ytm_actions,
+            external_auth: Arc::new(SystemExternalAuthDriver),
             db: db.clone(),
             config_store: config_store.clone(),
             cover_cache,
@@ -4147,12 +4500,12 @@ mod tests {
         ))?;
         bus.send_command(AppCommand::SignOut)?;
         let final_state = tokio::time::timeout(Duration::from_secs(2), async {
-            let mut saw_signed_in = false;
+            let mut saw_expired = false;
             loop {
                 if let Ok(AppEvent::AuthStateChanged(state)) = events.recv_async().await {
-                    if state.is_signed_in() {
-                        saw_signed_in = true;
-                    } else if saw_signed_in {
+                    if state.is_expired() {
+                        saw_expired = true;
+                    } else if saw_expired {
                         break state;
                     }
                 }
@@ -4617,6 +4970,596 @@ mod tests {
         })
         .await?;
         assert_eq!(radio_ids, vec!["rad_1".to_owned(), "rad_2".to_owned()]);
+
+        let (done_tx, done_rx) = flume::bounded(1);
+        bus.send_command(AppCommand::Shutdown(done_tx))?;
+        let _ = tokio::time::timeout(Duration::from_secs(2), done_rx.recv_async()).await;
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    enum MockBrowserBehavior {
+        Immediate(Result<BrowserAuthOutcome, BrowserAuthError>),
+        WaitForGate {
+            gate: Arc<tokio::sync::Notify>,
+            started: Arc<tokio::sync::Notify>,
+            cancelled: Arc<std::sync::atomic::AtomicBool>,
+            outcome: Result<BrowserAuthOutcome, BrowserAuthError>,
+        },
+        IgnoreCancelThenSucceed {
+            gate: Arc<tokio::sync::Notify>,
+            started: Arc<tokio::sync::Notify>,
+            outcome: BrowserAuthOutcome,
+        },
+    }
+
+    struct MockExternalAuthDriver {
+        browser: Option<ChromiumBrowser>,
+        browser_calls: Arc<AtomicUsize>,
+        browser_behavior: Mutex<Option<MockBrowserBehavior>>,
+        firefox_result: Mutex<Option<Result<FirefoxImportOutcome, FirefoxCookiesError>>>,
+    }
+
+    impl MockExternalAuthDriver {
+        fn new(
+            browser: Option<ChromiumBrowser>,
+            behavior: MockBrowserBehavior,
+            firefox_result: Result<FirefoxImportOutcome, FirefoxCookiesError>,
+        ) -> Self {
+            Self {
+                browser,
+                browser_calls: Arc::new(AtomicUsize::new(0)),
+                browser_behavior: Mutex::new(Some(behavior)),
+                firefox_result: Mutex::new(Some(firefox_result)),
+            }
+        }
+    }
+
+    impl ExternalAuthDriver for MockExternalAuthDriver {
+        fn discover_chromium_browser(&self) -> Option<ChromiumBrowser> {
+            self.browser.clone()
+        }
+
+        fn start_browser_sign_in(
+            &self,
+            _browser: ChromiumBrowser,
+            mut cancel_rx: tokio::sync::watch::Receiver<bool>,
+        ) -> BrowserSignInFuture {
+            self.browser_calls.fetch_add(1, Ordering::SeqCst);
+            let behavior = self
+                .browser_behavior
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            Box::pin(async move {
+                match behavior {
+                    Some(MockBrowserBehavior::Immediate(res)) => res,
+                    Some(MockBrowserBehavior::WaitForGate {
+                        gate,
+                        started,
+                        cancelled,
+                        outcome,
+                    }) => {
+                        started.notify_one();
+                        tokio::select! {
+                            () = gate.notified() => outcome,
+                            _ = cancel_rx.changed() => {
+                                cancelled.store(true, Ordering::SeqCst);
+                                Err(BrowserAuthError::Cancelled)
+                            }
+                        }
+                    }
+                    Some(MockBrowserBehavior::IgnoreCancelThenSucceed {
+                        gate,
+                        started,
+                        outcome,
+                    }) => {
+                        started.notify_one();
+                        gate.notified().await;
+                        Ok(outcome)
+                    }
+                    None => Err(BrowserAuthError::WindowClosed),
+                }
+            })
+        }
+
+        fn import_firefox_cookies(
+            &self,
+            _profile_path: Option<PathBuf>,
+        ) -> Result<FirefoxImportOutcome, FirefoxCookiesError> {
+            self.firefox_result
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+                .unwrap_or(Err(FirefoxCookiesError::NoProfileFound))
+        }
+    }
+
+    #[tokio::test]
+    async fn browser_sign_in_succeeds_and_deduplicates_concurrent_starts() -> anyhow::Result<()> {
+        let root = temp_test_dir("browser-signin-success");
+        let (bus, cmd_rx) = EventBus::new();
+        let events = bus.subscribe_events();
+        let handle = Handle::current();
+        let profile = pear_core::UserProfile {
+            name: "Grace Hopper".to_owned(),
+            handle: Some("@grace".to_owned()),
+            email: Some("grace@example.com".to_owned()),
+            avatar_url: None,
+        };
+        let actions: Arc<dyn YtmActions> =
+            Arc::new(MockYtmActions::new(MockLikeOutcome::Ok).with_profile(profile.clone()));
+        let db = StorageDb::open_in_memory()?;
+        let (mut deps, _db, _store) =
+            make_test_deps_with(&bus, &handle, &root, Vec::new(), None, actions, db)?;
+
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let started = Arc::new(tokio::sync::Notify::new());
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let driver = Arc::new(MockExternalAuthDriver::new(
+            Some(ChromiumBrowser {
+                name: "Microsoft Edge".to_owned(),
+                executable: PathBuf::from("msedge"),
+                is_windows_under_wsl: false,
+            }),
+            MockBrowserBehavior::WaitForGate {
+                gate: Arc::clone(&gate),
+                started: Arc::clone(&started),
+                cancelled: Arc::clone(&cancelled),
+                outcome: Ok(BrowserAuthOutcome {
+                    cookie_header: "SAPISID=edge_sapi; SID=edge_sid".to_owned(),
+                    browser_name: "Microsoft Edge".to_owned(),
+                }),
+            },
+            Err(FirefoxCookiesError::NoProfileFound),
+        ));
+        let browser_calls = Arc::clone(&driver.browser_calls);
+        deps.external_auth = driver;
+        let secrets = deps.secrets.clone();
+
+        spawn_app_controller(&handle, bus.clone(), cmd_rx, AppConfig::default(), deps);
+
+        // Drain initial SignedOut.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(AppEvent::AuthStateChanged(AuthState::SignedOut)) =
+                    events.recv_async().await
+                {
+                    break;
+                }
+            }
+        })
+        .await?;
+
+        // Send StartBrowserSignIn twice back-to-back; only one session should spawn.
+        bus.send_command(AppCommand::StartBrowserSignIn)?;
+        bus.send_command(AppCommand::StartBrowserSignIn)?;
+
+        tokio::time::timeout(Duration::from_secs(2), started.notified()).await?;
+
+        let signing_in = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(AppEvent::AuthStateChanged(AuthState::SigningIn { browser_name })) =
+                    events.recv_async().await
+                    && browser_name == "Microsoft Edge"
+                {
+                    break browser_name;
+                }
+            }
+        })
+        .await?;
+        assert_eq!(signing_in, "Microsoft Edge");
+        assert_eq!(browser_calls.load(Ordering::SeqCst), 1);
+
+        // Release browser completion gate -> SignedIn(Some(profile)).
+        gate.notify_one();
+        let final_state = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(AppEvent::AuthStateChanged(state @ AuthState::SignedIn(_))) =
+                    events.recv_async().await
+                {
+                    break state;
+                }
+            }
+        })
+        .await?;
+        assert_eq!(final_state, AuthState::SignedIn(Some(profile)));
+        assert!(secrets.get_ytm_cookies()?.is_some());
+        assert!(!cancelled.load(Ordering::SeqCst));
+
+        let (done_tx, done_rx) = flume::bounded(1);
+        bus.send_command(AppCommand::Shutdown(done_tx))?;
+        let _ = tokio::time::timeout(Duration::from_secs(2), done_rx.recv_async()).await;
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancel_browser_sign_in_and_sign_out_race_discard_stale_completion()
+    -> anyhow::Result<()> {
+        let root = temp_test_dir("browser-signin-cancel-race");
+        let (bus, cmd_rx) = EventBus::new();
+        let events = bus.subscribe_events();
+        let handle = Handle::current();
+        let actions: Arc<dyn YtmActions> =
+            Arc::new(MockYtmActions::new(MockLikeOutcome::Ok));
+        let db = StorageDb::open_in_memory()?;
+        let (mut deps, _db, _store) =
+            make_test_deps_with(&bus, &handle, &root, Vec::new(), None, actions, db)?;
+
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let started = Arc::new(tokio::sync::Notify::new());
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let driver = Arc::new(MockExternalAuthDriver::new(
+            Some(ChromiumBrowser {
+                name: "Google Chrome".to_owned(),
+                executable: PathBuf::from("chrome"),
+                is_windows_under_wsl: false,
+            }),
+            MockBrowserBehavior::WaitForGate {
+                gate: Arc::clone(&gate),
+                started: Arc::clone(&started),
+                cancelled: Arc::clone(&cancelled),
+                outcome: Ok(BrowserAuthOutcome {
+                    cookie_header: "SAPISID=stale_sapi; SID=stale_sid".to_owned(),
+                    browser_name: "Google Chrome".to_owned(),
+                }),
+            },
+            Err(FirefoxCookiesError::NoProfileFound),
+        ));
+        deps.external_auth = driver;
+        let secrets = deps.secrets.clone();
+
+        spawn_app_controller(&handle, bus.clone(), cmd_rx, AppConfig::default(), deps);
+
+        // Drain initial SignedOut.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(AppEvent::AuthStateChanged(AuthState::SignedOut)) =
+                    events.recv_async().await
+                {
+                    break;
+                }
+            }
+        })
+        .await?;
+
+        bus.send_command(AppCommand::StartBrowserSignIn)?;
+        tokio::time::timeout(Duration::from_secs(2), started.notified()).await?;
+
+        // Cancel immediately mid-wait.
+        bus.send_command(AppCommand::CancelBrowserSignIn)?;
+        let state_after_cancel = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(AppEvent::AuthStateChanged(AuthState::SignedOut)) =
+                    events.recv_async().await
+                {
+                    break AuthState::SignedOut;
+                }
+            }
+        })
+        .await?;
+        assert_eq!(state_after_cancel, AuthState::SignedOut);
+
+        // Wait briefly for cancel signal propagation to the mock driver.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(cancelled.load(Ordering::SeqCst));
+        assert!(secrets.get_ytm_cookies()?.is_none());
+
+        let (done_tx, done_rx) = flume::bounded(1);
+        bus.send_command(AppCommand::Shutdown(done_tx))?;
+        let _ = tokio::time::timeout(Duration::from_secs(2), done_rx.recv_async()).await;
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn browser_sign_in_no_browser_emits_warning_and_window_closed_is_silent()
+    -> anyhow::Result<()> {
+        let root = temp_test_dir("browser-signin-errors");
+        let (bus, cmd_rx) = EventBus::new();
+        let events = bus.subscribe_events();
+        let handle = Handle::current();
+        let actions: Arc<dyn YtmActions> = Arc::new(MockYtmActions::new(MockLikeOutcome::Ok));
+        let db = StorageDb::open_in_memory()?;
+        let (mut deps, _db, _store) =
+            make_test_deps_with(&bus, &handle, &root, Vec::new(), None, actions, db)?;
+
+        deps.external_auth = Arc::new(MockExternalAuthDriver::new(
+            None,
+            MockBrowserBehavior::Immediate(Err(BrowserAuthError::NoBrowserFound)),
+            Err(FirefoxCookiesError::NoProfileFound),
+        ));
+
+        spawn_app_controller(&handle, bus.clone(), cmd_rx, AppConfig::default(), deps);
+
+        // Drain initial SignedOut.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(AppEvent::AuthStateChanged(AuthState::SignedOut)) =
+                    events.recv_async().await
+                {
+                    break;
+                }
+            }
+        })
+        .await?;
+
+        bus.send_command(AppCommand::StartBrowserSignIn)?;
+        let warn_toast = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(AppEvent::Toast {
+                    level: ToastLevel::Warning,
+                    message,
+                }) = events.recv_async().await
+                {
+                    break message;
+                }
+            }
+        })
+        .await?;
+        assert!(warn_toast.contains("Chromium"));
+        assert!(warn_toast.contains("Firefox"));
+
+        let (done_tx, done_rx) = flume::bounded(1);
+        bus.send_command(AppCommand::Shutdown(done_tx))?;
+        let _ = tokio::time::timeout(Duration::from_secs(2), done_rx.recv_async()).await;
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn import_firefox_cookies_saves_session_and_fetches_profile() -> anyhow::Result<()> {
+        let root = temp_test_dir("firefox-import-ctrl");
+        let (bus, cmd_rx) = EventBus::new();
+        let events = bus.subscribe_events();
+        let handle = Handle::current();
+        let profile = pear_core::UserProfile {
+            name: "Linus".to_owned(),
+            handle: Some("@linus".to_owned()),
+            email: None,
+            avatar_url: None,
+        };
+        let actions: Arc<dyn YtmActions> =
+            Arc::new(MockYtmActions::new(MockLikeOutcome::Ok).with_profile(profile.clone()));
+        let db = StorageDb::open_in_memory()?;
+        let (mut deps, _db, _store) =
+            make_test_deps_with(&bus, &handle, &root, Vec::new(), None, actions, db)?;
+
+        deps.external_auth = Arc::new(MockExternalAuthDriver::new(
+            None,
+            MockBrowserBehavior::Immediate(Err(BrowserAuthError::NoBrowserFound)),
+            Ok(FirefoxImportOutcome {
+                profile_name: "default-release".to_owned(),
+                browser: "Zen".to_owned(),
+                cookie_header: "SAPISID=zen_sapi; SID=zen_sid".to_owned(),
+            }),
+        ));
+        let secrets = deps.secrets.clone();
+
+        spawn_app_controller(&handle, bus.clone(), cmd_rx, AppConfig::default(), deps);
+
+        // Drain initial SignedOut.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(AppEvent::AuthStateChanged(AuthState::SignedOut)) =
+                    events.recv_async().await
+                {
+                    break;
+                }
+            }
+        })
+        .await?;
+
+        bus.send_command(AppCommand::ImportFirefoxCookies { profile_path: None })?;
+        let signed_in = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(AppEvent::AuthStateChanged(state @ AuthState::SignedIn(_))) =
+                    events.recv_async().await
+                {
+                    break state;
+                }
+            }
+        })
+        .await?;
+        assert_eq!(signed_in, AuthState::SignedIn(Some(profile)));
+        assert!(secrets.get_ytm_cookies()?.is_some());
+
+        let (done_tx, done_rx) = flume::bounded(1);
+        bus.send_command(AppCommand::Shutdown(done_tx))?;
+        let _ = tokio::time::timeout(Duration::from_secs(2), done_rx.recv_async()).await;
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sign_out_discards_late_browser_completion_and_window_closed_is_silent()
+    -> anyhow::Result<()> {
+        let root = temp_test_dir("browser-signin-signout-and-closed");
+        let (bus, cmd_rx) = EventBus::new();
+        let events = bus.subscribe_events();
+        let handle = Handle::current();
+        let actions: Arc<dyn YtmActions> = Arc::new(MockYtmActions::new(MockLikeOutcome::Ok));
+        let db = StorageDb::open_in_memory()?;
+        let (mut deps, _db, _store) =
+            make_test_deps_with(&bus, &handle, &root, Vec::new(), None, actions, db)?;
+
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let started = Arc::new(tokio::sync::Notify::new());
+        deps.external_auth = Arc::new(MockExternalAuthDriver::new(
+            Some(ChromiumBrowser {
+                name: "Brave".to_owned(),
+                executable: PathBuf::from("brave"),
+                is_windows_under_wsl: false,
+            }),
+            MockBrowserBehavior::IgnoreCancelThenSucceed {
+                gate: Arc::clone(&gate),
+                started: Arc::clone(&started),
+                outcome: BrowserAuthOutcome {
+                    cookie_header: "SAPISID=late_sapi; SID=late_sid".to_owned(),
+                    browser_name: "Brave".to_owned(),
+                },
+            },
+            Err(FirefoxCookiesError::NotSignedIn),
+        ));
+        let secrets = deps.secrets.clone();
+
+        spawn_app_controller(&handle, bus.clone(), cmd_rx, AppConfig::default(), deps);
+
+        // Drain initial SignedOut.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(AppEvent::AuthStateChanged(AuthState::SignedOut)) =
+                    events.recv_async().await
+                {
+                    break;
+                }
+            }
+        })
+        .await?;
+
+        // 1. Start browser sign-in, then immediately SignOut, then let the stale task return Ok.
+        bus.send_command(AppCommand::StartBrowserSignIn)?;
+        tokio::time::timeout(Duration::from_secs(2), started.notified()).await?;
+        bus.send_command(AppCommand::SignOut)?;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(AppEvent::Toast {
+                    level: ToastLevel::Info,
+                    message,
+                }) = events.recv_async().await
+                    && message.contains("Signed out")
+                {
+                    break;
+                }
+            }
+        })
+        .await?;
+        gate.notify_one();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            secrets.get_ytm_cookies()?.is_none(),
+            "stale browser completion after SignOut must be discarded"
+        );
+
+        // 2. Second StartBrowserSignIn hits MockBrowserBehavior::None -> WindowClosed (silent).
+        while events.try_recv().is_ok() {}
+        bus.send_command(AppCommand::StartBrowserSignIn)?;
+        let mut saw_toast = false;
+        let mut returned_signed_out = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(300);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Ok(evt)) =
+                tokio::time::timeout(Duration::from_millis(50), events.recv_async()).await
+            {
+                match evt {
+                    AppEvent::Toast { .. } => saw_toast = true,
+                    AppEvent::AuthStateChanged(AuthState::SignedOut) => {
+                        returned_signed_out = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(returned_signed_out, "WindowClosed should return to SignedOut");
+        assert!(!saw_toast, "WindowClosed must not emit an error or warning toast");
+
+        let (done_tx, done_rx) = flume::bounded(1);
+        bus.send_command(AppCommand::Shutdown(done_tx))?;
+        let _ = tokio::time::timeout(Duration::from_secs(2), done_rx.recv_async()).await;
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failing_firefox_import_unwedges_signing_in_and_cancel_preserves_expired()
+    -> anyhow::Result<()> {
+        let root = temp_test_dir("browser-signin-unwedge-and-expired");
+        let (bus, cmd_rx) = EventBus::new();
+        let events = bus.subscribe_events();
+        let handle = Handle::current();
+        let actions: Arc<dyn YtmActions> =
+            Arc::new(MockYtmActions::new(MockLikeOutcome::AuthRequired));
+        let db = StorageDb::open_in_memory()?;
+        let (mut deps, _db, _store) =
+            make_test_deps_with(&bus, &handle, &root, Vec::new(), None, actions, db)?;
+
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let started = Arc::new(tokio::sync::Notify::new());
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        deps.external_auth = Arc::new(MockExternalAuthDriver::new(
+            Some(ChromiumBrowser {
+                name: "Microsoft Edge".to_owned(),
+                executable: PathBuf::from("msedge"),
+                is_windows_under_wsl: false,
+            }),
+            MockBrowserBehavior::WaitForGate {
+                gate: Arc::clone(&gate),
+                started: Arc::clone(&started),
+                cancelled: Arc::clone(&cancelled),
+                outcome: Err(BrowserAuthError::WindowClosed),
+            },
+            Err(FirefoxCookiesError::NotSignedIn),
+        ));
+
+        spawn_app_controller(&handle, bus.clone(), cmd_rx, AppConfig::default(), deps);
+
+        // Drain initial SignedOut.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(AppEvent::AuthStateChanged(AuthState::SignedOut)) =
+                    events.recv_async().await
+                {
+                    break;
+                }
+            }
+        })
+        .await?;
+
+        // 1. Save cookie with AuthRequired mock -> transitions to AuthState::Expired.
+        bus.send_command(AppCommand::SaveCookieHeader(
+            "SAPISID=exp_sapi; SID=exp_sid".to_owned(),
+        ))?;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(AppEvent::AuthStateChanged(AuthState::Expired)) =
+                    events.recv_async().await
+                {
+                    break;
+                }
+            }
+        })
+        .await?;
+
+        // 2. Click Reconnect (StartBrowserSignIn) from Expired, then trigger failing Firefox import.
+        // Controller must unwedge SigningIn and restore AuthState::Expired + emit Warning toast.
+        bus.send_command(AppCommand::StartBrowserSignIn)?;
+        tokio::time::timeout(Duration::from_secs(2), started.notified()).await?;
+        bus.send_command(AppCommand::ImportFirefoxCookies { profile_path: None })?;
+
+        let mut restored_expired = false;
+        let mut saw_ff_warning = false;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !(restored_expired && saw_ff_warning) {
+                if let Ok(evt) = events.recv_async().await {
+                    match evt {
+                        AppEvent::AuthStateChanged(AuthState::Expired) => {
+                            restored_expired = true;
+                        }
+                        AppEvent::Toast {
+                            level: ToastLevel::Warning,
+                            message,
+                        } if message.contains("SAPISID") => {
+                            saw_ff_warning = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        })
+        .await?;
+        assert!(restored_expired);
+        assert!(saw_ff_warning);
 
         let (done_tx, done_rx) = flume::bounded(1);
         bus.send_command(AppCommand::Shutdown(done_tx))?;
