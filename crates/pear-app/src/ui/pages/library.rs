@@ -9,8 +9,41 @@ use pear_core::{AppCommand, PlaylistSummary, Track};
 
 use crate::app::{AppShell, LibraryTab};
 use crate::router::Route;
-use crate::theme::ytm_palette;
+use crate::theme::{YTM_CONTENT_MAX_WIDTH_PX, ytm_palette};
 use crate::ui::track_list;
+
+/// Formats a Library playlist card subtitle using real author and track-count metadata.
+fn format_library_playlist_subtitle(
+    pl: &PlaylistSummary,
+    liked: bool,
+    liked_count: usize,
+) -> String {
+    if liked {
+        let count = if liked_count > 0 {
+            Some(liked_count)
+        } else {
+            pl.track_count
+        };
+        return match count {
+            Some(n) if n > 0 => format!("Auto playlist - {n} songs"),
+            _ => "Auto playlist".to_owned(),
+        };
+    }
+    match (&pl.author, pl.track_count) {
+        (Some(author), Some(n)) => {
+            let lower = author.name.to_ascii_lowercase();
+            if lower.contains("song") || lower.contains("track") {
+                author.name.clone()
+            } else {
+                format!("{} - {n} songs", author.name)
+            }
+        }
+        (Some(author), None) => author.name.clone(),
+        (None, Some(n)) => format!("{n} songs"),
+        (None, None) if pl.is_local => "Local playlist".to_owned(),
+        (None, None) => "YouTube Music".to_owned(),
+    }
+}
 
 fn is_liked_playlist(pl: &PlaylistSummary) -> bool {
     let id = pl.id.as_str();
@@ -57,7 +90,7 @@ pub fn render_library(shell: &AppShell, cx: &mut Context<AppShell>) -> impl Into
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .max_w(px(1280.0))
+                .max_w(px(YTM_CONTENT_MAX_WIDTH_PX))
                 .gap_6()
                 .child(
                     h_flex()
@@ -151,9 +184,13 @@ pub fn render_library(shell: &AppShell, cx: &mut Context<AppShell>) -> impl Into
 
 fn render_playlists_tab(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElement {
     let ytm = ytm_palette(cx.theme());
-    let (local_playlists, synced_playlists) = {
+    let (local_playlists, synced_playlists, liked_count) = {
         let lib = shell.library_store.read(cx);
-        (lib.local_playlists.clone(), lib.synced_playlists.clone())
+        (
+            lib.local_playlists.clone(),
+            lib.synced_playlists.clone(),
+            lib.liked_tracks.len(),
+        )
     };
     let synced_liked_cover = synced_playlists
         .iter()
@@ -196,11 +233,7 @@ fn render_playlists_tab(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElem
                 .and_then(|url| shell.player_store.read(cx).cover_path(url))
                 .map(std::path::Path::to_path_buf)
                 .or_else(|| if liked { synced_liked_cover.clone() } else { None });
-            let subtitle = match pl.track_count {
-                Some(n) => format!("{n} songs"),
-                None if pl.is_local => "Local playlist".to_owned(),
-                None => "YouTube Music".to_owned(),
-            };
+            let subtitle = format_library_playlist_subtitle(pl, liked, liked_count);
             if liked && cover.is_none() {
                 let route = Route::Playlist(pl.id.clone());
                 v_flex()
@@ -541,4 +574,51 @@ fn render_history_tab(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElemen
     .min_h_0()
     .w_full()
     .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pear_core::{ArtistRef, PlaylistId};
+
+    fn sample_pl(id: &str, title: &str) -> PlaylistSummary {
+        PlaylistSummary {
+            id: PlaylistId::from(id),
+            title: title.to_owned(),
+            author: None,
+            track_count: None,
+            thumbnails: Vec::new(),
+            is_local: false,
+        }
+    }
+
+    #[test]
+    fn deduplicate_playlists_merges_liked_and_unique_ids() {
+        let synced = vec![sample_pl("LM", "Liked Music"), sample_pl("PL1", "Mix")];
+        let local = vec![sample_pl("VLLM", "Liked Music"), sample_pl("PL1", "Mix Dup"), sample_pl("L1", "Local")];
+        let deduped = deduplicate_playlists(synced, local);
+        assert_eq!(deduped.len(), 3);
+        assert_eq!(deduped[0].id.as_str(), "LM");
+        assert_eq!(deduped[1].id.as_str(), "PL1");
+        assert_eq!(deduped[2].id.as_str(), "L1");
+    }
+
+    #[test]
+    fn library_playlist_subtitle_prefers_real_author_and_count() {
+        let mut pl = sample_pl("PL1", "TikTok Songs");
+        pl.author = Some(ArtistRef {
+            id: None,
+            name: "FILISPEEN - 182 tracks".to_owned(),
+        });
+        assert_eq!(
+            format_library_playlist_subtitle(&pl, false, 0),
+            "FILISPEEN - 182 tracks"
+        );
+
+        let liked = sample_pl("LM", "Liked Music");
+        assert_eq!(
+            format_library_playlist_subtitle(&liked, true, 204),
+            "Auto playlist - 204 songs"
+        );
+    }
 }

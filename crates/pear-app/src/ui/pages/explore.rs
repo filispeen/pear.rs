@@ -9,7 +9,7 @@ use pear_ytm::MoodCategory;
 
 use crate::app::AppShell;
 use crate::data::LoadState;
-use crate::theme::{YtmPalette, ytm_palette};
+use crate::theme::{YTM_CONTENT_MAX_WIDTH_PX, YtmPalette, ytm_palette};
 use crate::ui::track_list;
 
 /// Standard 24 YouTube Music moods & genres shown when live mood categories are not yet populated.
@@ -76,7 +76,7 @@ fn render_moods_and_genres_grid(
                 let stripe = mood_stripe_color(idx);
                 h_flex()
                     .id(("explore-default-mood", idx))
-                    .w(px(196.0))
+                    .flex_1().min_w_0()
                     .h(px(48.0))
                     .items_center()
                     .rounded_lg()
@@ -113,7 +113,7 @@ fn render_moods_and_genres_grid(
                 let stripe = mood_stripe_color(idx);
                 h_flex()
                     .id(("explore-mood", idx))
-                    .w(px(196.0))
+                    .flex_1().min_w_0()
                     .h(px(48.0))
                     .items_center()
                     .rounded_lg()
@@ -173,7 +173,23 @@ fn render_moods_and_genres_grid(
                     ))
                 }),
         )
-        .child(h_flex().flex_wrap().gap_3().children(mood_tiles))
+        .child({
+            let mut rows_col = v_flex().w_full().gap_3();
+            let mut iter = mood_tiles.into_iter();
+            loop {
+                let row_items: Vec<AnyElement> = iter.by_ref().take(6).collect();
+                if row_items.is_empty() {
+                    break;
+                }
+                let missing = 6usize.saturating_sub(row_items.len());
+                let mut row = h_flex().w_full().gap_3().children(row_items);
+                for _ in 0..missing {
+                    row = row.child(div().flex_1().min_w_0());
+                }
+                rows_col = rows_col.child(row);
+            }
+            rows_col
+        })
         .into_any_element()
 }
 
@@ -333,7 +349,7 @@ pub fn render_explore(shell: &AppShell, cx: &mut Context<AppShell>) -> impl Into
         .child(
             v_flex()
                 .w_full()
-                .max_w(px(1280.0))
+                .max_w(px(YTM_CONTENT_MAX_WIDTH_PX))
                 .gap_8()
                 // Full-width tall 108px YouTube Music 3-tile banner row: New releases | Charts | Moods & genres.
                 .child(

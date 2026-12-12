@@ -11,7 +11,7 @@ use pear_core::{AppCommand, SearchFilter, SearchResults};
 use crate::app::AppShell;
 use crate::data::LoadState;
 use crate::router::Route;
-use crate::theme::ytm_palette;
+use crate::theme::{YTM_CONTENT_MAX_WIDTH_PX, ytm_palette};
 use crate::ui::track_list;
 
 /// Search screen with YouTube Music style input, autocomplete suggestions panel,
@@ -39,7 +39,7 @@ pub fn render_search(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoE
         .child(
             v_flex()
                 .w_full()
-                .max_w(px(1280.0))
+                .max_w(px(YTM_CONTENT_MAX_WIDTH_PX))
                 .gap_6()
         .child(
             v_flex()

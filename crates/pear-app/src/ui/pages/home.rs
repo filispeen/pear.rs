@@ -10,7 +10,7 @@ use pear_core::AppCommand;
 use crate::app::AppShell;
 use crate::data::LoadState;
 use crate::router::Route;
-use crate::theme::ytm_palette;
+use crate::theme::{YTM_CONTENT_MAX_WIDTH_PX, ytm_palette};
 use crate::ui::track_list;
 
 /// Default YouTube Music Home mood chips shown before live Explore moods finish loading.
@@ -105,31 +105,29 @@ pub fn render_home(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoEle
         .items_center()
         .px_8()
         .py_6()
-        // Subtle YouTube Music ambient atmospheric wash behind the top of Home in dark mode.
+        // Smooth feathered atmospheric wash behind the top of Home in dark mode.
         .when(is_dark, |page| {
+            const BANDS: [f32; 10] = [
+                0.15, 0.13, 0.11, 0.09, 0.072, 0.055, 0.04, 0.026, 0.015, 0.006,
+            ];
             page.child(
-                div()
+                v_flex()
                     .absolute()
                     .top_0()
                     .left_0()
                     .right_0()
-                    .h(px(220.0))
-                    .bg(hsla(214.0 / 360.0, 0.42, 0.22, 0.14)),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .right_0()
-                    .h(px(120.0))
-                    .bg(hsla(210.0 / 360.0, 0.50, 0.26, 0.10)),
+                    .children(BANDS.into_iter().map(|alpha| {
+                        div()
+                            .w_full()
+                            .h(px(26.0))
+                            .bg(hsla(214.0 / 360.0, 0.44, 0.24, alpha))
+                    })),
             )
         })
         .child(
             v_flex()
                 .w_full()
-                .max_w(px(1280.0))
+                .max_w(px(YTM_CONTENT_MAX_WIDTH_PX))
                 .gap_8()
                 // Top row: translucent YTM mood filter chips + unobtrusive icon-only Refresh.
                 .child(

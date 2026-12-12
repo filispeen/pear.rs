@@ -83,14 +83,14 @@ pub fn render_ytm_chip(
     div()
         .id(id.into())
         .role(Role::Button)
-        .h(px(32.0))
+        .h(px(36.0))
         .px_3()
         .rounded_lg()
         .flex()
         .items_center()
         .justify_center()
         .flex_shrink_0()
-        .text_xs()
+        .text_sm()
         .font_weight(FontWeight::MEDIUM)
         .cursor_pointer()
         .bg(if active { ytm.pill_bg } else { ytm.chip_bg })
@@ -99,7 +99,11 @@ pub fn render_ytm_chip(
         } else {
             ytm.text_primary
         })
-        .when(!active, |el| el.hover(move |s| s.bg(ytm.chip_hover)))
+        .when(!active, |el| {
+            el.border_1()
+                .border_color(ytm.divider)
+                .hover(move |s| s.bg(ytm.chip_hover))
+        })
         .on_click(cx.listener(move |this, _, window, cx| {
             on_click(this, window, cx);
         }))
@@ -480,8 +484,19 @@ pub fn render_browse_section(
     let heading = section.title.clone();
     let subtitle = section.subtitle.clone();
 
+    let shelf_key = format!("{}:{section_idx}", section.title);
+    let page_size = if all_tracks { 12usize } else { 6usize };
+    let step_size = 4usize;
+    let max_offset = section.items.len().saturating_sub(page_size);
+    let current_offset = shell
+        .shelf_offsets
+        .get(&shelf_key)
+        .copied()
+        .unwrap_or(0)
+        .min(max_offset);
+
     let body = if all_tracks {
-        // Quick picks / Trending songs: compact YouTube Music 56px track rows.
+        // Quick picks / Trending songs: 3 equal columns x 4 rows (12 visible) matching YTM.
         let current_id = shell
             .player_store
             .read(cx)
@@ -489,89 +504,111 @@ pub fn render_browse_section(
             .current_track
             .as_ref()
             .map(|t| t.id.clone());
-        let rows: Vec<_> = section_tracks
+        let visible: Vec<(usize, &Track)> = section_tracks
             .iter()
             .enumerate()
-            .map(|(idx, track)| {
-                let card_key = section_idx.saturating_mul(1000).saturating_add(idx);
-                let cover = track
-                    .best_thumbnail(120)
-                    .and_then(|t| shell.player_store.read(cx).cover_path(&t.url))
-                    .map(std::path::Path::to_path_buf);
-                let is_playing = current_id.as_ref() == Some(&track.id);
-                let tracks_ctx = section_tracks.clone();
-                let title = track.title.clone();
-                let artists = track.artists_display();
-                let duration = optional_duration_display(track);
+            .skip(current_offset)
+            .take(12)
+            .collect();
+        let mut columns: Vec<AnyElement> = Vec::with_capacity(3);
+        for col_idx in 0..3 {
+            let start = col_idx * 4;
+            let end = (start + 4).min(visible.len());
+            let col_rows: Vec<AnyElement> = if start < visible.len() {
+                visible[start..end]
+                    .iter()
+                    .map(|&(idx, track)| {
+                        let card_key = section_idx.saturating_mul(1000).saturating_add(idx);
+                        let cover = track
+                            .best_thumbnail(120)
+                            .and_then(|t| shell.player_store.read(cx).cover_path(&t.url))
+                            .map(std::path::Path::to_path_buf);
+                        let is_playing = current_id.as_ref() == Some(&track.id);
+                        let tracks_ctx = section_tracks.clone();
+                        let title = track.title.clone();
+                        let artists = track.artists_display();
+                        let duration = optional_duration_display(track);
 
-                h_flex()
-                    .id(("browse-quick-track", card_key))
-                    .w(px(380.0))
-                    .h(px(QUEUE_ROW_HEIGHT_PX))
-                    .px_2()
-                    .gap_3()
-                    .items_center()
-                    .justify_between()
-                    .rounded_lg()
-                    .when(is_playing, |el| el.bg(ytm.active))
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(ytm.hover))
-                    .on_click(cx.listener(move |this, _, _, _| {
-                        this.dispatch(AppCommand::PlayTracks {
-                            tracks: tracks_ctx.clone(),
-                            start_index: idx,
-                        });
-                    }))
-                    .child(
                         h_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .items_center()
+                            .id(("browse-quick-track", card_key))
+                            .w_full()
+                            .h(px(QUEUE_ROW_HEIGHT_PX))
+                            .px_2()
                             .gap_3()
-                            .child(render_cover_art(cover.as_deref(), 48.0, cx))
+                            .items_center()
+                            .justify_between()
+                            .rounded_lg()
+                            .when(is_playing, |el| el.bg(ytm.active))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(ytm.hover))
+                            .on_click(cx.listener(move |this, _, _, _| {
+                                this.dispatch(AppCommand::PlayTracks {
+                                    tracks: tracks_ctx.clone(),
+                                    start_index: idx,
+                                });
+                            }))
                             .child(
-                                v_flex()
+                                h_flex()
                                     .flex_1()
                                     .min_w_0()
+                                    .items_center()
+                                    .gap_3()
+                                    .child(render_cover_art(cover.as_deref(), 48.0, cx))
                                     .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(if is_playing {
-                                                cx.theme().primary
-                                            } else {
-                                                ytm.text_primary
-                                            })
-                                            .truncate()
-                                            .child(title),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(ytm.text_secondary)
-                                            .truncate()
-                                            .child(artists),
+                                        v_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(if is_playing {
+                                                        cx.theme().primary
+                                                    } else {
+                                                        ytm.text_primary
+                                                    })
+                                                    .truncate()
+                                                    .child(title),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(ytm.text_secondary)
+                                                    .truncate()
+                                                    .child(artists),
+                                            ),
                                     ),
-                            ),
-                    )
-                    .when_some(duration, |row, dur| {
-                        row.child(
-                            div()
-                                .text_xs()
-                                .text_color(ytm.text_muted)
-                                .flex_shrink_0()
-                                .child(dur),
-                        )
+                            )
+                            .when_some(duration, |row, dur| {
+                                row.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(ytm.text_muted)
+                                        .flex_shrink_0()
+                                        .child(dur),
+                                )
+                            })
+                            .into_any_element()
                     })
-                    .into_any_element()
-            })
-            .collect();
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            columns.push(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1()
+                    .children(col_rows)
+                    .into_any_element(),
+            );
+        }
 
         h_flex()
-            .flex_wrap()
-            .gap_x_4()
-            .gap_y_1()
-            .children(rows)
+            .w_full()
+            .items_start()
+            .gap_6()
+            .children(columns)
             .into_any_element()
     } else {
         let mut track_cursor = 0usize;
@@ -592,7 +629,7 @@ pub fn render_browse_section(
                     cards.push(
                         v_flex()
                             .id(("browse-track", card_key))
-                            .w(px(196.0))
+                            .w(px(200.0))
                             .flex_shrink_0()
                             .p_2()
                             .gap_2()
@@ -605,7 +642,7 @@ pub fn render_browse_section(
                                     start_index: start_idx,
                                 });
                             }))
-                            .child(render_card_cover_art(cover.as_deref(), 180.0, false, cx))
+                            .child(render_card_cover_art(cover.as_deref(), 184.0, false, cx))
                             .child(
                                 div()
                                     .text_sm()
@@ -693,36 +730,18 @@ pub fn render_browse_section(
                 }
             }
         }
-        let total_cards = cards.len();
-        let shelf_key = format!("{}:{section_idx}", section.title);
-        let max_offset = total_cards.saturating_sub(6);
-        let offset = shell
-            .shelf_offsets
-            .get(&shelf_key)
-            .copied()
-            .unwrap_or(0)
-            .min(max_offset);
-        let visible_cards: Vec<_> = cards.into_iter().skip(offset).collect();
+        let visible_cards: Vec<_> = cards.into_iter().skip(current_offset).take(6).collect();
 
         h_flex()
             .id(("shelf-carousel", section_idx))
             .w_full()
-            .overflow_x_scroll()
             .gap_4()
             .pb_2()
             .children(visible_cards)
             .into_any_element()
     };
 
-    let show_carousel_controls = !all_tracks && section.items.len() > 6;
-    let shelf_key = format!("{}:{section_idx}", section.title);
-    let max_offset = section.items.len().saturating_sub(6);
-    let current_offset = shell
-        .shelf_offsets
-        .get(&shelf_key)
-        .copied()
-        .unwrap_or(0)
-        .min(max_offset);
+    let show_carousel_controls = section.items.len() > page_size;
     let can_prev = current_offset > 0;
     let can_next = current_offset < max_offset;
 
@@ -760,8 +779,8 @@ pub fn render_browse_section(
                     let prev_key = shelf_key.clone();
                     let next_key = shelf_key.clone();
                     let more_key = shelf_key;
-                    let prev_target = current_offset.saturating_sub(4);
-                    let next_target = current_offset.saturating_add(4).min(max_offset);
+                    let prev_target = current_offset.saturating_sub(step_size);
+                    let next_target = current_offset.saturating_add(step_size).min(max_offset);
                     hdr.child(
                         h_flex()
                             .flex_shrink_0()
@@ -872,7 +891,7 @@ pub fn render_nav_card(
     let ytm = ytm_palette(cx.theme());
     v_flex()
         .id((id_prefix, key))
-        .w(px(196.0))
+        .w(px(200.0))
         .flex_shrink_0()
         .p_2()
         .gap_2()
@@ -914,7 +933,7 @@ pub fn render_artist_card(
     let ytm = ytm_palette(cx.theme());
     v_flex()
         .id((id_prefix, key))
-        .w(px(196.0))
+        .w(px(200.0))
         .flex_shrink_0()
         .p_2()
         .gap_2()
@@ -925,7 +944,7 @@ pub fn render_artist_card(
         .on_click(cx.listener(move |this, _, _, cx| {
             this.navigate(route.clone(), cx);
         }))
-        .child(render_circle_cover_art(cover, 172.0, cx))
+        .child(render_circle_cover_art(cover, 176.0, cx))
         .child(
             div()
                 .w_full()
@@ -946,4 +965,42 @@ pub fn render_artist_card(
                 .child(subtitle),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pear_core::TrackId;
+
+    #[test]
+    fn pick_thumbnail_url_prefers_smallest_matching_width() {
+        let thumbs = vec![
+            Thumbnail {
+                url: "small.jpg".to_owned(),
+                width: Some(120),
+                height: Some(120),
+            },
+            Thumbnail {
+                url: "med.jpg".to_owned(),
+                width: Some(300),
+                height: Some(300),
+            },
+            Thumbnail {
+                url: "large.jpg".to_owned(),
+                width: Some(600),
+                height: Some(600),
+            },
+        ];
+        assert_eq!(pick_thumbnail_url(&thumbs, 256), Some("med.jpg"));
+        assert_eq!(pick_thumbnail_url(&thumbs, 800), Some("large.jpg"));
+        assert_eq!(pick_thumbnail_url(&[], 256), None);
+    }
+
+    #[test]
+    fn optional_duration_display_omits_unknown_duration() {
+        let mut track = Track::new(TrackId::from("abc123"), "Song");
+        assert_eq!(optional_duration_display(&track), None);
+        track.duration_ms = Some(185_000);
+        assert_eq!(optional_duration_display(&track), Some("3:05".to_owned()));
+    }
 }
