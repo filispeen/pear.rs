@@ -4,8 +4,10 @@ use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, IconName, Selectable as _, Sizable as _, h_flex, v_flex,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _, h_flex,
+    v_flex,
 };
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Bounds, Context, Entity, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
     Pixels, Render, Role, StatefulInteractiveElement as _, Styled as _, Subscription,
@@ -222,13 +224,14 @@ impl Render for PlayerBarView {
         let show_viz = visualizer_enabled && !visualizer_bars.is_empty();
         let current_speed = configured_speed.unwrap_or(snap.playback_speed);
 
-        // YouTube Music 72px bottom player bar with edge-to-edge top seek slider.
+        // Exact 72px YouTube Music bottom player bar (8px flush top seek bar + 64px controls).
         v_flex()
             .id("player-bar")
             .test_support()
             .role(Role::Toolbar)
             .aria_label("Playback controls")
             .w_full()
+            .h(px(72.0))
             .flex_shrink_0()
             .bg(ytm.player_bar)
             .child(seek_bar::render_ytm_top_seek_bar(self, cx))
@@ -240,13 +243,12 @@ impl Render for PlayerBarView {
                     .justify_between()
                     .gap_4()
                     .px_4()
-                    // Left cluster (YTM): Prev / Play-Pause / Next + elapsed/total time.
+                    // Start zone (YTM): Prev, prominent 40x40 Play/Pause, Next, elapsed / total.
                     .child({
                         let mut left = h_flex()
-                            .w(px(260.0))
                             .flex_shrink_0()
                             .items_center()
-                            .gap_2()
+                            .gap_1()
                             .child(
                                 Button::new("pb-prev")
                                     .ghost()
@@ -259,14 +261,28 @@ impl Render for PlayerBarView {
                                     })),
                             )
                             .child(
-                                Button::new("pb-play-pause")
-                                    .ghost()
-                                    .icon(play_icon)
-                                    .disabled(!has_track)
-                                    .tooltip(if snap.is_playing() { "Pause" } else { "Play" })
-                                    .on_click(cx.listener(|this, _, _, _| {
-                                        this.dispatch(AppCommand::TogglePlayPause);
-                                    })),
+                                div()
+                                    .id("pb-play-pause")
+                                    .role(Role::Button)
+                                    .aria_label(if snap.is_playing() { "Pause" } else { "Play" })
+                                    .size(px(40.0))
+                                    .rounded_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_color(if has_track {
+                                        ytm.text_primary
+                                    } else {
+                                        ytm.text_muted
+                                    })
+                                    .when(has_track, |el| {
+                                        el.cursor_pointer()
+                                            .hover(move |s| s.bg(ytm.hover))
+                                            .on_click(cx.listener(|this, _, _, _| {
+                                                this.dispatch(AppCommand::TogglePlayPause);
+                                            }))
+                                    })
+                                    .child(Icon::new(play_icon).size_6()),
                             )
                             .child(
                                 Button::new("pb-next")
@@ -282,6 +298,8 @@ impl Render for PlayerBarView {
                             .child(
                                 div()
                                     .pl_2()
+                                    .pr_2()
+                                    .flex_shrink_0()
                                     .text_xs()
                                     .text_color(ytm.text_secondary)
                                     .child(time_label),
@@ -290,9 +308,9 @@ impl Render for PlayerBarView {
                         if show_viz {
                             left = left.child(
                                 h_flex()
-                                    .w(px(54.0))
+                                    .w(px(48.0))
                                     .h(px(18.0))
-                                    .ml_2()
+                                    .ml_1()
                                     .items_end()
                                     .gap(px(2.0))
                                     .children(visualizer_bars.iter().take(12).copied().map(
@@ -309,7 +327,7 @@ impl Render for PlayerBarView {
                         }
                         left
                     })
-                    // Center cluster (YTM): 40x40 cover art, title/artist, Dislike/Like, Save.
+                    // Middle zone (YTM): 40x40 cover art, title/artist, Dislike/Like, Save.
                     .child({
                         let mut center = h_flex()
                             .flex_1()
@@ -408,10 +426,9 @@ impl Render for PlayerBarView {
                         }
                         center
                     })
-                    // Right cluster (YTM): speed, volume, Repeat, Shuffle, panel tabs, mini-player.
+                    // End zone (YTM): speed, compact volume pill, Repeat, Shuffle, panel tabs, mini-player.
                     .child({
                         let mut right = h_flex()
-                            .w(px(330.0))
                             .flex_shrink_0()
                             .items_center()
                             .justify_end()
@@ -440,42 +457,49 @@ impl Render for PlayerBarView {
 
                         right
                             .child(
-                                Button::new("pb-vol-down")
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(IconName::Minus)
-                                    .tooltip(format!("Volume -{vol_step}%"))
-                                    .on_click(cx.listener(move |this, _, _, _| {
-                                        let next = step_volume(current_vol, -1, vol_step);
-                                        this.dispatch(AppCommand::SetVolume(next));
-                                    })),
-                            )
-                            .child(
-                                Button::new("pb-mute")
-                                    .ghost()
-                                    .xsmall()
-                                    .label(if snap.muted {
-                                        "Mute".to_owned()
-                                    } else {
-                                        format!("{vol_percent}%")
-                                    })
-                                    .selected(snap.muted)
-                                    .toggled(snap.muted)
-                                    .tooltip("Toggle Mute")
-                                    .on_click(cx.listener(|this, _, _, _| {
-                                        this.dispatch(AppCommand::ToggleMute);
-                                    })),
-                            )
-                            .child(
-                                Button::new("pb-vol-up")
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(IconName::Plus)
-                                    .tooltip(format!("Volume +{vol_step}%"))
-                                    .on_click(cx.listener(move |this, _, _, _| {
-                                        let next = step_volume(current_vol, 1, vol_step);
-                                        this.dispatch(AppCommand::SetVolume(next));
-                                    })),
+                                h_flex()
+                                    .items_center()
+                                    .rounded_full()
+                                    .bg(ytm.hover)
+                                    .px_1()
+                                    .child(
+                                        Button::new("pb-vol-down")
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(IconName::Minus)
+                                            .tooltip(format!("Volume -{vol_step}%"))
+                                            .on_click(cx.listener(move |this, _, _, _| {
+                                                let next = step_volume(current_vol, -1, vol_step);
+                                                this.dispatch(AppCommand::SetVolume(next));
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("pb-mute")
+                                            .ghost()
+                                            .xsmall()
+                                            .label(if snap.muted {
+                                                "Mute".to_owned()
+                                            } else {
+                                                format!("{vol_percent}%")
+                                            })
+                                            .selected(snap.muted)
+                                            .toggled(snap.muted)
+                                            .tooltip("Toggle Mute")
+                                            .on_click(cx.listener(|this, _, _, _| {
+                                                this.dispatch(AppCommand::ToggleMute);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("pb-vol-up")
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(IconName::Plus)
+                                            .tooltip(format!("Volume +{vol_step}%"))
+                                            .on_click(cx.listener(move |this, _, _, _| {
+                                                let next = step_volume(current_vol, 1, vol_step);
+                                                this.dispatch(AppCommand::SetVolume(next));
+                                            })),
+                                    ),
                             )
                             .child({
                                 let mut btn = Button::new("pb-repeat")

@@ -21,7 +21,10 @@ use crate::stores::{CatalogStore, PlayerStore};
 use crate::theme::ytm_palette;
 use crate::ui::track_list;
 
-/// Standalone right drawer entity (Queue, Synced Lyrics, Related) observing [`PlayerStore`] and
+const RIGHT_PANEL_WIDTH_PX: f32 = 368.0;
+const RIGHT_PANEL_TAB_BAR_HEIGHT_PX: f32 = 48.0;
+
+/// Standalone right drawer entity (UP NEXT, LYRICS, RELATED) observing [`PlayerStore`] and
 /// [`CatalogStore`] directly without triggering full [`AppShell`] repaints on position ticks.
 pub struct RightPanelView {
     bus: EventBus,
@@ -112,7 +115,7 @@ impl Render for RightPanelView {
         let active_tab = self.active_tab;
 
         v_flex()
-            .w(px(360.0))
+            .w(px(RIGHT_PANEL_WIDTH_PX))
             .h_full()
             .flex_shrink_0()
             .bg(ytm.canvas)
@@ -120,7 +123,8 @@ impl Render for RightPanelView {
             .border_color(ytm.divider)
             .child(
                 h_flex()
-                    .h(px(44.0))
+                    .h(px(RIGHT_PANEL_TAB_BAR_HEIGHT_PX))
+                    .flex_shrink_0()
                     .items_center()
                     .justify_between()
                     .px_2()
@@ -189,18 +193,25 @@ impl Render for RightPanelView {
 }
 
 fn render_queue_tab(panel: &RightPanelView, cx: &mut Context<RightPanelView>) -> impl IntoElement {
+    let ytm = ytm_palette(cx.theme());
     let count = panel.player_store.read(cx).queue_entries.len();
     if count == 0 {
         return v_flex()
             .flex_1()
             .min_h_0()
-            .p_2()
+            .p_4()
             .items_center()
             .justify_center()
+            .gap_2()
+            .child(
+                div()
+                    .text_color(ytm.text_muted)
+                    .child(Icon::new(IconName::GalleryVerticalEnd).size_6()),
+            )
             .child(
                 div()
                     .text_sm()
-                    .text_color(cx.theme().muted_foreground)
+                    .text_color(ytm.text_secondary)
                     .child("Queue is empty"),
             )
             .into_any_element();
@@ -245,6 +256,7 @@ fn render_queue_tab(panel: &RightPanelView, cx: &mut Context<RightPanelView>) ->
 }
 
 fn render_lyrics_tab(panel: &RightPanelView, cx: &mut Context<RightPanelView>) -> impl IntoElement {
+    let ytm = ytm_palette(cx.theme());
     let (track_label, position_ms, lyrics_state) = {
         let player = panel.player_store.read(cx);
         let track_label = player
@@ -267,17 +279,22 @@ fn render_lyrics_tab(panel: &RightPanelView, cx: &mut Context<RightPanelView>) -
             .justify_center()
             .p_6()
             .gap_2()
-            .child(Icon::new(IconName::FileText).size_6())
+            .child(
+                div()
+                    .text_color(ytm.text_muted)
+                    .child(Icon::new(IconName::FileText).size_6()),
+            )
             .child(
                 div()
                     .text_sm()
                     .font_weight(FontWeight::MEDIUM)
+                    .text_color(ytm.text_primary)
                     .child(track_label),
             )
             .child(
                 div()
                     .text_xs()
-                    .text_color(cx.theme().muted_foreground)
+                    .text_color(ytm.text_secondary)
                     .child("Start playback with Synced Lyrics enabled to load lyrics."),
             )
             .into_any_element(),
@@ -287,17 +304,22 @@ fn render_lyrics_tab(panel: &RightPanelView, cx: &mut Context<RightPanelView>) -
             .justify_center()
             .p_6()
             .gap_2()
-            .child(Icon::new(IconName::FileText).size_6())
+            .child(
+                div()
+                    .text_color(ytm.text_muted)
+                    .child(Icon::new(IconName::FileText).size_6()),
+            )
             .child(
                 div()
                     .text_sm()
                     .font_weight(FontWeight::MEDIUM)
+                    .text_color(ytm.text_primary)
                     .child(track_label),
             )
             .child(
                 div()
                     .text_xs()
-                    .text_color(cx.theme().muted_foreground)
+                    .text_color(ytm.text_secondary)
                     .child("Loading synced lyrics..."),
             )
             .into_any_element(),
@@ -307,17 +329,22 @@ fn render_lyrics_tab(panel: &RightPanelView, cx: &mut Context<RightPanelView>) -
             .justify_center()
             .p_6()
             .gap_2()
-            .child(Icon::new(IconName::FileText).size_6())
+            .child(
+                div()
+                    .text_color(ytm.text_muted)
+                    .child(Icon::new(IconName::FileText).size_6()),
+            )
             .child(
                 div()
                     .text_sm()
                     .font_weight(FontWeight::MEDIUM)
+                    .text_color(ytm.text_primary)
                     .child(track_label),
             )
             .child(
                 div()
                     .text_xs()
-                    .text_color(cx.theme().muted_foreground)
+                    .text_color(ytm.text_secondary)
                     .child("No lyrics found for this track."),
             )
             .into_any_element(),
@@ -337,18 +364,19 @@ fn render_lyrics_tab(panel: &RightPanelView, cx: &mut Context<RightPanelView>) -
                         .justify_between()
                         .pb_2()
                         .border_b_1()
-                        .border_color(cx.theme().border)
+                        .border_color(ytm.divider)
                         .child(
                             div()
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(ytm.text_primary)
                                 .truncate()
                                 .child(track_label),
                         )
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(cx.theme().muted_foreground)
+                                .text_color(ytm.text_muted)
                                 .child(snapshot.source),
                         ),
                 );
@@ -365,11 +393,11 @@ fn render_lyrics_tab(panel: &RightPanelView, cx: &mut Context<RightPanelView>) -
                         };
                         let mut row = div()
                             .id(("lyric-line", idx))
-                            .px_2()
-                            .py_1()
-                            .rounded_md()
+                            .px_3()
+                            .py_2()
+                            .rounded_lg()
                             .cursor_pointer()
-                            .hover(|style| style.bg(cx.theme().muted))
+                            .hover(move |style| style.bg(ytm.hover))
                             .on_click(cx.listener(move |this, _, _, _| {
                                 this.dispatch(AppCommand::SeekTo {
                                     position_ms: seek_ms,
@@ -378,12 +406,12 @@ fn render_lyrics_tab(panel: &RightPanelView, cx: &mut Context<RightPanelView>) -
                             .child(text);
                         if is_active {
                             row = row
-                                .bg(cx.theme().secondary)
+                                .bg(ytm.hover)
                                 .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(cx.theme().primary);
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(ytm.text_primary);
                         } else {
-                            row = row.text_sm().text_color(cx.theme().muted_foreground);
+                            row = row.text_sm().text_color(ytm.text_secondary);
                         }
                         row
                     },
@@ -392,7 +420,7 @@ fn render_lyrics_tab(panel: &RightPanelView, cx: &mut Context<RightPanelView>) -
                 container = container.child(
                     div()
                         .text_sm()
-                        .text_color(cx.theme().foreground)
+                        .text_color(ytm.text_primary)
                         .child(plain),
                 );
             }
@@ -403,6 +431,7 @@ fn render_lyrics_tab(panel: &RightPanelView, cx: &mut Context<RightPanelView>) -
 }
 
 fn render_related_tab(panel: &RightPanelView, cx: &mut Context<RightPanelView>) -> impl IntoElement {
+    let ytm = ytm_palette(cx.theme());
     let active_track = panel.player_store.read(cx).snapshot.current_track.clone();
     let Some(current_track) = active_track else {
         return v_flex()
@@ -411,17 +440,22 @@ fn render_related_tab(panel: &RightPanelView, cx: &mut Context<RightPanelView>) 
             .justify_center()
             .p_6()
             .gap_2()
-            .child(Icon::new(IconName::Star).size_6())
+            .child(
+                div()
+                    .text_color(ytm.text_muted)
+                    .child(Icon::new(IconName::Star).size_6()),
+            )
             .child(
                 div()
                     .text_sm()
                     .font_weight(FontWeight::MEDIUM)
+                    .text_color(ytm.text_primary)
                     .child("Related Tracks & Radio"),
             )
             .child(
                 div()
                     .text_xs()
-                    .text_color(cx.theme().muted_foreground)
+                    .text_color(ytm.text_secondary)
                     .child("Start playing a track to load related recommendations."),
             )
             .into_any_element();
@@ -442,17 +476,22 @@ fn render_related_tab(panel: &RightPanelView, cx: &mut Context<RightPanelView>) 
             .justify_center()
             .p_6()
             .gap_2()
-            .child(Icon::new(IconName::Star).size_6())
+            .child(
+                div()
+                    .text_color(ytm.text_muted)
+                    .child(Icon::new(IconName::Star).size_6()),
+            )
             .child(
                 div()
                     .text_sm()
                     .font_weight(FontWeight::MEDIUM)
+                    .text_color(ytm.text_primary)
                     .child(current_track.title),
             )
             .child(
                 div()
                     .text_xs()
-                    .text_color(cx.theme().muted_foreground)
+                    .text_color(ytm.text_secondary)
                     .child("Loading related tracks..."),
             )
             .into_any_element(),
@@ -466,12 +505,13 @@ fn render_related_tab(panel: &RightPanelView, cx: &mut Context<RightPanelView>) 
                 div()
                     .text_sm()
                     .font_weight(FontWeight::MEDIUM)
+                    .text_color(ytm.text_primary)
                     .child("Failed to load related tracks"),
             )
             .child(
                 div()
                     .text_xs()
-                    .text_color(cx.theme().muted_foreground)
+                    .text_color(ytm.text_secondary)
                     .child(err),
             )
             .child(
@@ -491,11 +531,15 @@ fn render_related_tab(panel: &RightPanelView, cx: &mut Context<RightPanelView>) 
             .justify_center()
             .p_6()
             .gap_2()
-            .child(Icon::new(IconName::Star).size_6())
+            .child(
+                div()
+                    .text_color(ytm.text_muted)
+                    .child(Icon::new(IconName::Star).size_6()),
+            )
             .child(
                 div()
                     .text_xs()
-                    .text_color(cx.theme().muted_foreground)
+                    .text_color(ytm.text_secondary)
                     .child("No related recommendations found for this track."),
             )
             .into_any_element(),
@@ -506,14 +550,16 @@ fn render_related_tab(panel: &RightPanelView, cx: &mut Context<RightPanelView>) 
                 .min_h_0()
                 .overflow_y_scroll()
                 .p_3()
-                .gap_3();
+                .gap_4();
 
             for (sec_idx, section) in sections.into_iter().enumerate() {
                 let mut sec_col = v_flex().gap_1().child(
                     div()
+                        .px_2()
+                        .pb_1()
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(cx.theme().muted_foreground)
+                        .text_color(ytm.text_secondary)
                         .child(section.title),
                 );
 
@@ -521,40 +567,67 @@ fn render_related_tab(panel: &RightPanelView, cx: &mut Context<RightPanelView>) 
                     let row_id = ("rp-related-item", sec_idx * 100 + item_idx);
                     match item {
                         BrowseItem::Track(track) => {
+                            let cover_path = track
+                                .best_thumbnail(96)
+                                .and_then(|thumb| {
+                                    panel.player_store.read(cx).cover_path(&thumb.url)
+                                })
+                                .map(std::path::Path::to_path_buf);
                             let title = track.title.clone();
                             let subtitle = track.artists_display();
                             let track_for_play = track;
                             sec_col = sec_col.child(
-                                v_flex()
+                                h_flex()
                                     .id(row_id)
+                                    .w_full()
                                     .px_2()
-                                    .py_1()
-                                    .rounded_md()
+                                    .py(px(6.0))
+                                    .gap_3()
+                                    .items_center()
+                                    .rounded_lg()
                                     .cursor_pointer()
-                                    .hover(|style| style.bg(cx.theme().muted))
+                                    .hover(move |style| style.bg(ytm.hover))
                                     .on_click(cx.listener(move |this, _, _, _| {
                                         this.dispatch(AppCommand::PlayTracks {
                                             tracks: vec![track_for_play.clone()],
                                             start_index: 0,
                                         });
                                     }))
+                                    .child(track_list::render_cover_art(
+                                        cover_path.as_deref(),
+                                        40.0,
+                                        cx,
+                                    ))
                                     .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .truncate()
-                                            .child(title),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .truncate()
-                                            .child(subtitle),
+                                        v_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(ytm.text_primary)
+                                                    .truncate()
+                                                    .child(title),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(ytm.text_secondary)
+                                                    .truncate()
+                                                    .child(subtitle),
+                                            ),
                                     ),
                             );
                         }
                         BrowseItem::Album(album) => {
+                            let cover_path = album
+                                .thumbnails
+                                .first()
+                                .and_then(|thumb| {
+                                    panel.player_store.read(cx).cover_path(&thumb.url)
+                                })
+                                .map(std::path::Path::to_path_buf);
                             let album_id = album.id.clone();
                             let title = album.title.clone();
                             let subtitle = album
@@ -564,100 +637,156 @@ fn render_related_tab(panel: &RightPanelView, cx: &mut Context<RightPanelView>) 
                                 .collect::<Vec<_>>()
                                 .join(", ");
                             sec_col = sec_col.child(
-                                v_flex()
+                                h_flex()
                                     .id(row_id)
+                                    .w_full()
                                     .px_2()
-                                    .py_1()
-                                    .rounded_md()
+                                    .py(px(6.0))
+                                    .gap_3()
+                                    .items_center()
+                                    .rounded_lg()
                                     .cursor_pointer()
-                                    .hover(|style| style.bg(cx.theme().muted))
+                                    .hover(move |style| style.bg(ytm.hover))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         let id = album_id.clone();
                                         let _ = this.shell.update(cx, |shell, cx| {
                                             shell.navigate(Route::Album(id), cx);
                                         });
                                     }))
+                                    .child(track_list::render_cover_art(
+                                        cover_path.as_deref(),
+                                        40.0,
+                                        cx,
+                                    ))
                                     .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .truncate()
-                                            .child(title),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .truncate()
-                                            .child(if subtitle.is_empty() {
-                                                "Album".to_owned()
-                                            } else {
-                                                format!("Album · {subtitle}")
-                                            }),
+                                        v_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(ytm.text_primary)
+                                                    .truncate()
+                                                    .child(title),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(ytm.text_secondary)
+                                                    .truncate()
+                                                    .child(if subtitle.is_empty() {
+                                                        "Album".to_owned()
+                                                    } else {
+                                                        format!("Album - {subtitle}")
+                                                    }),
+                                            ),
                                     ),
                             );
                         }
                         BrowseItem::Playlist(playlist) => {
+                            let cover_path = playlist
+                                .thumbnails
+                                .first()
+                                .and_then(|thumb| {
+                                    panel.player_store.read(cx).cover_path(&thumb.url)
+                                })
+                                .map(std::path::Path::to_path_buf);
                             let playlist_id = playlist.id.clone();
                             let title = playlist.title.clone();
                             sec_col = sec_col.child(
-                                v_flex()
+                                h_flex()
                                     .id(row_id)
+                                    .w_full()
                                     .px_2()
-                                    .py_1()
-                                    .rounded_md()
+                                    .py(px(6.0))
+                                    .gap_3()
+                                    .items_center()
+                                    .rounded_lg()
                                     .cursor_pointer()
-                                    .hover(|style| style.bg(cx.theme().muted))
+                                    .hover(move |style| style.bg(ytm.hover))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         let id = playlist_id.clone();
                                         let _ = this.shell.update(cx, |shell, cx| {
                                             shell.navigate(Route::Playlist(id), cx);
                                         });
                                     }))
+                                    .child(track_list::render_cover_art(
+                                        cover_path.as_deref(),
+                                        40.0,
+                                        cx,
+                                    ))
                                     .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .truncate()
-                                            .child(title),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child("Playlist"),
+                                        v_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(ytm.text_primary)
+                                                    .truncate()
+                                                    .child(title),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(ytm.text_secondary)
+                                                    .child("Playlist"),
+                                            ),
                                     ),
                             );
                         }
                         BrowseItem::Artist(artist) => {
+                            let cover_path = artist
+                                .thumbnails
+                                .first()
+                                .and_then(|thumb| {
+                                    panel.player_store.read(cx).cover_path(&thumb.url)
+                                })
+                                .map(std::path::Path::to_path_buf);
                             let artist_id = artist.id.clone();
                             let name = artist.name.clone();
                             sec_col = sec_col.child(
-                                v_flex()
+                                h_flex()
                                     .id(row_id)
+                                    .w_full()
                                     .px_2()
-                                    .py_1()
-                                    .rounded_md()
+                                    .py(px(6.0))
+                                    .gap_3()
+                                    .items_center()
+                                    .rounded_lg()
                                     .cursor_pointer()
-                                    .hover(|style| style.bg(cx.theme().muted))
+                                    .hover(move |style| style.bg(ytm.hover))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         let id = artist_id.clone();
                                         let _ = this.shell.update(cx, |shell, cx| {
                                             shell.navigate(Route::Artist(id), cx);
                                         });
                                     }))
+                                    .child(track_list::render_circle_cover_art(
+                                        cover_path.as_deref(),
+                                        40.0,
+                                        cx,
+                                    ))
                                     .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .truncate()
-                                            .child(name),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child("Artist"),
+                                        v_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(ytm.text_primary)
+                                                    .truncate()
+                                                    .child(name),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(ytm.text_secondary)
+                                                    .child("Artist"),
+                                            ),
                                     ),
                             );
                         }

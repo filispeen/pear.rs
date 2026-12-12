@@ -141,7 +141,8 @@ pub fn finish_seek_scrub<T: SeekBarHost>(
     cx.notify();
 }
 
-/// Pixel-accurate interactive seek bar with buffering overlays and SponsorBlock markers.
+/// Pixel-accurate interactive seek bar with buffering overlays and SponsorBlock markers
+/// (used by the compact Mini-Player window).
 pub fn render_seek_bar<T: SeekBarHost>(host: &T, cx: &mut Context<T>) -> impl IntoElement {
     let snap = host.player_store().read(cx).snapshot.clone();
     let has_track = snap.current_track.is_some();
@@ -284,8 +285,11 @@ pub fn render_seek_bar<T: SeekBarHost>(host: &T, cx: &mut Context<T>) -> impl In
         })
 }
 
-
-/// Edge-to-edge YouTube Music style progress bar placed along the top border of the player bar.
+/// Edge-to-edge YouTube Music progress bar placed flush along the top of the 72px player bar.
+///
+/// Renders a 2px idle track (expanding to 4px on hover or active scrubbing) with exact YTM
+/// container/buffered alphas, active theme accent fill (`#FF0033` by default), SponsorBlock
+/// markers, and a circular scrub thumb.
 pub fn render_ytm_top_seek_bar<T: SeekBarHost>(host: &T, cx: &mut Context<T>) -> impl IntoElement {
     let snap = host.player_store().read(cx).snapshot.clone();
     let has_track = snap.current_track.is_some();
@@ -299,15 +303,16 @@ pub fn render_ytm_top_seek_bar<T: SeekBarHost>(host: &T, cx: &mut Context<T>) ->
     let is_scrubbing = host.seek_scrub_ms().is_some();
     let bounds_cell = host.seek_bar_bounds().clone();
 
-    let track_bg = if cx.theme().mode.is_dark() {
-        hsla(0.0, 0.0, 1.0, 0.14)
+    let is_dark = cx.theme().mode.is_dark();
+    let track_bg = if is_dark {
+        hsla(0.0, 0.0, 1.0, 0.20)
     } else {
-        hsla(0.0, 0.0, 0.0, 0.12)
+        hsla(0.0, 0.0, 0.0, 0.15)
     };
-    let buffered_color = if cx.theme().mode.is_dark() {
-        hsla(0.0, 0.0, 1.0, 0.30)
+    let buffered_color = if is_dark {
+        hsla(0.0, 0.0, 1.0, 0.50)
     } else {
-        hsla(0.0, 0.0, 0.0, 0.24)
+        hsla(0.0, 0.0, 0.0, 0.30)
     };
     let buffered_segments: Vec<(f32, f32)> = snap
         .buffered
@@ -325,7 +330,8 @@ pub fn render_ytm_top_seek_bar<T: SeekBarHost>(host: &T, cx: &mut Context<T>) ->
         .collect();
 
     let interactive = has_track && duration_ms > 0;
-    let bar_height = if is_scrubbing { 4.0 } else { 3.0 };
+    let bar_height = if is_scrubbing { 4.0 } else { 2.0 };
+    let accent = cx.theme().primary;
 
     div()
         .on_mouse_up_out(
@@ -339,7 +345,8 @@ pub fn render_ytm_top_seek_bar<T: SeekBarHost>(host: &T, cx: &mut Context<T>) ->
         .aria_label("Playback progress")
         .relative()
         .w_full()
-        .h(px(10.0))
+        .h(px(8.0))
+        .flex_shrink_0()
         .flex()
         .items_center()
         .when(interactive, |el| el.cursor_pointer())
@@ -386,6 +393,7 @@ pub fn render_ytm_top_seek_bar<T: SeekBarHost>(host: &T, cx: &mut Context<T>) ->
                 .relative()
                 .w_full()
                 .h(px(bar_height))
+                .hover(|s| s.h(px(4.0)))
                 .bg(track_bg)
                 .overflow_hidden()
                 .children(buffered_segments.into_iter().map(move |(left, width)| {
@@ -404,7 +412,7 @@ pub fn render_ytm_top_seek_bar<T: SeekBarHost>(host: &T, cx: &mut Context<T>) ->
                         .bottom_0()
                         .left_0()
                         .w(relative(progress))
-                        .bg(cx.theme().primary),
+                        .bg(accent),
                 )
                 .children(sponsor_markers.into_iter().map(|(left, width, color)| {
                     div()
@@ -417,7 +425,7 @@ pub fn render_ytm_top_seek_bar<T: SeekBarHost>(host: &T, cx: &mut Context<T>) ->
                 })),
         )
         .when(interactive, |el| {
-            let thumb_size = if is_scrubbing { 12.0 } else { 10.0 };
+            let thumb_size = if is_scrubbing { 12.0 } else { 8.0 };
             let half = thumb_size / 2.0;
             el.child(
                 div()
@@ -426,7 +434,8 @@ pub fn render_ytm_top_seek_bar<T: SeekBarHost>(host: &T, cx: &mut Context<T>) ->
                     .ml(px(-half))
                     .size(px(thumb_size))
                     .rounded_full()
-                    .bg(cx.theme().primary),
+                    .bg(accent)
+                    .hover(|s| s.size(px(12.0)).ml(px(-6.0))),
             )
         })
 }
