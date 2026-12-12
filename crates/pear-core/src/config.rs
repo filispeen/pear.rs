@@ -46,6 +46,45 @@ impl Default for ThemeConfig {
     }
 }
 
+/// Preferred audio stream quality when choosing among available YouTube Music formats.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioQuality {
+    /// Data saver (~48 to 64 kbps).
+    Low,
+    /// Balanced quality (~128 kbps).
+    Normal,
+    /// High quality (~160 kbps Opus or ~128 to 192 kbps AAC).
+    #[default]
+    High,
+    /// Highest available bitrate (preferring Opus).
+    Best,
+}
+
+impl AudioQuality {
+    /// Target upper bitrate in bps (`None` means unlimited, picking the maximum).
+    #[must_use]
+    pub const fn target_max_bitrate(self) -> Option<u32> {
+        match self {
+            Self::Low => Some(72_000),
+            Self::Normal => Some(136_000),
+            Self::High => Some(192_000),
+            Self::Best => None,
+        }
+    }
+
+    /// Human-readable label for settings UI.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Low => "Low (~64 kbps)",
+            Self::Normal => "Normal (~128 kbps)",
+            Self::High => "High (~192 kbps)",
+            Self::Best => "Best (Highest available)",
+        }
+    }
+}
+
 /// Audio engine settings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -56,6 +95,8 @@ pub struct AudioConfig {
     pub preferred_device: Option<String>,
     /// Streaming audio network buffer size in kilobytes.
     pub buffer_size_kb: usize,
+    /// Preferred audio stream quality tier.
+    pub audio_quality: AudioQuality,
 }
 
 impl Default for AudioConfig {
@@ -66,6 +107,7 @@ impl Default for AudioConfig {
             playback_speed: 1.0,
             preferred_device: None,
             buffer_size_kb: 512,
+            audio_quality: AudioQuality::High,
         }
     }
 }

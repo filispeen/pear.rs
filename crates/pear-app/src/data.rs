@@ -5,7 +5,7 @@ use std::sync::Arc;
 use flume::Receiver;
 use pear_core::{
     Album, AlbumId, Artist, ArtistId, BrowseSection, LikeStatus, Playlist, PlaylistId,
-    PlaylistSummary, SearchFilter, SearchResults, Track,
+    PlaylistSummary, SearchFilter, SearchResults, Track, TrackId,
 };
 use pear_storage::{CoverCache, HistoryEntry, StorageDb};
 use pear_ytm::{MoodCategory, YtmProvider};
@@ -148,6 +148,39 @@ impl UiDataClient {
             let moods = moods_res.unwrap_or_default();
             let res = sections_res
                 .map(|sections| (sections, moods))
+                .map_err(|err| err.to_string());
+            let _ = tx.send(res);
+        });
+        rx
+    }
+
+    /// Fetches YouTube Music charts for the given country (`None` for global).
+    #[must_use]
+    pub fn fetch_charts(
+        &self,
+        country: Option<String>,
+    ) -> Receiver<Result<Vec<BrowseSection>, String>> {
+        let (tx, rx) = flume::bounded(1);
+        let provider = Arc::clone(&self.provider);
+        self.handle.spawn(async move {
+            let res = provider
+                .charts(country.as_deref())
+                .await
+                .map_err(|err| err.to_string());
+            let _ = tx.send(res);
+        });
+        rx
+    }
+
+    /// Fetches related tracks, albums, playlists, and artists for the given track.
+    #[must_use]
+    pub fn fetch_related(&self, track_id: TrackId) -> Receiver<Result<Vec<BrowseSection>, String>> {
+        let (tx, rx) = flume::bounded(1);
+        let provider = Arc::clone(&self.provider);
+        self.handle.spawn(async move {
+            let res = provider
+                .related(&track_id)
+                .await
                 .map_err(|err| err.to_string());
             let _ = tx.send(res);
         });

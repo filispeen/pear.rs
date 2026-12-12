@@ -19,8 +19,9 @@ use pear_plugins::{
 };
 use pear_storage::{AppPaths, ConfigStore, CoverCache, SecretVault, StorageDb};
 use pear_ytm::{
-    AudioQuality, InnerTubeActionsClient, ResolvedAudioStream, RustyPipeYtmProvider, YtmActions,
-    YtmAuthManager, YtmError, YtmProvider, YtmStreamUrlResolver, resolve_botguard_bin_path,
+    AuthStatus, InnerTubeActionsClient, LibrarySnapshot, PlaylistPrivacy, ResolvedAudioStream,
+    RustyPipeYtmProvider, YtmActions, YtmAuthManager, YtmError, YtmProvider, YtmStreamUrlResolver,
+    resolve_botguard_bin_path,
 };
 use reqwest::Client;
 use tokio::runtime::Handle;
@@ -101,6 +102,7 @@ pub fn bootstrap_production(bus: &EventBus, handle: &Handle) -> anyhow::Result<A
         exe_dir.as_deref(),
         Some(&paths.botguard_bin_path()),
     );
+    let auth = YtmAuthManager::new(secrets.clone(), http_client.clone());
     let provider_impl = Arc::new(
         match RustyPipeYtmProvider::with_storage_and_botguard(
             &rp_cache_dir,
@@ -123,7 +125,8 @@ pub fn bootstrap_production(bus: &EventBus, handle: &Handle) -> anyhow::Result<A
                     }
                 }
             }
-        },
+        }
+        .with_auth(auth.clone()),
     );
     let provider: Arc<dyn YtmProvider> = Arc::clone(&provider_impl) as Arc<dyn YtmProvider>;
 
@@ -148,7 +151,6 @@ pub fn bootstrap_production(bus: &EventBus, handle: &Handle) -> anyhow::Result<A
         }
         probe_bus.publish_event(AppEvent::BotguardStatusChanged(status));
     });
-    let auth = YtmAuthManager::new(secrets.clone(), http_client.clone());
     let ytm_actions: Arc<dyn YtmActions> = Arc::new(InnerTubeActionsClient::new(
         auth.clone(),
         http_client.clone(),
@@ -301,6 +303,16 @@ enum InternalMessage {
         state: Option<AuthState>,
         toast: Option<(ToastLevel, String)>,
     },
+    LibrarySynced {
+        generation: u64,
+        notify_toast: bool,
+        snapshot: Box<LibrarySnapshot>,
+    },
+    LibraryMutationDone {
+        changed: bool,
+        refresh_remote: bool,
+        toast: Option<(ToastLevel, String)>,
+    },
 }
 
 enum AuthOp {
@@ -354,7 +366,7 @@ struct AppController {
     handle: Handle,
     bus: EventBus,
     deps: ControllerDeps,
-    stream_resolver: Arc<dyn StreamUrlResolver>,
+    stream_resolver: Arc<YtmStreamUrlResolver>,
     internal_tx: flume::Sender<InternalMessage>,
     persist_tx: Option<flume::Sender<PersistOp>>,
     persist_handle: Option<tokio::task::JoinHandle<()>>,
@@ -369,6 +381,7 @@ struct AppController {
     pending_load_track: Option<TrackId>,
     load_generation: u64,
     crossfade_generation: u64,
+    library_sync_gen: u64,
     plugin_manager: PluginManager,
     plugin_ctx: PluginContext,
     auth_state: AuthState,
@@ -384,9 +397,9 @@ impl AppController {
         deps: ControllerDeps,
         internal_tx: flume::Sender<InternalMessage>,
     ) -> Self {
-        let stream_resolver: Arc<dyn StreamUrlResolver> = Arc::new(YtmStreamUrlResolver::new(
+        let stream_resolver = Arc::new(YtmStreamUrlResolver::new(
             Arc::clone(&deps.provider),
-            AudioQuality::High,
+            initial_config.audio.audio_quality,
         ));
         let (persist_tx, persist_rx) = flume::unbounded::<PersistOp>();
         let persist_db = deps.db.clone();
@@ -543,6 +556,7 @@ impl AppController {
             pending_load_track: None,
             load_generation: 0,
             crossfade_generation: 0,
+            library_sync_gen: 0,
             plugin_manager,
             plugin_ctx,
             auth_state: AuthState::SignedOut,
@@ -638,6 +652,476 @@ impl AppController {
     fn enqueue_auth_op(&self, op: AuthOp) {
         if let Some(tx) = &self.auth_tx {
             let _ = tx.send(op);
+        }
+    }
+
+    fn spawn_library_sync(&mut self, notify_toast: bool) {
+        self.library_sync_gen = self.library_sync_gen.wrapping_add(1);
+        let generation = self.library_sync_gen;
+        let auth = self.deps.auth.clone();
+        let actions = Arc::clone(&self.deps.ytm_actions);
+        let db = self.deps.db.clone();
+        let internal_tx = self.internal_tx.clone();
+        self.handle.spawn(async move {
+            let has_cookie_auth = tokio::task::spawn_blocking(move || auth.status())
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .is_some_and(|st| matches!(st, AuthStatus::Cookie));
+            if !has_cookie_auth {
+                if notify_toast {
+                    let _ = internal_tx.send(InternalMessage::LibraryMutationDone {
+                        changed: false,
+                        refresh_remote: false,
+                        toast: Some((
+                            ToastLevel::Warning,
+                            "Sign in with YouTube Music cookies to sync your library".to_owned(),
+                        )),
+                    });
+                }
+                return;
+            }
+            match actions.sync_library().await {
+                Ok(snapshot) => {
+                    let liked_for_db = snapshot.liked_tracks.clone();
+                    if let Err(err) = tokio::task::spawn_blocking(move || {
+                        for track in &liked_for_db {
+                            if let Err(db_err) = db.set_track_rating(track, LikeStatus::Like) {
+                                warn!(track_id = %track.id, %db_err, "failed to persist synced liked track");
+                            }
+                        }
+                    })
+                    .await
+                    {
+                        warn!(%err, "library sync DB persistence task failed");
+                    }
+                    let _ = internal_tx.send(InternalMessage::LibrarySynced {
+                        generation,
+                        notify_toast,
+                        snapshot: Box::new(snapshot),
+                    });
+                }
+                Err(YtmError::AuthRequired) => {
+                    if notify_toast {
+                        let _ = internal_tx.send(InternalMessage::LibraryMutationDone {
+                            changed: false,
+                            refresh_remote: false,
+                            toast: Some((
+                                ToastLevel::Warning,
+                                "YouTube Music session expired — please sign in again".to_owned(),
+                            )),
+                        });
+                    }
+                }
+                Err(err) => {
+                    if notify_toast {
+                        let _ = internal_tx.send(InternalMessage::LibraryMutationDone {
+                            changed: false,
+                            refresh_remote: false,
+                            toast: Some((
+                                ToastLevel::Error,
+                                format!("Library sync failed: {err}"),
+                            )),
+                        });
+                    } else {
+                        warn!(%err, "background library refresh failed");
+                    }
+                }
+            }
+        });
+    }
+
+    fn spawn_create_playlist(
+        &self,
+        title: String,
+        description: Option<String>,
+        is_local: bool,
+        initial_tracks: Vec<TrackId>,
+    ) {
+        let trimmed = title.trim().to_owned();
+        if trimmed.is_empty() {
+            self.bus.publish_event(AppEvent::Toast {
+                level: ToastLevel::Warning,
+                message: "Playlist title cannot be empty".to_owned(),
+            });
+            return;
+        }
+        let internal_tx = self.internal_tx.clone();
+        if is_local {
+            let db = self.deps.db.clone();
+            self.handle.spawn(async move {
+                let title_for_toast = trimmed.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    let tracks: Vec<Track> = initial_tracks
+                        .iter()
+                        .map(|track_id| {
+                            db.get_track(track_id)
+                                .ok()
+                                .flatten()
+                                .unwrap_or_else(|| Track::new(track_id.clone(), track_id.as_str()))
+                        })
+                        .collect();
+                    let playlist = db.create_local_playlist_with_tracks(
+                        &trimmed,
+                        description.as_deref(),
+                        &tracks,
+                    )?;
+                    Ok::<_, pear_storage::StorageError>(playlist.id)
+                })
+                .await;
+                match res {
+                    Ok(Ok(_)) => {
+                        let _ = internal_tx.send(InternalMessage::LibraryMutationDone {
+                            changed: true,
+                            refresh_remote: false,
+                            toast: Some((
+                                ToastLevel::Success,
+                                format!("Created local playlist '{title_for_toast}'"),
+                            )),
+                        });
+                    }
+                    Ok(Err(err)) => {
+                        let _ = internal_tx.send(InternalMessage::LibraryMutationDone {
+                            changed: false,
+                            refresh_remote: false,
+                            toast: Some((
+                                ToastLevel::Error,
+                                format!("Failed to create playlist: {err}"),
+                            )),
+                        });
+                    }
+                    Err(err) => {
+                        let _ = internal_tx.send(InternalMessage::LibraryMutationDone {
+                            changed: false,
+                            refresh_remote: false,
+                            toast: Some((
+                                ToastLevel::Error,
+                                format!("Playlist worker failed: {err}"),
+                            )),
+                        });
+                    }
+                }
+            });
+        } else {
+            let actions = Arc::clone(&self.deps.ytm_actions);
+            self.handle.spawn(async move {
+                match actions
+                    .create_playlist(
+                        &trimmed,
+                        description.as_deref().unwrap_or(""),
+                        PlaylistPrivacy::Private,
+                        &initial_tracks,
+                    )
+                    .await
+                {
+                    Ok(_) => {
+                        let _ = internal_tx.send(InternalMessage::LibraryMutationDone {
+                            changed: true,
+                            refresh_remote: true,
+                            toast: Some((
+                                ToastLevel::Success,
+                                format!("Created YouTube Music playlist '{trimmed}'"),
+                            )),
+                        });
+                    }
+                    Err(YtmError::AuthRequired) => {
+                        let _ = internal_tx.send(InternalMessage::LibraryMutationDone {
+                            changed: false,
+                            refresh_remote: false,
+                            toast: Some((
+                                ToastLevel::Warning,
+                                "Sign in to YouTube Music to create remote playlists".to_owned(),
+                            )),
+                        });
+                    }
+                    Err(err) => {
+                        let _ = internal_tx.send(InternalMessage::LibraryMutationDone {
+                            changed: false,
+                            refresh_remote: false,
+                            toast: Some((
+                                ToastLevel::Error,
+                                format!("Failed to create remote playlist: {err}"),
+                            )),
+                        });
+                    }
+                }
+            });
+        }
+    }
+
+    fn spawn_delete_playlist(&self, playlist_id: pear_core::PlaylistId) {
+        let internal_tx = self.internal_tx.clone();
+        if playlist_id.as_str().starts_with("local:") {
+            let db = self.deps.db.clone();
+            self.handle.spawn(async move {
+                let res =
+                    tokio::task::spawn_blocking(move || db.delete_local_playlist(&playlist_id))
+                        .await;
+                match res {
+                    Ok(Ok(true)) => {
+                        let _ = internal_tx.send(InternalMessage::LibraryMutationDone {
+                            changed: true,
+                            refresh_remote: false,
+                            toast: Some((ToastLevel::Info, "Deleted local playlist".to_owned())),
+                        });
+                    }
+                    Ok(Ok(false)) => {
+                        let _ = internal_tx.send(InternalMessage::LibraryMutationDone {
+                            changed: false,
+                            refresh_remote: false,
+                            toast: Some((ToastLevel::Warning, "Local playlist not found".to_owned())),
+                        });
+                    }
+                    Ok(Err(err)) => {
+                        let _ = internal_tx.send(InternalMessage::LibraryMutationDone {
+                            changed: false,
+                            refresh_remote: false,
+                            toast: Some((
+                                ToastLevel::Error,
+                                format!("Failed to delete playlist: {err}"),
+                            )),
+                        });
+                    }
+                    Err(err) => {
+                        let _ = internal_tx.send(InternalMessage::LibraryMutationDone {
+                            changed: false,
+                            refresh_remote: false,
+                            toast: Some((
+                                ToastLevel::Error,
+                                format!("Playlist worker failed: {err}"),
+                            )),
+                        });
+                    }
+                }
+            });
+        } else {
+            let actions = Arc::clone(&self.deps.ytm_actions);
+            self.handle.spawn(async move {
+                match actions.delete_playlist(&playlist_id).await {
+                    Ok(()) => {
+                        let _ = internal_tx.send(InternalMessage::LibraryMutationDone {
+                            changed: true,
+                            refresh_remote: true,
+                            toast: Some((
+                                ToastLevel::Info,
+                                "Deleted YouTube Music playlist".to_owned(),
+                            )),
+                        });
+                    }
+                    Err(YtmError::AuthRequired) => {
+                        let _ = internal_tx.send(InternalMessage::LibraryMutationDone {
+                            changed: false,
+                            refresh_remote: false,
+                            toast: Some((
+                                ToastLevel::Warning,
+                                "Sign in to YouTube Music to delete remote playlists".to_owned(),
+                            )),
+                        });
+                    }
+                    Err(err) => {
+                        let _ = internal_tx.send(InternalMessage::LibraryMutationDone {
+                            changed: false,
+                            refresh_remote: false,
+                            toast: Some((
+                                ToastLevel::Error,
+                                format!("Failed to delete remote playlist: {err}"),
+                            )),
+                        });
+                    }
+                }
+            });
+        }
+    }
+
+    fn spawn_add_tracks_to_playlist(
+        &self,
+        playlist_id: pear_core::PlaylistId,
+        tracks: Vec<Track>,
+    ) {
+        if tracks.is_empty() {
+            return;
+        }
+        let internal_tx = self.internal_tx.clone();
+        if playlist_id.as_str().starts_with("local:") {
+            let db = self.deps.db.clone();
+            self.handle.spawn(async move {
+                let count = tracks.len();
+                let res = tokio::task::spawn_blocking(move || {
+                    db.add_tracks_to_local_playlist(&playlist_id, &tracks)
+                })
+                .await;
+                match res {
+                    Ok(Ok(())) => {
+                        let _ = internal_tx.send(InternalMessage::LibraryMutationDone {
+                            changed: true,
+                            refresh_remote: false,
+                            toast: Some((
+                                ToastLevel::Success,
+                                format!("Added {count} track(s) to local playlist"),
+                            )),
+                        });
+                    }
+                    Ok(Err(err)) => {
+                        let _ = internal_tx.send(InternalMessage::LibraryMutationDone {
+                            changed: false,
+                            refresh_remote: false,
+                            toast: Some((
+                                ToastLevel::Error,
+                                format!("Failed to add tracks: {err}"),
+                            )),
+                        });
+                    }
+                    Err(err) => {
+                        let _ = internal_tx.send(InternalMessage::LibraryMutationDone {
+                            changed: false,
+                            refresh_remote: false,
+                            toast: Some((
+                                ToastLevel::Error,
+                                format!("Playlist worker failed: {err}"),
+                            )),
+                        });
+                    }
+                }
+            });
+        } else {
+            let actions = Arc::clone(&self.deps.ytm_actions);
+            self.handle.spawn(async move {
+                let ids: Vec<TrackId> = tracks.into_iter().map(|t| t.id).collect();
+                let count = ids.len();
+                match actions.add_tracks_to_playlist(&playlist_id, &ids).await {
+                    Ok(()) => {
+                        let _ = internal_tx.send(InternalMessage::LibraryMutationDone {
+                            changed: true,
+                            refresh_remote: true,
+                            toast: Some((
+                                ToastLevel::Success,
+                                format!("Added {count} track(s) to playlist"),
+                            )),
+                        });
+                    }
+                    Err(YtmError::AuthRequired) => {
+                        let _ = internal_tx.send(InternalMessage::LibraryMutationDone {
+                            changed: false,
+                            refresh_remote: false,
+                            toast: Some((
+                                ToastLevel::Warning,
+                                "Sign in to YouTube Music to edit remote playlists".to_owned(),
+                            )),
+                        });
+                    }
+                    Err(err) => {
+                        let _ = internal_tx.send(InternalMessage::LibraryMutationDone {
+                            changed: false,
+                            refresh_remote: false,
+                            toast: Some((
+                                ToastLevel::Error,
+                                format!("Failed to add tracks to playlist: {err}"),
+                            )),
+                        });
+                    }
+                }
+            });
+        }
+    }
+
+    fn spawn_remove_track_from_playlist(
+        &self,
+        playlist_id: pear_core::PlaylistId,
+        track_id: TrackId,
+        set_video_id: Option<String>,
+    ) {
+        let internal_tx = self.internal_tx.clone();
+        if playlist_id.as_str().starts_with("local:") {
+            let db = self.deps.db.clone();
+            self.handle.spawn(async move {
+                let res = tokio::task::spawn_blocking(move || {
+                    let preferred_pos = set_video_id.as_deref().and_then(|s| s.parse::<usize>().ok());
+                    db.remove_track_from_local_playlist_matching(
+                        &playlist_id,
+                        &track_id,
+                        preferred_pos,
+                    )
+                })
+                .await;
+                match res {
+                    Ok(Ok(())) => {
+                        let _ = internal_tx.send(InternalMessage::LibraryMutationDone {
+                            changed: true,
+                            refresh_remote: false,
+                            toast: Some((
+                                ToastLevel::Info,
+                                "Removed track from local playlist".to_owned(),
+                            )),
+                        });
+                    }
+                    Ok(Err(err)) => {
+                        let _ = internal_tx.send(InternalMessage::LibraryMutationDone {
+                            changed: false,
+                            refresh_remote: false,
+                            toast: Some((
+                                ToastLevel::Error,
+                                format!("Failed to remove track: {err}"),
+                            )),
+                        });
+                    }
+                    Err(err) => {
+                        let _ = internal_tx.send(InternalMessage::LibraryMutationDone {
+                            changed: false,
+                            refresh_remote: false,
+                            toast: Some((
+                                ToastLevel::Error,
+                                format!("Playlist worker failed: {err}"),
+                            )),
+                        });
+                    }
+                }
+            });
+        } else {
+            let Some(set_id) = set_video_id.filter(|s| !s.trim().is_empty()) else {
+                self.bus.publish_event(AppEvent::Toast {
+                    level: ToastLevel::Warning,
+                    message: "Track cannot be removed: missing playlist item ID".to_owned(),
+                });
+                return;
+            };
+            let actions = Arc::clone(&self.deps.ytm_actions);
+            self.handle.spawn(async move {
+                match actions
+                    .remove_track_from_playlist(&playlist_id, &track_id, &set_id)
+                    .await
+                {
+                    Ok(()) => {
+                        let _ = internal_tx.send(InternalMessage::LibraryMutationDone {
+                            changed: true,
+                            refresh_remote: true,
+                            toast: Some((
+                                ToastLevel::Info,
+                                "Removed track from playlist".to_owned(),
+                            )),
+                        });
+                    }
+                    Err(YtmError::AuthRequired) => {
+                        let _ = internal_tx.send(InternalMessage::LibraryMutationDone {
+                            changed: false,
+                            refresh_remote: false,
+                            toast: Some((
+                                ToastLevel::Warning,
+                                "Sign in to YouTube Music to edit remote playlists".to_owned(),
+                            )),
+                        });
+                    }
+                    Err(err) => {
+                        let _ = internal_tx.send(InternalMessage::LibraryMutationDone {
+                            changed: false,
+                            refresh_remote: false,
+                            toast: Some((
+                                ToastLevel::Error,
+                                format!("Failed to remove track from playlist: {err}"),
+                            )),
+                        });
+                    }
+                }
+            });
         }
     }
 
@@ -855,10 +1339,11 @@ impl AppController {
         let tx = self.internal_tx.clone();
         let track_id = track.id;
         let duration_ms = track.duration_ms;
+        let audio_quality = self.config.audio.audio_quality;
 
         self.handle.spawn(async move {
             let result = provider
-                .resolve_audio_stream(&track_id, AudioQuality::High)
+                .resolve_audio_stream(&track_id, audio_quality)
                 .await
                 .map_err(|err| err.to_string());
             let _ = tx.send(InternalMessage::StreamResolved {
@@ -1284,6 +1769,42 @@ impl AppController {
             AppCommand::RefreshAuth => {
                 self.enqueue_auth_op(AuthOp::Refresh);
             }
+            AppCommand::SyncLibrary => {
+                self.spawn_library_sync(true);
+            }
+            AppCommand::CreatePlaylist {
+                title,
+                description,
+                is_local,
+                initial_tracks,
+            } => {
+                self.spawn_create_playlist(title, description, is_local, initial_tracks);
+            }
+            AppCommand::DeletePlaylist { playlist_id } => {
+                self.spawn_delete_playlist(playlist_id);
+            }
+            AppCommand::AddTracksToPlaylist {
+                playlist_id,
+                tracks,
+            } => {
+                self.spawn_add_tracks_to_playlist(playlist_id, tracks);
+            }
+            AppCommand::RemoveTrackFromPlaylist {
+                playlist_id,
+                track_id,
+                set_video_id,
+            } => {
+                self.spawn_remove_track_from_playlist(playlist_id, track_id, set_video_id);
+            }
+            AppCommand::SetAudioQuality(quality) => {
+                if self.config.audio.audio_quality != quality {
+                    self.config.audio.audio_quality = quality;
+                    self.stream_resolver.set_quality(quality);
+                    self.persist_config_async();
+                    self.bus
+                        .publish_event(AppEvent::ConfigChanged(Box::new(self.config.clone())));
+                }
+            }
             AppCommand::UpdateConfig(mut new_config) => {
                 if new_config.validate().is_err() {
                     return;
@@ -1297,6 +1818,8 @@ impl AppController {
                 self.snapshot.volume = self.config.audio.volume;
                 self.snapshot.muted = self.config.audio.muted;
                 self.snapshot.playback_speed = self.config.audio.playback_speed;
+                self.stream_resolver
+                    .set_quality(self.config.audio.audio_quality);
                 let _ = self.deps.audio.set_volume(self.config.audio.volume);
                 let _ = self.deps.audio.set_muted(self.config.audio.muted);
                 let _ = self
@@ -1353,7 +1876,7 @@ impl AppController {
                             track_id: track_id.clone(),
                             resolved: resolved.into_audio_resolved(),
                             hint,
-                            resolver: Some(Arc::clone(&self.stream_resolver)),
+                            resolver: Some(Arc::clone(&self.stream_resolver) as Arc<dyn StreamUrlResolver>),
                         };
                         match self
                             .deps
@@ -1470,9 +1993,55 @@ impl AppController {
             },
             InternalMessage::AuthStateResolved { state, toast } => {
                 if let Some(next_state) = state {
+                    if !next_state.is_signed_in() {
+                        self.library_sync_gen = self.library_sync_gen.wrapping_add(1);
+                    }
                     self.auth_state = next_state.clone();
                     self.bus
                         .publish_event(AppEvent::AuthStateChanged(next_state));
+                }
+                if let Some((level, message)) = toast {
+                    self.bus.publish_event(AppEvent::Toast { level, message });
+                }
+            }
+            InternalMessage::LibrarySynced {
+                generation,
+                notify_toast,
+                snapshot,
+            } => {
+                if generation != self.library_sync_gen {
+                    debug!(generation, "ignoring stale library sync snapshot");
+                    return;
+                }
+                for track in &snapshot.liked_tracks {
+                    self.ratings_cache
+                        .insert(track.id.clone(), LikeStatus::Like);
+                }
+                self.queue.hydrate_ratings(&self.ratings_cache);
+                self.sync_snapshot_from_queue();
+                self.publish_queue_and_state();
+                self.bus.publish_event(AppEvent::LibrarySynced {
+                    playlists: snapshot.playlists,
+                    liked_tracks: snapshot.liked_tracks,
+                    history: snapshot.history,
+                });
+                if notify_toast {
+                    self.bus.publish_event(AppEvent::Toast {
+                        level: ToastLevel::Success,
+                        message: "YouTube Music library synced".to_owned(),
+                    });
+                }
+            }
+            InternalMessage::LibraryMutationDone {
+                changed,
+                refresh_remote,
+                toast,
+            } => {
+                if changed {
+                    self.bus.publish_event(AppEvent::LibraryChanged);
+                }
+                if refresh_remote {
+                    self.spawn_library_sync(false);
                 }
                 if let Some((level, message)) = toast {
                     self.bus.publish_event(AppEvent::Toast { level, message });
@@ -1559,12 +2128,13 @@ impl AppController {
                 let generation = self.crossfade_generation;
                 let provider = Arc::clone(&self.deps.provider);
                 let audio = self.deps.audio.clone();
-                let stream_resolver = Arc::clone(&self.stream_resolver);
+                let stream_resolver: Arc<dyn StreamUrlResolver> = Arc::clone(&self.stream_resolver) as Arc<dyn StreamUrlResolver>;
                 let tx = self.internal_tx.clone();
+                let audio_quality = self.config.audio.audio_quality;
 
                 self.handle.spawn(async move {
                     let resolved = match provider
-                        .resolve_audio_stream(&next_track.id, AudioQuality::High)
+                        .resolve_audio_stream(&next_track.id, audio_quality)
                         .await
                     {
                         Ok(r) => r,
@@ -2041,7 +2611,7 @@ mod tests {
         Album, AlbumId, Artist, ArtistId, BrowseSection, BufferedRange, Playlist, PlaylistId,
         PlaylistSummary, SearchFilter, SearchResults, SponsorCategory, SponsorSegment,
     };
-    use pear_ytm::{LibrarySnapshot, LyricsResult, MoodCategory, PlaylistPrivacy, YtmFuture};
+    use pear_ytm::{AudioQuality, LibrarySnapshot, LyricsResult, MoodCategory, PlaylistPrivacy, YtmFuture};
 
     use super::*;
 
@@ -2163,6 +2733,7 @@ mod tests {
     struct StubYtmProvider {
         radio_tracks: Vec<Track>,
         resolve_calls: Arc<AtomicUsize>,
+        resolved_qualities: Arc<Mutex<Vec<AudioQuality>>>,
         resolve_delay: Option<Duration>,
         botguard_active: bool,
     }
@@ -2228,12 +2799,16 @@ mod tests {
         fn resolve_audio_stream<'a>(
             &'a self,
             _track_id: &'a TrackId,
-            _quality: AudioQuality,
+            quality: AudioQuality,
         ) -> YtmFuture<'a, ResolvedAudioStream> {
             let calls = Arc::clone(&self.resolve_calls);
+            let qualities = Arc::clone(&self.resolved_qualities);
             let delay = self.resolve_delay;
             Box::pin(async move {
                 calls.fetch_add(1, Ordering::AcqRel);
+                if let Ok(mut guard) = qualities.lock() {
+                    guard.push(quality);
+                }
                 if let Some(d) = delay {
                     tokio::time::sleep(d).await;
                 }
@@ -2272,6 +2847,7 @@ mod tests {
             provider: Arc::new(StubYtmProvider {
                 radio_tracks,
                 resolve_calls,
+                resolved_qualities: Arc::new(Mutex::new(Vec::new())),
                 resolve_delay,
                 botguard_active: false,
             }),
@@ -3005,6 +3581,7 @@ mod tests {
         deps_active.provider = Arc::new(StubYtmProvider {
             radio_tracks: Vec::new(),
             resolve_calls: Arc::new(AtomicUsize::new(0)),
+            resolved_qualities: Arc::new(Mutex::new(Vec::new())),
             resolve_delay: None,
             botguard_active: true,
         });
@@ -3471,6 +4048,230 @@ mod tests {
         .await?;
         assert_eq!(final_state, AuthState::SignedOut);
         assert!(secrets.get_ytm_cookies()?.is_none());
+
+        let (done_tx, done_rx) = flume::bounded(1);
+        bus.send_command(AppCommand::Shutdown(done_tx))?;
+        let _ = tokio::time::timeout(Duration::from_secs(2), done_rx.recv_async()).await;
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn set_audio_quality_updates_config_and_dynamic_stream_resolver() -> anyhow::Result<()> {
+        let root = temp_test_dir("audio-quality");
+        let (bus, _cmd_rx) = EventBus::new();
+        let events = bus.subscribe_events();
+        let handle = Handle::current();
+        let (deps, _db, _store) = make_test_deps(&bus, &handle, &root, Vec::new())?;
+        let (tx, _rx) = flume::unbounded();
+        let mut ctrl = AppController::new(handle, bus, AppConfig::default(), deps, tx);
+
+        assert_eq!(ctrl.config.audio.audio_quality, AudioQuality::High);
+        assert_eq!(ctrl.stream_resolver.quality(), AudioQuality::High);
+
+        ctrl.handle_command(AppCommand::SetAudioQuality(AudioQuality::Best));
+        assert_eq!(ctrl.config.audio.audio_quality, AudioQuality::Best);
+        assert_eq!(ctrl.stream_resolver.quality(), AudioQuality::Best);
+
+        let evt = tokio::time::timeout(Duration::from_secs(1), events.recv_async()).await??;
+        assert!(matches!(
+            evt,
+            AppEvent::ConfigChanged(cfg) if cfg.audio.audio_quality == AudioQuality::Best
+        ));
+
+        ctrl.deps.audio.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sync_library_and_local_playlist_crud_emit_expected_events() -> anyhow::Result<()> {
+        let root = temp_test_dir("library-crud");
+        let (bus, cmd_rx) = EventBus::new();
+        let events = bus.subscribe_events();
+        let handle = Handle::current();
+        let actions: Arc<dyn YtmActions> = Arc::new(MockYtmActions::new(MockLikeOutcome::Ok));
+        let db = StorageDb::open_in_memory()?;
+        let (deps, db_ref, _store) =
+            make_test_deps_with(&bus, &handle, &root, Vec::new(), None, actions, db)?;
+        spawn_app_controller(&handle, bus.clone(), cmd_rx, AppConfig::default(), deps);
+
+        // Wait for startup AuthStateChanged(SignedOut).
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(AppEvent::AuthStateChanged(_)) = events.recv_async().await {
+                    break;
+                }
+            }
+        })
+        .await?;
+
+        // SyncLibrary while signed out emits warning toast.
+        bus.send_command(AppCommand::SyncLibrary)?;
+        let warn_msg = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(AppEvent::Toast {
+                    level: ToastLevel::Warning,
+                    message,
+                }) = events.recv_async().await
+                {
+                    break message;
+                }
+            }
+        })
+        .await?;
+        assert!(warn_msg.contains("Sign in"));
+
+        // Create a local playlist, add a track, remove it, and delete the playlist.
+        bus.send_command(AppCommand::CreatePlaylist {
+            title: "Road Trip".to_owned(),
+            description: Some("Long drive".to_owned()),
+            is_local: true,
+            initial_tracks: Vec::new(),
+        })?;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(AppEvent::LibraryChanged) = events.recv_async().await {
+                    break;
+                }
+            }
+        })
+        .await?;
+
+        let lists = db_ref.list_local_playlists()?;
+        assert_eq!(lists.len(), 1);
+        let pl_id = lists[0].id.clone();
+        assert_eq!(lists[0].title, "Road Trip");
+
+        let sample_track = Track::new(TrackId::new("trk_1"), "Highway Song");
+        bus.send_command(AppCommand::AddTracksToPlaylist {
+            playlist_id: pl_id.clone(),
+            tracks: vec![sample_track.clone()],
+        })?;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(AppEvent::LibraryChanged) = events.recv_async().await {
+                    break;
+                }
+            }
+        })
+        .await?;
+        let loaded = db_ref.get_local_playlist(&pl_id)?;
+        assert_eq!(loaded.as_ref().map(|p| p.tracks.len()), Some(1));
+
+        bus.send_command(AppCommand::RemoveTrackFromPlaylist {
+            playlist_id: pl_id.clone(),
+            track_id: sample_track.id.clone(),
+            set_video_id: None,
+        })?;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(AppEvent::LibraryChanged) = events.recv_async().await {
+                    break;
+                }
+            }
+        })
+        .await?;
+        let after_rm = db_ref.get_local_playlist(&pl_id)?;
+        assert_eq!(after_rm.as_ref().map(|p| p.tracks.len()), Some(0));
+
+        bus.send_command(AppCommand::DeletePlaylist {
+            playlist_id: pl_id.clone(),
+        })?;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(AppEvent::LibraryChanged) = events.recv_async().await {
+                    break;
+                }
+            }
+        })
+        .await?;
+        assert!(db_ref.list_local_playlists()?.is_empty());
+
+        // Remote remove without set_video_id warns cleanly.
+        bus.send_command(AppCommand::RemoveTrackFromPlaylist {
+            playlist_id: pear_core::PlaylistId::new("PLremote123"),
+            track_id: sample_track.id.clone(),
+            set_video_id: None,
+        })?;
+        let missing_id_msg = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(AppEvent::Toast {
+                    level: ToastLevel::Warning,
+                    message,
+                }) = events.recv_async().await
+                {
+                    break message;
+                }
+            }
+        })
+        .await?;
+        assert!(missing_id_msg.contains("missing playlist item ID"));
+
+        let (done_tx, done_rx) = flume::bounded(1);
+        bus.send_command(AppCommand::Shutdown(done_tx))?;
+        let _ = tokio::time::timeout(Duration::from_secs(2), done_rx.recv_async()).await;
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn set_audio_quality_is_passed_to_resolve_audio_stream() -> anyhow::Result<()> {
+        let root = temp_test_dir("audio-quality-resolve");
+        std::fs::create_dir_all(&root)?;
+        let (bus, cmd_rx) = EventBus::new();
+        let events = bus.subscribe_events();
+        let db = StorageDb::open(root.join("pear.db"))?;
+        let resolve_calls = Arc::new(AtomicUsize::new(0));
+        let resolved_qualities = Arc::new(Mutex::new(Vec::new()));
+        let (mut deps, _db, _cfg) = make_test_deps_full(
+            &bus,
+            &Handle::current(),
+            &root,
+            Vec::new(),
+            Arc::clone(&resolve_calls),
+            None,
+            Arc::new(MockYtmActions::new(MockLikeOutcome::Ok)),
+            db,
+        )?;
+        deps.provider = Arc::new(StubYtmProvider {
+            radio_tracks: Vec::new(),
+            resolve_calls: Arc::clone(&resolve_calls),
+            resolved_qualities: Arc::clone(&resolved_qualities),
+            resolve_delay: None,
+            botguard_active: false,
+        });
+
+        spawn_app_controller(&Handle::current(), bus.clone(), cmd_rx, AppConfig::default(), deps);
+
+        bus.send_command(AppCommand::SetAudioQuality(AudioQuality::Best))?;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(AppEvent::ConfigChanged(cfg)) = events.recv_async().await
+                    && cfg.audio.audio_quality == AudioQuality::Best
+                {
+                    break;
+                }
+            }
+        })
+        .await?;
+
+        bus.send_command(AppCommand::PlayTracks {
+            tracks: vec![Track::new(TrackId::new("qual-track"), "Quality Check")],
+            start_index: 0,
+        })?;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while resolve_calls.load(Ordering::Acquire) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+
+        let seen = resolved_qualities
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        assert_eq!(seen, vec![AudioQuality::Best]);
 
         let (done_tx, done_rx) = flume::bounded(1);
         bus.send_command(AppCommand::Shutdown(done_tx))?;

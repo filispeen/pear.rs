@@ -32,13 +32,26 @@ pub fn render_library(shell: &AppShell, cx: &mut Context<AppShell>) -> impl Into
                         .child("Library"),
                 )
                 .child(
-                    Button::new("library-refresh")
-                        .outline()
-                        .small()
-                        .label("Refresh")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.load_library(cx);
-                        })),
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            Button::new("library-sync-ytm")
+                                .outline()
+                                .small()
+                                .label("Sync YTM")
+                                .on_click(cx.listener(|this, _, _, _| {
+                                    this.dispatch(AppCommand::SyncLibrary);
+                                })),
+                        )
+                        .child(
+                            Button::new("library-refresh")
+                                .outline()
+                                .small()
+                                .label("Refresh")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.load_library(cx);
+                                })),
+                        ),
                 ),
         )
         .child(
@@ -93,8 +106,15 @@ pub fn render_library(shell: &AppShell, cx: &mut Context<AppShell>) -> impl Into
 }
 
 fn render_playlists_tab(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElement {
-    let local_playlists = shell.library_store.read(cx).local_playlists.clone();
-    if local_playlists.is_empty() {
+    let (local_playlists, synced_playlists) = {
+        let lib = shell.library_store.read(cx);
+        (lib.local_playlists.clone(), lib.synced_playlists.clone())
+    };
+    let all_playlists: Vec<_> = synced_playlists
+        .into_iter()
+        .chain(local_playlists)
+        .collect();
+    if all_playlists.is_empty() {
         return v_flex()
             .p_6()
             .gap_2()
@@ -106,18 +126,18 @@ fn render_playlists_tab(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElem
                 div()
                     .text_sm()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child("No local playlists yet"),
+                    .child("No playlists yet"),
             )
             .child(
                 div()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child("Local SQLite playlists will appear here."),
+                    .child("Local playlists and synced YouTube Music playlists will appear here."),
             )
             .into_any_element();
     }
 
-    let cards: Vec<_> = local_playlists
+    let cards: Vec<_> = all_playlists
         .iter()
         .enumerate()
         .map(|(idx, pl)| {
@@ -126,10 +146,11 @@ fn render_playlists_tab(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElem
                 .map(std::path::Path::to_path_buf);
             let subtitle = match pl.track_count {
                 Some(n) => format!("{n} tracks"),
-                None => "Local playlist".to_owned(),
+                None if pl.is_local => "Local playlist".to_owned(),
+                None => "YouTube Music".to_owned(),
             };
             track_list::render_nav_card(
-                "lib-local-pl",
+                "lib-pl",
                 idx,
                 pl.title.clone(),
                 subtitle,
@@ -215,7 +236,12 @@ fn render_liked_tab(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElement 
 }
 
 fn render_history_tab(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElement {
-    let count = shell.library_store.read(cx).play_history.len();
+    let (local_count, synced_count) = {
+        let lib = shell.library_store.read(cx);
+        (lib.play_history.len(), lib.synced_history.len())
+    };
+    let use_synced = local_count == 0 && synced_count > 0;
+    let count = if use_synced { synced_count } else { local_count };
     if count == 0 {
         return v_flex()
             .p_6()
@@ -227,7 +253,7 @@ fn render_history_tab(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElemen
                 div()
                     .text_sm()
                     .text_color(cx.theme().muted_foreground)
-                    .child("Playback history is empty. Play a song to record it here."),
+                    .child("Playback history is empty. Play a song or sync your YouTube Music library."),
             )
             .into_any_element();
     }
@@ -235,14 +261,18 @@ fn render_history_tab(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElemen
     uniform_list(
         "lib-history-list",
         count,
-        cx.processor(|this, range: Range<usize>, _window, cx| {
+        cx.processor(move |this, range: Range<usize>, _window, cx| {
             let (current_id, slice): (Option<_>, Vec<_>) = {
                 let player = this.player_store.read(cx);
                 let library = this.library_store.read(cx);
                 let current_id = player.snapshot.current_track.as_ref().map(|t| t.id.clone());
                 let rows = range
                     .filter_map(|idx| {
-                        let track = library.play_history.get(idx)?.track.clone();
+                        let track = if use_synced {
+                            library.synced_history.get(idx)?.clone()
+                        } else {
+                            library.play_history.get(idx)?.track.clone()
+                        };
                         let cover_path = track
                             .best_thumbnail(120)
                             .and_then(|t| player.cover_path(&t.url))
@@ -262,13 +292,12 @@ fn render_history_tab(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElemen
                     cover_path.as_deref(),
                     is_playing,
                     move |this, cx| {
-                        let tracks: Vec<Track> = this
-                            .library_store
-                            .read(cx)
-                            .play_history
-                            .iter()
-                            .map(|h| h.track.clone())
-                            .collect();
+                        let lib = this.library_store.read(cx);
+                        let tracks: Vec<Track> = if use_synced {
+                            lib.synced_history.clone()
+                        } else {
+                            lib.play_history.iter().map(|h| h.track.clone()).collect()
+                        };
                         if idx < tracks.len() {
                             this.dispatch(AppCommand::PlayTracks {
                                 tracks,

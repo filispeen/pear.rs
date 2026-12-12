@@ -1,3 +1,4 @@
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
@@ -16,6 +17,8 @@ use rustypipe::model::richtext::ToPlaintext as _;
 use rustypipe::param::Country;
 use tracing::{debug, warn};
 
+use crate::actions::WEB_REMIX_CLIENT_VERSION;
+use crate::auth::{YTM_ORIGIN, YtmAuthManager};
 use crate::error::{YtmError, YtmResult};
 use crate::provider::{LyricsResult, MoodCategory, YtmFuture, YtmProvider};
 use crate::stream_select::{
@@ -82,6 +85,7 @@ pub struct RustyPipeYtmProvider {
     http: reqwest::Client,
     botguard_active: Arc<AtomicBool>,
     visitor_data_cache: Arc<tokio::sync::Mutex<Option<(String, Instant)>>>,
+    auth: Option<YtmAuthManager>,
 }
 
 fn build_http_client() -> Result<reqwest::Client, reqwest::Error> {
@@ -100,6 +104,7 @@ impl RustyPipeYtmProvider {
             http: build_http_client().unwrap_or_else(|_| reqwest::Client::new()),
             botguard_active: Arc::new(AtomicBool::new(false)),
             visitor_data_cache: Arc::new(tokio::sync::Mutex::new(None)),
+            auth: None,
         }
     }
 
@@ -126,6 +131,7 @@ impl RustyPipeYtmProvider {
             http,
             botguard_active: Arc::new(AtomicBool::new(botguard_bin.is_some())),
             visitor_data_cache: Arc::new(tokio::sync::Mutex::new(None)),
+            auth: None,
         })
     }
 
@@ -144,6 +150,7 @@ impl RustyPipeYtmProvider {
             http,
             botguard_active: Arc::new(AtomicBool::new(botguard_bin.is_some())),
             visitor_data_cache: Arc::new(tokio::sync::Mutex::new(None)),
+            auth: None,
         })
     }
 
@@ -158,6 +165,74 @@ impl RustyPipeYtmProvider {
     #[must_use]
     pub fn inner_client(&self) -> &RustyPipe {
         &self.client
+    }
+
+    /// Attaches a [`YtmAuthManager`] so authenticated `WEB_REMIX` browse requests
+    /// (playlist `setVideoId` enrichment, personalized Home feed) can reuse stored cookies.
+    #[must_use]
+    pub fn with_auth(mut self, auth: YtmAuthManager) -> Self {
+        self.auth = Some(auth);
+        self
+    }
+
+    async fn post_authenticated_web_remix_browse(
+        &self,
+        browse_id: &str,
+    ) -> Option<serde_json::Value> {
+        let auth = self.auth.clone()?;
+        let creds = tokio::task::spawn_blocking(move || auth.load_cookies())
+            .await
+            .ok()?
+            .ok()??;
+        let auth_header = creds.authorization_header(YTM_ORIGIN);
+        let payload = serde_json::json!({
+            "context": {
+                "client": {
+                    "clientName": "WEB_REMIX",
+                    "clientVersion": WEB_REMIX_CLIENT_VERSION,
+                    "hl": "en",
+                    "gl": "US",
+                }
+            },
+            "browseId": browse_id,
+        });
+        let resp = self
+            .http
+            .post(WEB_REMIX_BROWSE_URL)
+            .timeout(Duration::from_secs(10))
+            .header(reqwest::header::COOKIE, creds.cookie_header())
+            .header(reqwest::header::AUTHORIZATION, auth_header)
+            .header(reqwest::header::ORIGIN, YTM_ORIGIN)
+            .header(reqwest::header::REFERER, format!("{YTM_ORIGIN}/"))
+            .header("X-Origin", YTM_ORIGIN)
+            .header("X-YouTube-Client-Name", "67")
+            .header("X-YouTube-Client-Version", WEB_REMIX_CLIENT_VERSION)
+            .header("X-Goog-AuthUser", "0")
+            .json(&payload)
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            debug!(
+                browse_id,
+                status = %resp.status(),
+                "authenticated WEB_REMIX browse returned non-success status"
+            );
+            return None;
+        }
+        resp.json().await.ok()
+    }
+
+    async fn fetch_playlist_set_video_ids(&self, playlist_id: &str) -> Vec<(String, String)> {
+        let browse_id = if playlist_id.starts_with("VL") {
+            playlist_id.to_owned()
+        } else {
+            format!("VL{playlist_id}")
+        };
+        let Some(payload) = self.post_authenticated_web_remix_browse(&browse_id).await else {
+            return Vec::new();
+        };
+        parse_playlist_set_video_ids(&payload)
     }
 
     async fn get_visitor_data(&self, force_refresh: bool) -> Option<String> {
@@ -681,12 +756,18 @@ impl YtmProvider for RustyPipeYtmProvider {
                 .music_playlist(&playlist_id)
                 .await
                 .map_err(map_rp_error)?;
-            let tracks: Vec<Track> = playlist
+            let mut tracks: Vec<Track> = playlist
                 .tracks
                 .items
                 .into_iter()
                 .map(map_track_item)
                 .collect();
+            if self.auth.is_some() && !tracks.is_empty() {
+                let pairs = self.fetch_playlist_set_video_ids(&playlist.id).await;
+                if !pairs.is_empty() {
+                    apply_playlist_set_video_ids(&mut tracks, &pairs);
+                }
+            }
             let track_count = playlist
                 .track_count
                 .and_then(|c| usize::try_from(c).ok())
@@ -1181,9 +1262,83 @@ fn map_track_item(item: rp::TrackItem) -> Track {
         duration_ms: item.duration.map(|s| u64::from(s).saturating_mul(1_000)),
         thumbnails,
         is_explicit: false,
-        is_available: true,
+        is_available: !item.unavailable,
         like_status: LikeStatus::Indifferent,
         playlist_set_video_id: None,
+    }
+}
+
+fn parse_playlist_set_video_ids(value: &serde_json::Value) -> Vec<(String, String)> {
+    fn find_shelf(node: &serde_json::Value) -> Option<&serde_json::Value> {
+        match node {
+            serde_json::Value::Object(map) => {
+                if let Some(shelf) = map.get("musicPlaylistShelfRenderer") {
+                    return Some(shelf);
+                }
+                for child in map.values() {
+                    if let Some(found) = find_shelf(child) {
+                        return Some(found);
+                    }
+                }
+                None
+            }
+            serde_json::Value::Array(items) => items.iter().find_map(find_shelf),
+            _ => None,
+        }
+    }
+    fn visit(node: &serde_json::Value, out: &mut Vec<(String, String)>) {
+        match node {
+            serde_json::Value::Object(map) => {
+                if let Some(item) = map.get("musicResponsiveListItemRenderer") {
+                    let video_id = item
+                        .pointer("/playlistItemData/videoId")
+                        .and_then(serde_json::Value::as_str);
+                    let set_video_id = item
+                        .pointer("/playlistItemData/playlistSetVideoId")
+                        .and_then(serde_json::Value::as_str);
+                    if let (Some(vid), Some(set_id)) = (video_id, set_video_id)
+                        && !vid.trim().is_empty()
+                        && !set_id.trim().is_empty()
+                    {
+                        out.push((vid.to_owned(), set_id.to_owned()));
+                    }
+                    return;
+                }
+                for child in map.values() {
+                    visit(child, out);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for child in items {
+                    visit(child, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let target = find_shelf(value).unwrap_or(value);
+    let mut out = Vec::new();
+    visit(target, &mut out);
+    out
+}
+
+fn apply_playlist_set_video_ids(tracks: &mut [Track], pairs: &[(String, String)]) {
+    let mut queues: HashMap<&str, VecDeque<&str>> = HashMap::new();
+    for (video_id, set_video_id) in pairs {
+        queues
+            .entry(video_id.as_str())
+            .or_default()
+            .push_back(set_video_id.as_str());
+    }
+    for track in tracks {
+        if track.playlist_set_video_id.is_some() {
+            continue;
+        }
+        if let Some(q) = queues.get_mut(track.id.as_str())
+            && let Some(set_id) = q.pop_front()
+        {
+            track.playlist_set_video_id = Some(set_id.to_owned());
+        }
     }
 }
 
@@ -1291,6 +1446,7 @@ const VISIONOS_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3
 const VISIONOS_CLIENT_NAME_HEADER: &str = "101";
 const VISIONOS_CLIENT_VERSIONS: [&str; 3] = ["1.02", "1.03", "1.01"];
 const VISITOR_DATA_TTL: Duration = Duration::from_secs(6 * 60 * 60);
+const WEB_REMIX_BROWSE_URL: &str = "https://music.youtube.com/youtubei/v1/browse?prettyPrint=false";
 const VISIONOS_REQUEST_TIMEOUT: Duration = Duration::from_secs(6);
 
 fn strip_xssi_prefix(raw: &str) -> &str {
@@ -2008,5 +2164,67 @@ mod tests {
             assert_eq!(stream.url, "https://cdn.example/opus-160");
             assert!(stream.is_opus);
         }
+    }
+
+    #[test]
+    fn playlist_set_video_ids_parse_and_apply_in_order_for_duplicates() {
+        let payload = serde_json::json!({
+            "contents": {
+                "twoColumnBrowseResultsRenderer": {
+                    "secondaryContents": {
+                        "sectionListRenderer": {
+                            "contents": [{
+                                "musicPlaylistShelfRenderer": {
+                                    "contents": [
+                                        {
+                                            "musicResponsiveListItemRenderer": {
+                                                "playlistItemData": {
+                                                    "videoId": "vidA",
+                                                    "playlistSetVideoId": "set_1"
+                                                }
+                                            }
+                                        },
+                                        {
+                                            "musicResponsiveListItemRenderer": {
+                                                "playlistItemData": {
+                                                    "videoId": "vidB",
+                                                    "playlistSetVideoId": "set_2"
+                                                }
+                                            }
+                                        },
+                                        {
+                                            "musicResponsiveListItemRenderer": {
+                                                "playlistItemData": {
+                                                    "videoId": "vidA",
+                                                    "playlistSetVideoId": "set_3"
+                                                }
+                                            }
+                                        }
+                                    ]
+                                }
+                            }]
+                        }
+                    }
+                }
+            }
+        });
+        let pairs = parse_playlist_set_video_ids(&payload);
+        assert_eq!(
+            pairs,
+            vec![
+                ("vidA".to_owned(), "set_1".to_owned()),
+                ("vidB".to_owned(), "set_2".to_owned()),
+                ("vidA".to_owned(), "set_3".to_owned()),
+            ]
+        );
+        let mut tracks = vec![
+            Track::new(TrackId::new("vidA"), "A1"),
+            Track::new(TrackId::new("vidB"), "B"),
+            Track::new(TrackId::new("vidA"), "A2"),
+        ];
+        apply_playlist_set_video_ids(&mut tracks, &pairs);
+        assert_eq!(tracks[0].playlist_set_video_id.as_deref(), Some("set_1"));
+        assert_eq!(tracks[1].playlist_set_video_id.as_deref(), Some("set_2"));
+        assert_eq!(tracks[2].playlist_set_video_id.as_deref(), Some("set_3"));
     }
 }

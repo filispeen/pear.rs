@@ -226,7 +226,9 @@ impl PlayerStore {
             | AppEvent::Toast { .. }
             | AppEvent::BotguardStatusChanged(_)
             | AppEvent::PluginSecretStatusChanged { .. }
-            | AppEvent::AuthStateChanged(_) => false,
+            | AppEvent::AuthStateChanged(_)
+            | AppEvent::LibrarySynced { .. }
+            | AppEvent::LibraryChanged => false,
         }
     }
 }

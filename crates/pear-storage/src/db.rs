@@ -388,6 +388,187 @@ impl StorageDb {
         Ok(())
     }
 
+    /// Atomically creates a local playlist and inserts all initial tracks in one transaction.
+    pub fn create_local_playlist_with_tracks(
+        &self,
+        title: &str,
+        description: Option<&str>,
+        tracks: &[Track],
+    ) -> StorageResult<Playlist> {
+        let trimmed = title.trim();
+        if trimmed.is_empty() {
+            return Err(StorageError::InvalidData(
+                "local playlist title cannot be empty".to_owned(),
+            ));
+        }
+        let id = PlaylistId::new(format!("local:{}", Uuid::new_v4()));
+        let now = Timestamp::now();
+        let now_ms = now.as_millisecond();
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO local_playlists (id, title, description, created_at_ms, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![id.as_str(), trimmed, description, now_ms, now_ms],
+        )?;
+        for (idx, track) in tracks.iter().enumerate() {
+            let pos = i64::try_from(idx)
+                .map_err(|_| StorageError::InvalidData("playlist index overflow".to_owned()))?;
+            let track_json = serde_json::to_string(track)?;
+            tx.execute(
+                "INSERT INTO local_playlist_tracks (playlist_id, position, track_id, track_json, added_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![id.as_str(), pos, track.id.as_str(), track_json, now_ms],
+            )?;
+        }
+        tx.commit()?;
+        let thumbnails = tracks
+            .first()
+            .map(|t| t.thumbnails.clone())
+            .unwrap_or_default();
+        Ok(Playlist {
+            id,
+            title: trimmed.to_owned(),
+            author: None,
+            description: description.map(str::to_owned),
+            thumbnails,
+            track_count: Some(tracks.len()),
+            tracks: tracks.to_vec(),
+            is_local: true,
+            updated_at: Some(now),
+        })
+    }
+
+    /// Atomically appends multiple tracks to a local playlist in a single transaction.
+    pub fn add_tracks_to_local_playlist(
+        &self,
+        playlist_id: &PlaylistId,
+        tracks: &[Track],
+    ) -> StorageResult<()> {
+        if tracks.is_empty() {
+            return Ok(());
+        }
+        let now_ms = Timestamp::now().as_millisecond();
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let exists: bool = tx
+            .query_row(
+                "SELECT 1 FROM local_playlists WHERE id = ?1",
+                params![playlist_id.as_str()],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if !exists {
+            return Err(StorageError::NotFound(playlist_id.as_str().to_owned()));
+        }
+        let start_pos: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(position) + 1, 0) FROM local_playlist_tracks WHERE playlist_id = ?1",
+            params![playlist_id.as_str()],
+            |row| row.get(0),
+        )?;
+        for (offset, track) in tracks.iter().enumerate() {
+            let next_pos = start_pos
+                + i64::try_from(offset)
+                    .map_err(|_| StorageError::InvalidData("playlist offset overflow".to_owned()))?;
+            let track_json = serde_json::to_string(track)?;
+            tx.execute(
+                "INSERT INTO local_playlist_tracks (playlist_id, position, track_id, track_json, added_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![playlist_id.as_str(), next_pos, track.id.as_str(), track_json, now_ms],
+            )?;
+        }
+        tx.execute(
+            "UPDATE local_playlists SET updated_at_ms = ?1 WHERE id = ?2",
+            params![now_ms, playlist_id.as_str()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Atomically removes a track matching `track_id` (preferring `preferred_pos` if it matches)
+    /// from a local playlist and compacts indices inside a single transaction.
+    pub fn remove_track_from_local_playlist_matching(
+        &self,
+        playlist_id: &PlaylistId,
+        track_id: &TrackId,
+        preferred_pos: Option<usize>,
+    ) -> StorageResult<()> {
+        let now_ms = Timestamp::now().as_millisecond();
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let exists: bool = tx
+            .query_row(
+                "SELECT 1 FROM local_playlists WHERE id = ?1",
+                params![playlist_id.as_str()],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if !exists {
+            return Err(StorageError::NotFound(playlist_id.as_str().to_owned()));
+        }
+        let target_pos: Option<i64> = if let Some(pref) = preferred_pos
+            && let Ok(pref_i64) = i64::try_from(pref)
+        {
+            tx.query_row(
+                "SELECT position FROM local_playlist_tracks
+                 WHERE playlist_id = ?1 AND position = ?2 AND track_id = ?3",
+                params![playlist_id.as_str(), pref_i64, track_id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?
+        } else {
+            None
+        };
+        let pos_i64 = match target_pos {
+            Some(p) => p,
+            None => tx
+                .query_row(
+                    "SELECT position FROM local_playlist_tracks
+                     WHERE playlist_id = ?1 AND track_id = ?2
+                     ORDER BY position ASC LIMIT 1",
+                    params![playlist_id.as_str(), track_id.as_str()],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .ok_or_else(|| StorageError::NotFound(track_id.as_str().to_owned()))?,
+        };
+
+        tx.execute(
+            "DELETE FROM local_playlist_tracks WHERE playlist_id = ?1 AND position = ?2",
+            params![playlist_id.as_str(), pos_i64],
+        )?;
+
+        let mut remaining_positions = Vec::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT position FROM local_playlist_tracks
+                 WHERE playlist_id = ?1 AND position > ?2
+                 ORDER BY position ASC",
+            )?;
+            let rows = stmt.query_map(params![playlist_id.as_str(), pos_i64], |row| {
+                row.get::<_, i64>(0)
+            })?;
+            for row in rows {
+                remaining_positions.push(row?);
+            }
+        }
+        for old_pos in remaining_positions {
+            tx.execute(
+                "UPDATE local_playlist_tracks SET position = ?1
+                 WHERE playlist_id = ?2 AND position = ?3",
+                params![old_pos - 1, playlist_id.as_str(), old_pos],
+            )?;
+        }
+        tx.execute(
+            "UPDATE local_playlists SET updated_at_ms = ?1 WHERE id = ?2",
+            params![now_ms, playlist_id.as_str()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Removes the track at `position` from a local playlist and compacts indices.
     pub fn remove_track_from_local_playlist(
         &self,

@@ -6,10 +6,11 @@ use tracing::{debug, trace, warn};
 const EVENT_SUBSCRIBER_CAPACITY: usize = 256;
 const POSITION_TICK_HIGH_WATERMARK: usize = 192;
 
-use crate::config::{AppConfig, PluginsConfig};
+use crate::config::{AppConfig, AudioQuality, PluginsConfig};
 use crate::error::{CoreError, CoreResult};
-use crate::models::{AuthState};
-use crate::models::{LikeStatus, QueueEntry, RepeatMode, Track, TrackId};
+use crate::models::{
+    AuthState, LikeStatus, PlaylistId, PlaylistSummary, QueueEntry, RepeatMode, Track, TrackId,
+};
 use crate::state::{PlayerSnapshot, SponsorSegment};
 
 /// Severity level for UI toast notifications.
@@ -78,6 +79,32 @@ pub enum AppCommand {
     ImportCookiesTxt(String),
     SignOut,
     RefreshAuth,
+    SyncLibrary,
+    CreatePlaylist {
+        title: String,
+        description: Option<String>,
+        is_local: bool,
+        initial_tracks: Vec<TrackId>,
+    },
+    DeletePlaylist {
+        playlist_id: PlaylistId,
+    },
+    AddTracksToPlaylist {
+        playlist_id: PlaylistId,
+        tracks: Vec<Track>,
+    },
+    /// Removes a track from a playlist.
+    ///
+    /// For remote YouTube Music playlists, `set_video_id` must be the track's
+    /// `playlistSetVideoId`. For `local:` SQLite playlists, `set_video_id` may
+    /// optionally specify a 0-based stringified position hint; otherwise the
+    /// first matching `track_id` is removed.
+    RemoveTrackFromPlaylist {
+        playlist_id: PlaylistId,
+        track_id: TrackId,
+        set_video_id: Option<String>,
+    },
+    SetAudioQuality(AudioQuality),
     UpdateConfig(Box<AppConfig>),
     Shutdown(Sender<()>),
 }
@@ -153,6 +180,40 @@ impl std::fmt::Debug for AppCommand {
             Self::RequestDownload(t) => f.debug_tuple("RequestDownload").field(&t.id).finish(),
             Self::SignOut => f.write_str("SignOut"),
             Self::RefreshAuth => f.write_str("RefreshAuth"),
+            Self::SyncLibrary => f.write_str("SyncLibrary"),
+            Self::CreatePlaylist {
+                title,
+                is_local,
+                initial_tracks,
+                ..
+            } => f
+                .debug_struct("CreatePlaylist")
+                .field("title", title)
+                .field("is_local", is_local)
+                .field("initial_tracks_len", &initial_tracks.len())
+                .finish(),
+            Self::DeletePlaylist { playlist_id } => f
+                .debug_struct("DeletePlaylist")
+                .field("playlist_id", playlist_id)
+                .finish(),
+            Self::AddTracksToPlaylist {
+                playlist_id,
+                tracks,
+            } => f
+                .debug_struct("AddTracksToPlaylist")
+                .field("playlist_id", playlist_id)
+                .field("tracks_len", &tracks.len())
+                .finish(),
+            Self::RemoveTrackFromPlaylist {
+                playlist_id,
+                track_id,
+                ..
+            } => f
+                .debug_struct("RemoveTrackFromPlaylist")
+                .field("playlist_id", playlist_id)
+                .field("track_id", track_id)
+                .finish(),
+            Self::SetAudioQuality(q) => f.debug_tuple("SetAudioQuality").field(q).finish(),
             Self::UpdateConfig(_) => f.write_str("UpdateConfig(..)"),
             Self::Shutdown(_) => f.write_str("Shutdown(..)"),
         }
@@ -195,6 +256,12 @@ pub enum AppEvent {
     },
     BotguardStatusChanged(BotguardStatus),
     AuthStateChanged(AuthState),
+    LibrarySynced {
+        playlists: Vec<PlaylistSummary>,
+        liked_tracks: Vec<Track>,
+        history: Vec<Track>,
+    },
+    LibraryChanged,
 }
 
 /// Non-blocking `flume`-based command and event bus, safe for bridging Tokio and GPUI.

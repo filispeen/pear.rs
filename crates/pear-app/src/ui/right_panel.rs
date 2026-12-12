@@ -8,10 +8,12 @@ use gpui_kit::{
     AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, div, px, uniform_list,
 };
-use pear_core::AppCommand;
+use pear_core::{AppCommand, BrowseItem};
 use pear_plugins::{LyricsState, active_line_index};
 
 use crate::app::{AppShell, RightPanelTab};
+use crate::data::LoadState;
+use crate::router::Route;
 use crate::ui::track_list;
 
 /// Right drawer panel with Queue, Lyrics, and Related tabs.
@@ -56,6 +58,9 @@ pub fn render_right_panel(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyEl
                             .toggled(selected)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.right_panel_tab = tab;
+                                if tab == RightPanelTab::Related {
+                                    this.ensure_related_loaded(cx);
+                                }
                                 cx.notify();
                             }))
                         }),
@@ -75,7 +80,7 @@ pub fn render_right_panel(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyEl
         .child(match active_tab {
             RightPanelTab::Queue => render_queue_tab(shell, cx).into_any_element(),
             RightPanelTab::Lyrics => render_lyrics_tab(shell, cx).into_any_element(),
-            RightPanelTab::Related => render_related_tab(cx).into_any_element(),
+            RightPanelTab::Related => render_related_tab(shell, cx).into_any_element(),
         })
         .into_any_element()
 }
@@ -294,24 +299,236 @@ fn render_lyrics_tab(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoE
     }
 }
 
-fn render_related_tab(cx: &mut Context<AppShell>) -> impl IntoElement {
-    v_flex()
-        .flex_1()
-        .items_center()
-        .justify_center()
-        .p_6()
-        .gap_2()
-        .child(Icon::new(IconName::Star).size_6())
-        .child(
-            div()
-                .text_sm()
-                .font_weight(FontWeight::MEDIUM)
-                .child("Related Tracks & Radio"),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child("Related tracks and radio recommendations will appear here."),
-        )
+fn render_related_tab(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoElement {
+    let active_track = shell.player_store.read(cx).snapshot.current_track.clone();
+    let Some(current_track) = active_track else {
+        return v_flex()
+            .flex_1()
+            .items_center()
+            .justify_center()
+            .p_6()
+            .gap_2()
+            .child(Icon::new(IconName::Star).size_6())
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child("Related Tracks & Radio"),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("Start playing a track to load related recommendations."),
+            )
+            .into_any_element();
+    };
+
+    let related_state = {
+        let catalog = shell.catalog_store.read(cx);
+        if catalog.related_track_id.as_ref() == Some(&current_track.id) {
+            catalog.related_sections.clone()
+        } else {
+            LoadState::Loading
+        }
+    };
+    match related_state {
+        LoadState::Idle | LoadState::Loading => v_flex()
+            .flex_1()
+            .items_center()
+            .justify_center()
+            .p_6()
+            .gap_2()
+            .child(Icon::new(IconName::Star).size_6())
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(current_track.title),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("Loading related tracks..."),
+            )
+            .into_any_element(),
+        LoadState::Error(err) => v_flex()
+            .flex_1()
+            .items_center()
+            .justify_center()
+            .p_6()
+            .gap_2()
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child("Failed to load related tracks"),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(err),
+            )
+            .child(
+                Button::new("rp-related-retry")
+                    .xsmall()
+                    .label("Retry")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.reload_related(cx);
+                    })),
+            )
+            .into_any_element(),
+        LoadState::Loaded(sections) if sections.is_empty() => v_flex()
+            .flex_1()
+            .items_center()
+            .justify_center()
+            .p_6()
+            .gap_2()
+            .child(Icon::new(IconName::Star).size_6())
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("No related recommendations found for this track."),
+            )
+            .into_any_element(),
+        LoadState::Loaded(sections) => {
+            let mut container = v_flex()
+                .id("rp-related-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .p_3()
+                .gap_3();
+
+            for (sec_idx, section) in sections.into_iter().enumerate() {
+                let mut sec_col = v_flex().gap_1().child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(cx.theme().muted_foreground)
+                        .child(section.title),
+                );
+
+                for (item_idx, item) in section.items.into_iter().take(12).enumerate() {
+                    let row_id = ("rp-related-item", sec_idx * 100 + item_idx);
+                    match item {
+                        BrowseItem::Track(track) => {
+                            let title = track.title.clone();
+                            let subtitle = track.artists_display();
+                            let track_for_play = track;
+                            sec_col = sec_col.child(
+                                v_flex()
+                                    .id(row_id)
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(cx.theme().muted))
+                                    .on_click(cx.listener(move |this, _, _, _| {
+                                        this.dispatch(AppCommand::PlayTracks {
+                                            tracks: vec![track_for_play.clone()],
+                                            start_index: 0,
+                                        });
+                                    }))
+                                    .child(div().text_xs().font_weight(FontWeight::MEDIUM).truncate().child(title))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .truncate()
+                                            .child(subtitle),
+                                    ),
+                            );
+                        }
+                        BrowseItem::Album(album) => {
+                            let album_id = album.id.clone();
+                            let title = album.title.clone();
+                            let subtitle = album
+                                .artists
+                                .iter()
+                                .map(|a| a.name.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            sec_col = sec_col.child(
+                                v_flex()
+                                    .id(row_id)
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(cx.theme().muted))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.navigate(Route::Album(album_id.clone()), cx);
+                                    }))
+                                    .child(div().text_xs().font_weight(FontWeight::MEDIUM).truncate().child(title))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .truncate()
+                                            .child(if subtitle.is_empty() {
+                                                "Album".to_owned()
+                                            } else {
+                                                format!("Album · {subtitle}")
+                                            }),
+                                    ),
+                            );
+                        }
+                        BrowseItem::Playlist(playlist) => {
+                            let playlist_id = playlist.id.clone();
+                            let title = playlist.title.clone();
+                            sec_col = sec_col.child(
+                                v_flex()
+                                    .id(row_id)
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(cx.theme().muted))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.navigate(Route::Playlist(playlist_id.clone()), cx);
+                                    }))
+                                    .child(div().text_xs().font_weight(FontWeight::MEDIUM).truncate().child(title))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child("Playlist"),
+                                    ),
+                            );
+                        }
+                        BrowseItem::Artist(artist) => {
+                            let artist_id = artist.id.clone();
+                            let name = artist.name.clone();
+                            sec_col = sec_col.child(
+                                v_flex()
+                                    .id(row_id)
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(cx.theme().muted))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.navigate(Route::Artist(artist_id.clone()), cx);
+                                    }))
+                                    .child(div().text_xs().font_weight(FontWeight::MEDIUM).truncate().child(name))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child("Artist"),
+                                    ),
+                            );
+                        }
+                    }
+                }
+                container = container.child(sec_col);
+            }
+
+            container.into_any_element()
+        }
+    }
 }

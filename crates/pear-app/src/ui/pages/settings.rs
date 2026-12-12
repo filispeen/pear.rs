@@ -5,7 +5,7 @@ use gpui_kit::{
     Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _, px,
 };
-use pear_core::{AppCommand, AuthState, BotguardStatus, ThemeMode};
+use pear_core::{AppCommand, AudioQuality, AuthState, BotguardStatus, ThemeMode};
 
 use crate::app::AppShell;
 use crate::theme;
@@ -361,6 +361,52 @@ pub fn render_settings(shell: &AppShell, cx: &mut Context<AppShell>) -> impl Int
                                         this.dispatch(AppCommand::SetPlaybackSpeed(speed));
                                     }))
                             })),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            v_flex()
+                                .child(div().text_sm().child("Audio Quality"))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child("Preferred YouTube Music stream bitrate tier"),
+                                ),
+                        )
+                        .child(
+                            h_flex().gap_1().children(
+                                [
+                                    AudioQuality::Low,
+                                    AudioQuality::Normal,
+                                    AudioQuality::High,
+                                    AudioQuality::Best,
+                                ]
+                                .into_iter()
+                                .enumerate()
+                                .map(|(idx, quality)| {
+                                    let selected = shell.config.audio.audio_quality == quality;
+                                    let label = match quality {
+                                        AudioQuality::Low => "Low",
+                                        AudioQuality::Normal => "Normal",
+                                        AudioQuality::High => "High",
+                                        AudioQuality::Best => "Best",
+                                    };
+                                    Button::new(("set-audio-quality", idx))
+                                        .outline()
+                                        .xsmall()
+                                        .label(label)
+                                        .tooltip(quality.label())
+                                        .selected(selected)
+                                        .toggled(selected)
+                                        .on_click(cx.listener(move |this, _, _, _| {
+                                            this.dispatch(AppCommand::SetAudioQuality(quality));
+                                        }))
+                                }),
+                            ),
                         ),
                 )
                 .child(

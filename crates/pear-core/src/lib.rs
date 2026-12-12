@@ -7,7 +7,8 @@ pub mod models;
 pub mod state;
 
 pub use config::{
-    AppConfig, AudioConfig, CONFIG_SCHEMA_VERSION, PluginsConfig, ThemeConfig, ThemeMode,
+    AppConfig, AudioConfig, AudioQuality, CONFIG_SCHEMA_VERSION, PluginsConfig, ThemeConfig,
+    ThemeMode,
 };
 pub use error::{CoreError, CoreResult};
 pub use events::{AppCommand, AppEvent, BotguardStatus, EventBus, ToastLevel};

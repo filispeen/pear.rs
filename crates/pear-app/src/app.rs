@@ -280,10 +280,11 @@ impl AppShell {
                     AppEvent::PlaybackPositionTick { .. }
                         | AppEvent::PlayerStateChanged(_)
                         | AppEvent::QueueChanged { .. }
-                        | AppEvent::TrackChanged(_)
                         | AppEvent::TrackAccentChanged { .. }
                         | AppEvent::SponsorSegmentsLoaded { .. }
                         | AppEvent::AuthStateChanged(_)
+                        | AppEvent::LibrarySynced { .. }
+                        | AppEvent::LibraryChanged
                 ) {
                     continue;
                 }
@@ -499,12 +500,25 @@ impl AppShell {
                 }
             }
             Route::Explore => {
-                let needs_load = matches!(
-                    self.catalog_store.read(cx).explore_sections,
-                    LoadState::Idle | LoadState::Error(_)
-                );
+                let (charts_active, charts_country, needs_load) = {
+                    let catalog = self.catalog_store.read(cx);
+                    let sections = if catalog.charts_active {
+                        &catalog.charts_sections
+                    } else {
+                        &catalog.explore_sections
+                    };
+                    (
+                        catalog.charts_active,
+                        catalog.charts_country.clone(),
+                        matches!(sections, LoadState::Idle | LoadState::Error(_)),
+                    )
+                };
                 if needs_load {
-                    self.load_explore(cx);
+                    if charts_active {
+                        self.load_charts(charts_country, cx);
+                    } else {
+                        self.load_explore(cx);
+                    }
                 } else {
                     self.catalog_store
                         .update(cx, |store, cx| store.prefetch_route_covers(&route, cx));
@@ -559,6 +573,12 @@ impl AppShell {
 
     pub fn load_home(&mut self, cx: &mut Context<Self>) {
         self.catalog_store.update(cx, |store, cx| store.load_home(cx));
+    }
+
+    pub fn load_charts(&mut self, country: Option<String>, cx: &mut Context<Self>) {
+        self.catalog_store.update(cx, |catalog, cx| {
+            catalog.load_charts(country, cx);
+        });
     }
 
     pub fn load_explore(&mut self, cx: &mut Context<Self>) {
@@ -941,12 +961,49 @@ impl AppShell {
         cx.notify();
     }
 
+    pub fn ensure_related_loaded(&mut self, cx: &mut Context<Self>) {
+        let track_id = self
+            .player_store
+            .read(cx)
+            .snapshot
+            .current_track
+            .as_ref()
+            .map(|t| t.id.clone());
+        self.catalog_store.update(cx, |catalog, cx| {
+            if let Some(id) = track_id {
+                catalog.load_related(id, false, cx);
+            } else {
+                catalog.clear_related(cx);
+            }
+        });
+    }
+
+    pub fn reload_related(&mut self, cx: &mut Context<Self>) {
+        let track_id = self
+            .player_store
+            .read(cx)
+            .snapshot
+            .current_track
+            .as_ref()
+            .map(|t| t.id.clone());
+        self.catalog_store.update(cx, |catalog, cx| {
+            if let Some(id) = track_id {
+                catalog.load_related(id, true, cx);
+            } else {
+                catalog.clear_related(cx);
+            }
+        });
+    }
+
     pub fn toggle_right_panel_tab(&mut self, tab: RightPanelTab, cx: &mut Context<Self>) {
         if self.right_panel_open && self.right_panel_tab == tab {
             self.right_panel_open = false;
         } else {
             self.right_panel_tab = tab;
             self.right_panel_open = true;
+            if tab == RightPanelTab::Related {
+                self.ensure_related_loaded(cx);
+            }
         }
         cx.notify();
     }
@@ -1042,14 +1099,32 @@ impl AppShell {
                 self.botguard_status = status;
                 true
             }
+            AppEvent::TrackChanged(track) => {
+                match track {
+                    Some(t) => {
+                        if self.right_panel_open && self.right_panel_tab == RightPanelTab::Related {
+                            self.catalog_store.update(cx, |catalog, cx| {
+                                catalog.load_related(t.id, false, cx);
+                            });
+                        }
+                    }
+                    None => {
+                        self.catalog_store.update(cx, |catalog, cx| {
+                            catalog.clear_related(cx);
+                        });
+                    }
+                }
+                false
+            }
             AppEvent::PlayerStateChanged(_)
             | AppEvent::PlaybackPositionTick { .. }
-            | AppEvent::TrackChanged(_)
             | AppEvent::TrackAccentChanged { .. }
             | AppEvent::QueueChanged { .. }
             | AppEvent::SponsorSegmentsLoaded { .. }
             | AppEvent::DownloadTrackRequested(_)
-            | AppEvent::AuthStateChanged(_) => false,
+            | AppEvent::AuthStateChanged(_)
+            | AppEvent::LibrarySynced { .. }
+            | AppEvent::LibraryChanged => false,
         }
     }
 }

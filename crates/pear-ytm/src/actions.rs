@@ -13,7 +13,7 @@ use crate::provider::YtmFuture;
 
 const INNERTUBE_BASE_URL: &str = "https://music.youtube.com/youtubei/v1";
 const WEB_REMIX_CLIENT_NAME: &str = "WEB_REMIX";
-const WEB_REMIX_CLIENT_VERSION: &str = "1.20250310.01.00";
+pub(crate) const WEB_REMIX_CLIENT_VERSION: &str = "1.20250310.01.00";
 
 /// Privacy level for a newly created YouTube Music playlist.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]

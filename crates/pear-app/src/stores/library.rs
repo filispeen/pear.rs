@@ -12,7 +12,9 @@ pub struct LibraryStore {
     player_store: Entity<PlayerStore>,
     pub auth_state: AuthState,
     pub local_playlists: Vec<PlaylistSummary>,
+    pub synced_playlists: Vec<PlaylistSummary>,
     pub play_history: Vec<HistoryEntry>,
+    pub synced_history: Vec<Track>,
     pub liked_tracks: Vec<Track>,
     last_track_like: Option<(TrackId, LikeStatus)>,
     library_gen: u64,
@@ -33,6 +35,8 @@ impl LibraryStore {
                     AppEvent::TrackChanged(_)
                         | AppEvent::PlayerStateChanged(_)
                         | AppEvent::AuthStateChanged(_)
+                        | AppEvent::LibrarySynced { .. }
+                        | AppEvent::LibraryChanged
                 ) {
                     continue;
                 }
@@ -55,7 +59,9 @@ impl LibraryStore {
             player_store,
             auth_state: AuthState::SignedOut,
             local_playlists: Vec::new(),
+            synced_playlists: Vec::new(),
             play_history: Vec::new(),
+            synced_history: Vec::new(),
             liked_tracks: Vec::new(),
             last_track_like: None,
             library_gen: 0,
@@ -112,8 +118,52 @@ impl LibraryStore {
                         player.prefetch_cover(&url, cx);
                     });
                 }
+                if !state.is_signed_in() {
+                    self.library_gen = self.library_gen.wrapping_add(1);
+                    self.synced_playlists.clear();
+                    self.synced_history.clear();
+                }
                 self.auth_state = state;
                 true
+            }
+            AppEvent::LibrarySynced {
+                playlists,
+                liked_tracks,
+                history,
+            } => {
+                let mut urls = Vec::new();
+                urls.extend(
+                    playlists
+                        .iter()
+                        .filter_map(|pl| {
+                            pick_thumbnail_url(&pl.thumbnails, 256).map(str::to_owned)
+                        })
+                        .take(64),
+                );
+                urls.extend(
+                    liked_tracks
+                        .iter()
+                        .filter_map(|t| t.best_thumbnail(120).map(|th| th.url.clone()))
+                        .take(96),
+                );
+                urls.extend(
+                    history
+                        .iter()
+                        .filter_map(|t| t.best_thumbnail(120).map(|th| th.url.clone()))
+                        .take(96),
+                );
+                self.player_store.update(cx, |player, cx| {
+                    player.prefetch_covers(urls, cx);
+                });
+                self.library_gen = self.library_gen.wrapping_add(1);
+                self.synced_playlists = playlists;
+                self.liked_tracks = liked_tracks;
+                self.synced_history = history;
+                true
+            }
+            AppEvent::LibraryChanged => {
+                self.load_library(cx);
+                false
             }
             AppEvent::TrackChanged(track) => {
                 self.last_track_like = track.as_ref().map(|t| (t.id.clone(), t.like_status));

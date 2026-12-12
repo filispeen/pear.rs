@@ -1,6 +1,7 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use pear_audio::{AudioError, ResolveUrlFuture, StreamUrlResolver};
 use pear_core::{
@@ -90,22 +91,55 @@ pub trait YtmProvider: Send + Sync {
 
 /// Adapter from [`YtmProvider`] to [`pear_audio::StreamUrlResolver`] for automatic
 /// refresh of expired URLs (HTTP 403/410) inside `HttpRangeStream`.
+const fn encode_audio_quality(q: AudioQuality) -> u8 {
+    match q {
+        AudioQuality::Low => 0,
+        AudioQuality::Normal => 1,
+        AudioQuality::High => 2,
+        AudioQuality::Best => 3,
+    }
+}
+
+const fn decode_audio_quality(raw: u8) -> AudioQuality {
+    match raw {
+        0 => AudioQuality::Low,
+        1 => AudioQuality::Normal,
+        3 => AudioQuality::Best,
+        _ => AudioQuality::High,
+    }
+}
+
 #[derive(Clone)]
 pub struct YtmStreamUrlResolver {
     provider: Arc<dyn YtmProvider>,
-    quality: AudioQuality,
+    quality: Arc<AtomicU8>,
 }
 
 impl YtmStreamUrlResolver {
     #[must_use]
     pub fn new(provider: Arc<dyn YtmProvider>, quality: AudioQuality) -> Self {
-        Self { provider, quality }
+        Self {
+            provider,
+            quality: Arc::new(AtomicU8::new(encode_audio_quality(quality))),
+        }
+    }
+
+    /// Returns the currently configured audio quality tier.
+    #[must_use]
+    pub fn quality(&self) -> AudioQuality {
+        decode_audio_quality(self.quality.load(Ordering::Relaxed))
+    }
+
+    /// Updates the preferred audio quality tier for subsequent stream resolutions and refreshes.
+    pub fn set_quality(&self, quality: AudioQuality) {
+        self.quality
+            .store(encode_audio_quality(quality), Ordering::Relaxed);
     }
 }
 
 impl StreamUrlResolver for YtmStreamUrlResolver {
     fn resolve_stream_url<'a>(&'a self, track_id: &'a TrackId) -> ResolveUrlFuture<'a> {
-        let quality = self.quality;
+        let quality = self.quality();
         Box::pin(async move {
             let resolved = self
                 .provider
@@ -198,6 +232,9 @@ mod tests {
     async fn stream_url_resolver_bridges_provider_to_pear_audio() -> Result<(), AudioError> {
         let resolver = YtmStreamUrlResolver::new(Arc::new(StubProvider), AudioQuality::High);
         let track_id = TrackId::new("dQw4w9WgXcQ");
+        assert_eq!(resolver.quality(), AudioQuality::High);
+        resolver.set_quality(AudioQuality::Best);
+        assert_eq!(resolver.quality(), AudioQuality::Best);
         let resolved = resolver.resolve_stream_url(&track_id).await?;
         assert_eq!(resolved.url, "https://stream.example/dQw4w9WgXcQ.webm");
         assert_eq!(resolved.mime_type.as_deref(), Some("audio/webm"));

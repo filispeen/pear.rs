@@ -3,7 +3,7 @@ use std::time::Duration;
 use gpui_kit::{Context, Entity};
 use pear_core::{
     Album, AlbumId, Artist, ArtistId, BrowseItem, BrowseSection, Playlist, PlaylistId,
-    SearchFilter, SearchResults,
+    SearchFilter, SearchResults, TrackId,
 };
 use pear_ytm::MoodCategory;
 
@@ -26,6 +26,11 @@ pub struct CatalogStore {
     pub explore_sections: LoadState<Vec<BrowseSection>>,
     pub explore_moods: Vec<MoodCategory>,
     pub active_mood_id: Option<String>,
+    pub charts_sections: LoadState<Vec<BrowseSection>>,
+    pub charts_country: Option<String>,
+    pub charts_active: bool,
+    pub related_sections: LoadState<Vec<BrowseSection>>,
+    pub related_track_id: Option<TrackId>,
     pub active_album: LoadState<Album>,
     pub active_playlist: LoadState<Playlist>,
     pub active_artist: LoadState<Artist>,
@@ -36,6 +41,8 @@ pub struct CatalogStore {
     playlist_gen: u64,
     artist_gen: u64,
     mood_gen: u64,
+    charts_gen: u64,
+    related_gen: u64,
 }
 
 impl CatalogStore {
@@ -52,6 +59,11 @@ impl CatalogStore {
             explore_sections: LoadState::Idle,
             explore_moods: Vec::new(),
             active_mood_id: None,
+            charts_sections: LoadState::Idle,
+            charts_country: None,
+            charts_active: false,
+            related_sections: LoadState::Idle,
+            related_track_id: None,
             active_album: LoadState::Idle,
             active_playlist: LoadState::Idle,
             active_artist: LoadState::Idle,
@@ -62,6 +74,8 @@ impl CatalogStore {
             playlist_gen: 0,
             artist_gen: 0,
             mood_gen: 0,
+            charts_gen: 0,
+            related_gen: 0,
         }
     }
 
@@ -99,6 +113,7 @@ impl CatalogStore {
         self.mood_gen = self.mood_gen.wrapping_add(1);
         let generation = self.mood_gen;
         self.active_mood_id = None;
+        self.charts_active = false;
         self.explore_sections = LoadState::Loading;
         let rx = self.data_client.fetch_explore();
         cx.spawn(async move |this, cx| {
@@ -135,6 +150,7 @@ impl CatalogStore {
         self.mood_gen = self.mood_gen.wrapping_add(1);
         let generation = self.mood_gen;
         self.active_mood_id = Some(id.clone());
+        self.charts_active = false;
         self.explore_sections = LoadState::Loading;
         let rx = self.data_client.fetch_mood_playlists(id);
         cx.spawn(async move |this, cx| {
@@ -159,6 +175,86 @@ impl CatalogStore {
             });
         })
         .detach();
+        cx.notify();
+    }
+
+    pub fn load_charts(&mut self, country: Option<String>, cx: &mut Context<Self>) {
+        self.charts_gen = self.charts_gen.wrapping_add(1);
+        let generation = self.charts_gen;
+        self.active_mood_id = None;
+        self.charts_country = country.clone();
+        self.charts_active = true;
+        self.charts_sections = LoadState::Loading;
+        let rx = self.data_client.fetch_charts(country);
+        cx.spawn(async move |this, cx| {
+            let res = rx
+                .recv_async()
+                .await
+                .unwrap_or_else(|_| Err("Charts fetch cancelled".to_owned()));
+            let _ = this.update(cx, |store, cx| {
+                if store.charts_gen != generation {
+                    return;
+                }
+                match res {
+                    Ok(sections) => {
+                        store.prefetch_sections_covers(&sections, cx);
+                        store.charts_sections = LoadState::Loaded(sections);
+                    }
+                    Err(err) => {
+                        store.charts_sections = LoadState::Error(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn load_related(&mut self, track_id: TrackId, force: bool, cx: &mut Context<Self>) {
+        if !force
+            && self.related_track_id.as_ref() == Some(&track_id)
+            && matches!(
+                self.related_sections,
+                LoadState::Loading | LoadState::Loaded(_)
+            )
+        {
+            return;
+        }
+        self.related_gen = self.related_gen.wrapping_add(1);
+        let generation = self.related_gen;
+        self.related_track_id = Some(track_id.clone());
+        self.related_sections = LoadState::Loading;
+        let rx = self.data_client.fetch_related(track_id);
+        cx.spawn(async move |this, cx| {
+            let res = rx
+                .recv_async()
+                .await
+                .unwrap_or_else(|_| Err("Related tracks fetch cancelled".to_owned()));
+            let _ = this.update(cx, |store, cx| {
+                if store.related_gen != generation {
+                    return;
+                }
+                match res {
+                    Ok(sections) => {
+                        store.prefetch_sections_covers(&sections, cx);
+                        store.related_sections = LoadState::Loaded(sections);
+                    }
+                    Err(err) => {
+                        store.related_sections = LoadState::Error(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn clear_related(&mut self, cx: &mut Context<Self>) {
+        self.related_gen = self.related_gen.wrapping_add(1);
+        self.related_track_id = None;
+        self.related_sections = LoadState::Idle;
         cx.notify();
     }
 
@@ -408,7 +504,12 @@ impl CatalogStore {
                 }
             }
             Route::Explore => {
-                if let LoadState::Loaded(sections) = &self.explore_sections {
+                let sections = if self.charts_active {
+                    &self.charts_sections
+                } else {
+                    &self.explore_sections
+                };
+                if let LoadState::Loaded(sections) = sections {
                     self.prefetch_sections_covers(sections, cx);
                 }
             }
