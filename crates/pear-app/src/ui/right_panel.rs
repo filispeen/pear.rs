@@ -407,7 +407,7 @@ fn render_lyrics_tab(panel: &RightPanelView, cx: &mut Context<RightPanelView>) -
                         if is_active {
                             row = row
                                 .bg(ytm.hover)
-                                .text_sm()
+                                .text_size(px(16.0))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(ytm.text_primary);
                         } else {
@@ -621,11 +621,9 @@ fn render_related_tab(panel: &RightPanelView, cx: &mut Context<RightPanelView>) 
                             );
                         }
                         BrowseItem::Album(album) => {
-                            let cover_path = album
-                                .thumbnails
-                                .first()
-                                .and_then(|thumb| {
-                                    panel.player_store.read(cx).cover_path(&thumb.url)
+                            let cover_path = track_list::pick_thumbnail_url(&album.thumbnails, 96)
+                                .and_then(|url| {
+                                    panel.player_store.read(cx).cover_path(url)
                                 })
                                 .map(std::path::Path::to_path_buf);
                             let album_id = album.id.clone();
@@ -685,11 +683,9 @@ fn render_related_tab(panel: &RightPanelView, cx: &mut Context<RightPanelView>) 
                             );
                         }
                         BrowseItem::Playlist(playlist) => {
-                            let cover_path = playlist
-                                .thumbnails
-                                .first()
-                                .and_then(|thumb| {
-                                    panel.player_store.read(cx).cover_path(&thumb.url)
+                            let cover_path = track_list::pick_thumbnail_url(&playlist.thumbnails, 96)
+                                .and_then(|url| {
+                                    panel.player_store.read(cx).cover_path(url)
                                 })
                                 .map(std::path::Path::to_path_buf);
                             let playlist_id = playlist.id.clone();
@@ -738,11 +734,9 @@ fn render_related_tab(panel: &RightPanelView, cx: &mut Context<RightPanelView>) 
                             );
                         }
                         BrowseItem::Artist(artist) => {
-                            let cover_path = artist
-                                .thumbnails
-                                .first()
-                                .and_then(|thumb| {
-                                    panel.player_store.read(cx).cover_path(&thumb.url)
+                            let cover_path = track_list::pick_thumbnail_url(&artist.thumbnails, 96)
+                                .and_then(|url| {
+                                    panel.player_store.read(cx).cover_path(url)
                                 })
                                 .map(std::path::Path::to_path_buf);
                             let artist_id = artist.id.clone();

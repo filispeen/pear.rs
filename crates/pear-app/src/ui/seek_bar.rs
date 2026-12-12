@@ -11,6 +11,7 @@ use gpui_kit::{
 use pear_core::{AppCommand, SponsorCategory};
 
 use crate::stores::PlayerStore;
+use crate::theme::ytm_palette;
 
 /// Host view capability required to drive interactive scrubbing on the seek bar.
 pub trait SeekBarHost: 'static {
@@ -156,7 +157,8 @@ pub fn render_seek_bar<T: SeekBarHost>(host: &T, cx: &mut Context<T>) -> impl In
     let is_scrubbing = host.seek_scrub_ms().is_some();
     let bounds_cell = host.seek_bar_bounds().clone();
 
-    let buffered_color = cx.theme().muted_foreground.opacity(0.35);
+    let ytm = ytm_palette(cx.theme());
+    let buffered_color = ytm.text_muted.opacity(0.45);
     let buffered_segments: Vec<(f32, f32)> = snap
         .buffered
         .iter()
@@ -236,7 +238,7 @@ pub fn render_seek_bar<T: SeekBarHost>(host: &T, cx: &mut Context<T>) -> impl In
                 .w_full()
                 .h(px(6.0))
                 .rounded_full()
-                .bg(cx.theme().muted)
+                .bg(ytm.hover_strong)
                 .overflow_hidden()
                 .children(buffered_segments.into_iter().map(move |(left, width)| {
                     div()
@@ -280,7 +282,7 @@ pub fn render_seek_bar<T: SeekBarHost>(host: &T, cx: &mut Context<T>) -> impl In
                     .rounded_full()
                     .bg(cx.theme().primary)
                     .border_1()
-                    .border_color(cx.theme().background),
+                    .border_color(ytm.canvas),
             )
         })
 }
@@ -348,7 +350,7 @@ pub fn render_ytm_top_seek_bar<T: SeekBarHost>(host: &T, cx: &mut Context<T>) ->
         .h(px(8.0))
         .flex_shrink_0()
         .flex()
-        .items_center()
+        .items_start()
         .when(interactive, |el| el.cursor_pointer())
         .on_mouse_down(
             MouseButton::Left,
@@ -430,6 +432,7 @@ pub fn render_ytm_top_seek_bar<T: SeekBarHost>(host: &T, cx: &mut Context<T>) ->
             el.child(
                 div()
                     .absolute()
+                    .top_0()
                     .left(relative(progress))
                     .ml(px(-half))
                     .size(px(thumb_size))

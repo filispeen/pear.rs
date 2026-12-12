@@ -167,7 +167,7 @@ impl Render for PlayerBarView {
                 10,
                 false,
                 None,
-                true,
+                false,
                 RightPanelTab::Queue,
                 false,
             ));
@@ -207,9 +207,7 @@ impl Render for PlayerBarView {
             IconName::Play
         };
         let display_pos_ms = self.seek_scrub_ms.unwrap_or(snap.position_ms);
-        let elapsed_str = format_duration(Duration::from_millis(display_pos_ms));
-        let total_str = format_duration(Duration::from_millis(snap.duration_ms));
-        let time_label = format!("{elapsed_str} / {total_str}");
+        let time_label = format_player_time(display_pos_ms, snap.duration_ms, has_track);
         let repeat_active = !matches!(snap.repeat_mode, RepeatMode::Off);
         let repeat_tooltip = match snap.repeat_mode {
             RepeatMode::Off => "Repeat: Off",
@@ -504,7 +502,7 @@ impl Render for PlayerBarView {
                             .child({
                                 let mut btn = Button::new("pb-repeat")
                                     .ghost()
-                                    .xsmall()
+                                    .small()
                                     .icon(IconName::RotateCw)
                                     .selected(repeat_active)
                                     .toggled(repeat_active)
@@ -520,7 +518,7 @@ impl Render for PlayerBarView {
                             .child(
                                 Button::new("pb-shuffle")
                                     .ghost()
-                                    .xsmall()
+                                    .small()
                                     .icon(IconName::Replace)
                                     .selected(snap.shuffled)
                                     .toggled(snap.shuffled)
@@ -535,7 +533,7 @@ impl Render for PlayerBarView {
                                     right_panel_open && right_panel_tab == RightPanelTab::Queue;
                                 Button::new("pb-toggle-queue")
                                     .ghost()
-                                    .xsmall()
+                                    .small()
                                     .icon(IconName::GalleryVerticalEnd)
                                     .selected(active)
                                     .toggled(active)
@@ -555,7 +553,7 @@ impl Render for PlayerBarView {
                                     right_panel_open && right_panel_tab == RightPanelTab::Lyrics;
                                 Button::new("pb-toggle-lyrics")
                                     .ghost()
-                                    .xsmall()
+                                    .small()
                                     .icon(IconName::FileText)
                                     .selected(active)
                                     .toggled(active)
@@ -575,7 +573,7 @@ impl Render for PlayerBarView {
                                     right_panel_open && right_panel_tab == RightPanelTab::Related;
                                 Button::new("pb-toggle-related")
                                     .ghost()
-                                    .xsmall()
+                                    .small()
                                     .icon(IconName::Star)
                                     .selected(active)
                                     .toggled(active)
@@ -593,7 +591,7 @@ impl Render for PlayerBarView {
                             .child(
                                 Button::new("pb-toggle-mini")
                                     .ghost()
-                                    .xsmall()
+                                    .small()
                                     .icon(IconName::PanelBottom)
                                     .selected(mini_player_mode)
                                     .toggled(mini_player_mode)
@@ -607,5 +605,31 @@ impl Render for PlayerBarView {
                             )
                     }),
             )
+    }
+}
+
+/// Formats the player bar timestamp, omitting `/ 0:00` when a live track has unknown duration.
+#[must_use]
+fn format_player_time(position_ms: u64, duration_ms: u64, has_track: bool) -> String {
+    let elapsed = format_duration(Duration::from_millis(position_ms));
+    if duration_ms > 0 {
+        let total = format_duration(Duration::from_millis(duration_ms));
+        format!("{elapsed} / {total}")
+    } else if has_track {
+        elapsed
+    } else {
+        "0:00 / 0:00".to_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_player_time_omits_zero_total_when_track_active() {
+        assert_eq!(format_player_time(29_000, 0, true), "0:29");
+        assert_eq!(format_player_time(29_000, 185_000, true), "0:29 / 3:05");
+        assert_eq!(format_player_time(0, 0, false), "0:00 / 0:00");
     }
 }
