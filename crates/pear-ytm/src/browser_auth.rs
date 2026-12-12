@@ -7,6 +7,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use jiff::Timestamp;
+use rusqlite::{Connection, OpenFlags};
 use serde::Deserialize;
 use tempfile::TempDir;
 use thiserror::Error;
@@ -27,6 +28,15 @@ pub const DEFAULT_SIGN_IN_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Default interval between CDP `Storage.getCookies` polls.
 pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Interval between Phase 1 `Default/History` probes that detect when Google
+/// Sign-In has redirected into `https://music.youtube.com/`.
+const PHASE1_HISTORY_POLL_INTERVAL: Duration = Duration::from_millis(750);
+
+/// Delay after detecting the `https://music.youtube.com/` redirect before
+/// asking the Phase 1 browser window to close gracefully so all auth cookies
+/// finish settling.
+const PHASE1_POST_LOGIN_SETTLE: Duration = Duration::from_millis(2500);
 
 /// Brief delay after the interactive browser closes so Windows/Chromium finishes
 /// releasing SingletonLock and flushing the SQLite cookie journal.
@@ -687,6 +697,89 @@ impl Drop for BrowserSessionGuard {
     }
 }
 
+/// Inspects a snapshot copy of Chromium's `Default/History` SQLite database to
+/// detect when Google Sign-In has redirected into `https://music.youtube.com/`.
+///
+/// Copies the database (plus optional `-wal`/`-shm` sidecars) into a short-lived
+/// temporary directory so Chromium's live profile files are never locked or
+/// mutated. Returns `false` if the file does not exist yet or cannot be read.
+fn detect_phase1_ytm_navigation(profile_dir: &Path) -> bool {
+    let default_dir = profile_dir.join("Default");
+    let history_src = default_dir.join("History");
+    if !history_src.is_file() {
+        return false;
+    }
+
+    let Ok(probe_dir) = tempfile::Builder::new()
+        .prefix("pear-history-probe-")
+        .tempdir()
+    else {
+        return false;
+    };
+
+    let history_dst = probe_dir.path().join("History");
+    if std::fs::copy(&history_src, &history_dst).is_err() {
+        return false;
+    }
+
+    for suffix in ["-wal", "-shm"] {
+        let sidecar_src = default_dir.join(format!("History{suffix}"));
+        if sidecar_src.is_file() {
+            let sidecar_dst = probe_dir.path().join(format!("History{suffix}"));
+            let _ = std::fs::copy(&sidecar_src, &sidecar_dst);
+        }
+    }
+
+    let Ok(conn) = Connection::open_with_flags(&history_dst, OpenFlags::SQLITE_OPEN_READ_WRITE)
+    else {
+        return false;
+    };
+    if conn.execute_batch("PRAGMA query_only = ON;").is_err() {
+        return false;
+    }
+
+    conn.query_row(
+        "SELECT 1 FROM urls \
+         WHERE (url LIKE 'https://music.youtube.com/%' OR url = 'https://music.youtube.com') \
+           AND visit_count > 0 \
+         LIMIT 1",
+        [],
+        |row| row.get::<_, i64>(0),
+    )
+    .is_ok()
+}
+
+/// Asks the Phase 1 browser window to close gracefully so Chromium flushes its
+/// SQLite cookie store cleanly before Phase 2 headless CDP extraction.
+#[cfg(target_os = "windows")]
+async fn request_graceful_browser_close(pid: u32, _is_windows_under_wsl: bool) {
+    let mut cmd = Command::new("taskkill");
+    cmd.args(["/PID", &pid.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let _ = tokio::time::timeout(Duration::from_secs(3), cmd.status()).await;
+}
+
+/// Asks the Phase 1 browser window to close gracefully so Chromium flushes its
+/// SQLite cookie store cleanly before Phase 2 headless CDP extraction.
+#[cfg(unix)]
+async fn request_graceful_browser_close(pid: u32, is_windows_under_wsl: bool) {
+    if is_windows_under_wsl {
+        // Under WSL, `child.id()` is a Linux PID rather than the Windows PID,
+        // so skip automatic closing and let the user close the window manually.
+        return;
+    }
+    let mut cmd = Command::new("kill");
+    cmd.args(["-TERM", &pid.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let _ = tokio::time::timeout(Duration::from_secs(3), cmd.status()).await;
+}
+
 /// Builds CLI arguments for Phase 1: a clean interactive Chromium window with
 /// no remote-debugging or automation flags so Google Sign-In accepts it normally.
 #[must_use]
@@ -768,26 +861,74 @@ pub async fn sign_in_with_browser_config(
         browser = %browser.name,
         "launching clean browser window for YouTube Music sign-in (phase 1)"
     );
+    let profile_dir_for_probe = temp_dir.path().to_path_buf();
     let interactive_child = interactive_cmd
         .spawn()
         .map_err(|err| BrowserAuthError::LaunchFailed(err.to_string()))?;
+    let phase1_pid = interactive_child.id();
     let mut phase1_guard = BrowserSessionGuard::new(interactive_child, temp_dir);
 
-    let phase1_wait = async {
-        let Some(child) = phase1_guard.child.as_mut() else {
-            return Ok(());
-        };
-        child
-            .wait()
-            .await
-            .map(|_| ())
-            .map_err(|err| BrowserAuthError::Io(err.to_string()))
-    };
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut poll_tick = tokio::time::interval(PHASE1_HISTORY_POLL_INTERVAL);
+    poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut auto_close_requested = false;
+    let mut post_login_close_at: Option<tokio::time::Instant> = None;
 
-    let phase1_res = tokio::select! {
-        res = phase1_wait => res,
-        () = wait_for_cancel(&mut cancel_rx) => Err(BrowserAuthError::Cancelled),
-        () = tokio::time::sleep(timeout) => Err(BrowserAuthError::Timeout),
+    let phase1_res: Result<(), BrowserAuthError> = loop {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            break Err(BrowserAuthError::Timeout);
+        }
+
+        if !auto_close_requested
+            && let Some(close_at) = post_login_close_at
+            && now >= close_at
+        {
+            auto_close_requested = true;
+            if let Some(pid) = phase1_pid {
+                info!(
+                    browser = %browser.name,
+                    "detected YouTube Music redirect after sign-in; closing browser window"
+                );
+                request_graceful_browser_close(pid, browser.is_windows_under_wsl).await;
+            }
+        }
+
+        let Some(child) = phase1_guard.child.as_mut() else {
+            break Ok(());
+        };
+
+        let next_timer = match post_login_close_at {
+            Some(close_at) if !auto_close_requested => close_at.min(deadline),
+            _ => deadline,
+        };
+
+        tokio::select! {
+            wait_res = child.wait() => {
+                break wait_res
+                    .map(|_| ())
+                    .map_err(|err| BrowserAuthError::Io(err.to_string()));
+            }
+            () = wait_for_cancel(&mut cancel_rx) => {
+                break Err(BrowserAuthError::Cancelled);
+            }
+            () = tokio::time::sleep_until(next_timer) => {}
+            _ = poll_tick.tick(), if !auto_close_requested && post_login_close_at.is_none() => {
+                let probe_dir = profile_dir_for_probe.clone();
+                let detected = tokio::task::spawn_blocking(move || {
+                    detect_phase1_ytm_navigation(&probe_dir)
+                })
+                .await
+                .unwrap_or(false);
+                if detected {
+                    debug!(
+                        browser = %browser.name,
+                        "observed YouTube Music navigation in temporary profile history; waiting for cookies to settle"
+                    );
+                    post_login_close_at = Some(tokio::time::Instant::now() + PHASE1_POST_LOGIN_SETTLE);
+                }
+            }
+        }
     };
 
     if let Err(err) = phase1_res {
@@ -2083,5 +2224,50 @@ mod tests {
         assert!(p2.iter().any(|a| a == "--user-data-dir=/tmp/pear-profile"));
         assert!(p2.iter().any(|a| a == "--remote-debugging-port=0"));
         assert!(p2.iter().any(|a| a == "about:blank"));
+    }
+
+    #[test]
+    fn detect_phase1_ytm_navigation_requires_visited_music_url() {
+        let Ok(profile_dir) = TempDir::new() else {
+            panic!("failed to create temp profile dir");
+        };
+        assert!(!detect_phase1_ytm_navigation(profile_dir.path()));
+
+        let default_dir = profile_dir.path().join("Default");
+        assert!(std::fs::create_dir_all(&default_dir).is_ok());
+        let history_path = default_dir.join("History");
+        let Ok(conn) = Connection::open(&history_path) else {
+            panic!("failed to create mock history db");
+        };
+        assert!(
+            conn.execute_batch(
+                "CREATE TABLE urls (id INTEGER PRIMARY KEY, url LONGVARCHAR, visit_count INTEGER);",
+            )
+            .is_ok()
+        );
+        assert!(
+            conn.execute(
+                "INSERT INTO urls (url, visit_count) VALUES (?1, ?2)",
+                (YTM_SIGN_IN_URL, 1_i64),
+            )
+            .is_ok()
+        );
+        assert!(
+            conn.execute(
+                "INSERT INTO urls (url, visit_count) VALUES (?1, ?2)",
+                ("https://music.youtube.com/", 0_i64),
+            )
+            .is_ok()
+        );
+        assert!(!detect_phase1_ytm_navigation(profile_dir.path()));
+
+        assert!(
+            conn.execute(
+                "UPDATE urls SET visit_count = 1 WHERE url = 'https://music.youtube.com/'",
+                [],
+            )
+            .is_ok()
+        );
+        assert!(detect_phase1_ytm_navigation(profile_dir.path()));
     }
 }

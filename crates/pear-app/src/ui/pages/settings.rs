@@ -39,7 +39,7 @@ pub fn render_settings(shell: &AppShell, cx: &mut Context<AppShell>) -> impl Int
     let auth_status_label = match &auth_state {
         AuthState::SignedOut => "Signed out (guest mode)".to_owned(),
         AuthState::SigningIn { browser_name } => {
-            format!("Sign in to YouTube Music in {browser_name}, then close the browser window to finish...")
+            format!("Waiting for YouTube Music sign-in in {browser_name}...")
         }
         AuthState::SignedIn(Some(profile)) => {
             let mut parts = vec![profile.name.clone()];

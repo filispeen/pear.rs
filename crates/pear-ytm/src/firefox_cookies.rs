@@ -145,7 +145,7 @@ fn is_wsl_environment() -> bool {
         .unwrap_or(false)
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 fn append_wsl_browser_roots(users_dir: &Path, roots: &mut Vec<(&'static str, PathBuf)>) {
     let Ok(entries) = std::fs::read_dir(users_dir) else {
         return;
