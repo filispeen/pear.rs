@@ -1,5 +1,5 @@
 use gpui_kit::{Context, Entity};
-use pear_core::{AppEvent, EventBus, LikeStatus, PlaylistSummary, Track, TrackId};
+use pear_core::{AppEvent, AuthState, EventBus, LikeStatus, PlaylistSummary, Track, TrackId};
 use pear_storage::HistoryEntry;
 
 use crate::data::UiDataClient;
@@ -10,6 +10,7 @@ use crate::ui::track_list::pick_thumbnail_url;
 pub struct LibraryStore {
     data_client: UiDataClient,
     player_store: Entity<PlayerStore>,
+    pub auth_state: AuthState,
     pub local_playlists: Vec<PlaylistSummary>,
     pub play_history: Vec<HistoryEntry>,
     pub liked_tracks: Vec<Track>,
@@ -29,7 +30,9 @@ impl LibraryStore {
             while let Ok(event) = event_rx.recv_async().await {
                 if !matches!(
                     event,
-                    AppEvent::TrackChanged(_) | AppEvent::PlayerStateChanged(_)
+                    AppEvent::TrackChanged(_)
+                        | AppEvent::PlayerStateChanged(_)
+                        | AppEvent::AuthStateChanged(_)
                 ) {
                     continue;
                 }
@@ -50,6 +53,7 @@ impl LibraryStore {
         Self {
             data_client,
             player_store,
+            auth_state: AuthState::SignedOut,
             local_playlists: Vec::new(),
             play_history: Vec::new(),
             liked_tracks: Vec::new(),
@@ -102,6 +106,15 @@ impl LibraryStore {
 
     fn handle_event(&mut self, event: AppEvent, cx: &mut Context<Self>) -> bool {
         match event {
+            AppEvent::AuthStateChanged(state) => {
+                if let Some(url) = state.profile().and_then(|p| p.avatar_url.clone()) {
+                    self.player_store.update(cx, |player, cx| {
+                        player.prefetch_cover(&url, cx);
+                    });
+                }
+                self.auth_state = state;
+                true
+            }
             AppEvent::TrackChanged(track) => {
                 self.last_track_like = track.as_ref().map(|t| (t.id.clone(), t.like_status));
                 false

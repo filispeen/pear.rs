@@ -41,16 +41,32 @@ impl AuthStatus {
 }
 
 /// Validated cookie credentials for authenticated `WEB_REMIX` requests.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct CookieCredentials {
     cookie_header: String,
     sapisid: String,
 }
 
+impl std::fmt::Debug for CookieCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CookieCredentials")
+            .field("cookie_header", &"<redacted>")
+            .field("sapisid", &"<redacted>")
+            .finish()
+    }
+}
+
 impl CookieCredentials {
     /// Validates a `Cookie` header string and extracts `SAPISID` or `__Secure-3PAPISID`.
     pub fn parse(cookie_header: &str) -> YtmResult<Self> {
-        let cleaned = cookie_header.trim().replace(['\r', '\n'], "");
+        let mut cleaned = cookie_header.trim().replace(['\r', '\n'], "");
+        if cleaned
+            .as_bytes()
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"cookie:"))
+        {
+            cleaned = cleaned[7..].trim().to_owned();
+        }
         let Some(sapisid) = extract_sapisid(&cleaned) else {
             return Err(YtmError::InvalidQuery(
                 "cookie does not contain SAPISID or __Secure-3PAPISID".to_owned(),
@@ -115,12 +131,26 @@ pub struct DeviceCodePrompt {
 }
 
 /// Stored OAuth token (kept exclusively in the system keyring via `SecretVault`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OAuthToken {
     pub access_token: String,
     pub refresh_token: Option<String>,
     pub token_type: String,
     pub expires_at_unix_secs: i64,
+}
+
+impl std::fmt::Debug for OAuthToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OAuthToken")
+            .field("access_token", &"<redacted>")
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("token_type", &self.token_type)
+            .field("expires_at_unix_secs", &self.expires_at_unix_secs)
+            .finish()
+    }
 }
 
 impl OAuthToken {
@@ -604,8 +634,11 @@ mod tests {
         assert_eq!(manager.status()?, AuthStatus::SignedOut);
 
         assert!(manager.save_cookie_header("SID=only_sid").is_err());
-        let creds = manager.save_cookie_header("__Secure-3PAPISID=sec999; SID=ok")?;
+        assert!(CookieCredentials::parse("привіт!").is_err());
+        let creds = manager.save_cookie_header("Cookie: __Secure-3PAPISID=sec999; SID=ok")?;
+        assert!(!creds.cookie_header().to_ascii_lowercase().starts_with("cookie:"));
         assert_eq!(creds.sapisid(), "sec999");
+        assert!(!format!("{creds:?}").contains("sec999"));
         assert_eq!(manager.status()?, AuthStatus::Cookie);
 
         manager.sign_out()?;

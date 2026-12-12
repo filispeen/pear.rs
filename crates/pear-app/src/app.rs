@@ -125,6 +125,7 @@ pub struct AppShell {
     pub right_panel_tab: RightPanelTab,
     pub library_tab: LibraryTab,
     pub search_input: Entity<InputState>,
+    pub auth_cookie_input: Entity<InputState>,
     pub focus_handle: FocusHandle,
     pub palette_open: bool,
     pub palette_input: Entity<InputState>,
@@ -282,6 +283,7 @@ impl AppShell {
                         | AppEvent::TrackChanged(_)
                         | AppEvent::TrackAccentChanged { .. }
                         | AppEvent::SponsorSegmentsLoaded { .. }
+                        | AppEvent::AuthStateChanged(_)
                 ) {
                     continue;
                 }
@@ -335,6 +337,12 @@ impl AppShell {
                     _ => {}
                 }
             });
+
+        let auth_cookie_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Paste Cookie header or Netscape cookies.txt (or file path)...")
+                .masked(true)
+        });
 
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
@@ -391,6 +399,7 @@ impl AppShell {
             right_panel_tab: RightPanelTab::Queue,
             library_tab: LibraryTab::Playlists,
             search_input,
+            auth_cookie_input,
             focus_handle,
             palette_open: false,
             palette_input,
@@ -694,6 +703,36 @@ impl AppShell {
             .theme
             .custom_accent_rgb
             .map_or_else(theme::pear_brand_accent, theme::rgb_to_accent_hsla)
+    }
+
+    pub fn submit_cookie_header(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self.auth_cookie_input.read(cx).value().to_string();
+        if raw.trim().is_empty() {
+            return;
+        }
+        self.dispatch(AppCommand::SaveCookieHeader(raw));
+        self.auth_cookie_input.update(cx, |state, cx| {
+            state.set_value("", window, cx);
+        });
+    }
+
+    pub fn submit_cookies_txt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self.auth_cookie_input.read(cx).value().to_string();
+        if raw.trim().is_empty() {
+            return;
+        }
+        self.dispatch(AppCommand::ImportCookiesTxt(raw));
+        self.auth_cookie_input.update(cx, |state, cx| {
+            state.set_value("", window, cx);
+        });
+    }
+
+    pub fn refresh_auth(&mut self) {
+        self.dispatch(AppCommand::RefreshAuth);
+    }
+
+    pub fn sign_out(&mut self) {
+        self.dispatch(AppCommand::SignOut);
     }
 
     pub fn set_theme_mode(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
@@ -1009,7 +1048,8 @@ impl AppShell {
             | AppEvent::TrackAccentChanged { .. }
             | AppEvent::QueueChanged { .. }
             | AppEvent::SponsorSegmentsLoaded { .. }
-            | AppEvent::DownloadTrackRequested(_) => false,
+            | AppEvent::DownloadTrackRequested(_)
+            | AppEvent::AuthStateChanged(_) => false,
         }
     }
 }
@@ -1724,5 +1764,57 @@ mod tests {
                 Some(true)
             );
         });
+    }
+
+    #[gpui_kit::test]
+    async fn headless_shell_tracks_auth_state_and_dispatches_auth_commands(
+        cx: &mut TestAppContext,
+    ) {
+        let mut h = setup_headless_shell(cx);
+
+        let profile = pear_core::UserProfile {
+            name: "Ada Lovelace".to_owned(),
+            handle: Some("@ada".to_owned()),
+            email: Some("ada@example.com".to_owned()),
+            avatar_url: None,
+        };
+        h.bus.publish_event(AppEvent::AuthStateChanged(pear_core::AuthState::SignedIn(
+            Some(profile.clone()),
+        )));
+        h.visual_cx.run_until_parked();
+
+        h.visual_cx.update(|_window, cx| {
+            assert_eq!(
+                h.shell.read(cx).library_store.read(cx).auth_state,
+                pear_core::AuthState::SignedIn(Some(profile.clone()))
+            );
+        });
+
+        h.visual_cx.update(|window, cx| {
+            h.shell.update(cx, |s, cx| {
+                s.navigate(Route::Settings, cx);
+                s.auth_cookie_input.update(cx, |state, cx| {
+                    state.set_value("SAPISID=abc; SID=def", window, cx);
+                });
+                s.submit_cookie_header(window, cx);
+                assert!(s.auth_cookie_input.read(cx).value().is_empty());
+
+                s.auth_cookie_input.update(cx, |state, cx| {
+                    state.set_value(".youtube.com\tTRUE\t/\tTRUE\t0\tSAPISID\txyz", window, cx);
+                });
+                s.submit_cookies_txt(window, cx);
+                s.refresh_auth();
+                s.sign_out();
+            });
+        });
+
+        let mut cmds = Vec::new();
+        while let Ok(cmd) = h.cmd_rx.try_recv() {
+            cmds.push(cmd);
+        }
+        assert!(cmds.iter().any(|c| matches!(c, AppCommand::SaveCookieHeader(v) if v == "SAPISID=abc; SID=def")));
+        assert!(cmds.iter().any(|c| matches!(c, AppCommand::ImportCookiesTxt(_))));
+        assert!(cmds.iter().any(|c| matches!(c, AppCommand::RefreshAuth)));
+        assert!(cmds.iter().any(|c| matches!(c, AppCommand::SignOut)));
     }
 }

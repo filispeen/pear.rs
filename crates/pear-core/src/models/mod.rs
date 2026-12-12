@@ -1,7 +1,9 @@
+pub mod auth;
 pub mod collection;
 pub mod queue;
 pub mod track;
 
+pub use auth::{AuthState, UserProfile};
 pub use collection::{
     Album, AlbumSummary, AlbumType, Artist, ArtistSummary, BrowseItem, BrowseSection, Playlist,
     PlaylistSummary, SearchFilter, SearchResults,

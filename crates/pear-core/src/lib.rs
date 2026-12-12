@@ -12,8 +12,8 @@ pub use config::{
 pub use error::{CoreError, CoreResult};
 pub use events::{AppCommand, AppEvent, BotguardStatus, EventBus, ToastLevel};
 pub use models::{
-    Album, AlbumId, AlbumRef, AlbumSummary, AlbumType, Artist, ArtistId, ArtistRef, ArtistSummary,
+    Album, AlbumId, AuthState, AlbumRef, AlbumSummary, AlbumType, Artist, ArtistId, ArtistRef, ArtistSummary,
     BrowseItem, BrowseSection, LikeStatus, PlaybackQueue, Playlist, PlaylistId, PlaylistSummary,
     QueueEntry, QueueEntryId, RepeatMode, SearchFilter, SearchResults, Thumbnail, Track, TrackId,
-    format_duration,
+    UserProfile, format_duration,
 };pub use state::{BufferedRange, PlaybackStatus, PlayerSnapshot, SponsorCategory, SponsorSegment};

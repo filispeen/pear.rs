@@ -1,10 +1,11 @@
 use gpui_kit::component::button::Button;
+use gpui_kit::component::input::Input;
 use gpui_kit::component::{ActiveTheme as _, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, div, px,
+    StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _, px,
 };
-use pear_core::{AppCommand, BotguardStatus, ThemeMode};
+use pear_core::{AppCommand, AuthState, BotguardStatus, ThemeMode};
 
 use crate::app::AppShell;
 use crate::theme;
@@ -30,6 +31,21 @@ pub fn render_settings(shell: &AppShell, cx: &mut Context<AppShell>) -> impl Int
     let current_speed = shell.player_store.read(cx).snapshot.playback_speed;
     let buffer_kb = shell.config.audio.buffer_size_kb;
     let schema_ver = shell.config.schema_version;
+    let auth_state = shell.library_store.read(cx).auth_state.clone();
+    let is_signed_in = auth_state.is_signed_in();
+    let auth_status_label = match &auth_state {
+        AuthState::SignedOut => "Signed out (guest mode)".to_owned(),
+        AuthState::SignedIn(Some(profile)) => {
+            let mut parts = vec![profile.name.clone()];
+            if let Some(handle) = &profile.handle {
+                parts.push(handle.clone());
+            } else if let Some(email) = &profile.email {
+                parts.push(email.clone());
+            }
+            format!("Signed in as {}", parts.join(" • "))
+        }
+        AuthState::SignedIn(None) => "Signed in (profile unavailable)".to_owned(),
+    };
     let botguard_label = match &shell.botguard_status {
         BotguardStatus::Checking => "Checking...".to_owned(),
         BotguardStatus::Active(ver) => {
@@ -62,6 +78,93 @@ pub fn render_settings(shell: &AppShell, cx: &mut Context<AppShell>) -> impl Int
                 .text_2xl()
                 .font_weight(FontWeight::BOLD)
                 .child("Settings"),
+        )
+        // YouTube Music Account section (minimal technical auth controls)
+        .child(
+            v_flex()
+                .p_4()
+                .gap_3()
+                .rounded_lg()
+                .bg(cx.theme().sidebar)
+                .border_1()
+                .border_color(cx.theme().border)
+                .child(
+                    h_flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            v_flex()
+                                .child(
+                                    div()
+                                        .text_base()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child("YouTube Music Account"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(auth_status_label),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(
+                                    Button::new("auth-refresh")
+                                        .outline()
+                                        .xsmall()
+                                        .label("Refresh")
+                                        .on_click(cx.listener(|this, _, _, _| {
+                                            this.refresh_auth();
+                                        })),
+                                )
+                                .when(is_signed_in, |el| {
+                                    el.child(
+                                        Button::new("auth-sign-out")
+                                            .outline()
+                                            .xsmall()
+                                            .label("Sign Out")
+                                            .on_click(cx.listener(|this, _, _, _| {
+                                                this.sign_out();
+                                            })),
+                                    )
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("Paste a Cookie header (containing SAPISID / __Secure-3PAPISID) or Netscape cookies.txt content / file path. Stored in system keyring."),
+                )
+                .child(
+                    Input::new(&shell.auth_cookie_input)
+                        .small()
+                        .mask_toggle(),
+                )
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            Button::new("auth-save-cookie-header")
+                                .outline()
+                                .small()
+                                .label("Save Cookie Header")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.submit_cookie_header(window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("auth-import-cookies-txt")
+                                .outline()
+                                .small()
+                                .label("Import cookies.txt")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.submit_cookies_txt(window, cx);
+                                })),
+                        ),
+                ),
         )
         // Appearance section
         .child(

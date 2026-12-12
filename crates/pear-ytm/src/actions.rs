@@ -1,6 +1,6 @@
 use pear_core::{
     AlbumId, AlbumRef, ArtistId, ArtistRef, LikeStatus, PlaylistId, PlaylistSummary, Thumbnail,
-    Track, TrackId,
+    Track, TrackId, UserProfile,
 };
 use reqwest::{Client, header};
 use serde::{Deserialize, Serialize};
@@ -91,6 +91,9 @@ pub trait YtmActions: Send + Sync {
 
     /// Full library and listening history sync.
     fn sync_library(&self) -> YtmFuture<'_, LibrarySnapshot>;
+
+    /// Fetches the signed-in YouTube Music account profile via `account/account_menu`.
+    fn fetch_account_profile(&self) -> YtmFuture<'_, Option<UserProfile>>;
 }
 
 /// Thin client for authenticated InnerTube `WEB_REMIX` mutations over `reqwest` and `YtmAuthManager`.
@@ -335,6 +338,18 @@ impl YtmActions for InnerTubeActionsClient {
             })
         })
     }
+
+    fn fetch_account_profile(&self) -> YtmFuture<'_, Option<UserProfile>> {
+        Box::pin(async move {
+            let resp = self
+                .post_innertube(
+                    "account/account_menu",
+                    json!({ "deviceTheme": "DEVICE_THEME_SUPPORTED" }),
+                )
+                .await?;
+            Ok(parse_account_profile(&resp))
+        })
+    }
 }
 
 fn web_remix_context() -> Value {
@@ -577,13 +592,101 @@ fn extract_column_text(column: &Value) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
+fn parse_account_profile(value: &Value) -> Option<UserProfile> {
+    let header = find_key_recursive(value, "activeAccountHeaderRenderer")?;
+    let name = header
+        .get("accountName")
+        .and_then(extract_text_value)
+        .filter(|s| !s.is_empty())?;
+    let handle = header
+        .get("channelHandle")
+        .and_then(extract_text_value)
+        .filter(|s| !s.is_empty());
+    let email = header
+        .get("email")
+        .and_then(extract_text_value)
+        .filter(|s| !s.is_empty());
+    let avatar_url = header
+        .pointer("/accountPhoto/thumbnails")
+        .map(parse_thumbnails)
+        .and_then(|thumbs| {
+            thumbs
+                .into_iter()
+                .max_by_key(|t| t.width.unwrap_or(0))
+                .map(|t| t.url)
+        });
+
+    Some(UserProfile {
+        name,
+        handle,
+        email,
+        avatar_url,
+    })
+}
+
+fn find_key_recursive<'a>(value: &'a Value, target: &str) -> Option<&'a Value> {
+    match value {
+        Value::Object(map) => {
+            if let Some(found) = map.get(target) {
+                return Some(found);
+            }
+            for child in map.values() {
+                if let Some(found) = find_key_recursive(child, target) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        Value::Array(items) => {
+            for child in items {
+                if let Some(found) = find_key_recursive(child, target) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn extract_text_value(value: &Value) -> Option<String> {
+    if let Some(simple) = value.get("simpleText").and_then(Value::as_str) {
+        let trimmed = simple.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_owned());
+        }
+    }
+    let runs = value.get("runs").and_then(Value::as_array)?;
+    let joined: String = runs
+        .iter()
+        .filter_map(|r| r.get("text").and_then(Value::as_str))
+        .collect();
+    let trimmed = joined.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+fn normalize_thumbnail_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with("//") {
+        Some(format!("https:{trimmed}"))
+    } else if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+        Some(trimmed.to_owned())
+    } else {
+        None
+    }
+}
+
 fn parse_thumbnails(value: &Value) -> Vec<Thumbnail> {
     value
         .as_array()
         .map(|arr| {
             arr.iter()
                 .filter_map(|t| {
-                    let url = t.get("url").and_then(Value::as_str)?;
+                    let raw_url = t.get("url").and_then(Value::as_str)?;
+                    let url = normalize_thumbnail_url(raw_url)?;
                     let w = t.get("width").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok());
                     let h = t.get("height").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok());
                     Some(Thumbnail::new(url, w, h))
@@ -846,5 +949,171 @@ mod tests {
 
         assert_eq!(parse_duration_ms("1:02:03"), Some(3_723_000));
         assert_eq!(parse_duration_ms("3:75"), None);
+    }
+
+    #[test]
+    fn parse_account_profile_extracts_name_handle_email_and_avatar() {
+        let payload = json!({
+            "actions": [{
+                "openPopupAction": {
+                    "popup": {
+                        "multiPageMenuRenderer": {
+                            "header": {
+                                "activeAccountHeaderRenderer": {
+                                    "accountName": { "runs": [{ "text": "Ada Lovelace" }] },
+                                    "channelHandle": { "runs": [{ "text": "@adalovelace" }] },
+                                    "email": { "simpleText": "ada@example.com" },
+                                    "accountPhoto": {
+                                        "thumbnails": [
+                                            { "url": "https://yt.example/s48.jpg", "width": 48, "height": 48 },
+                                            { "url": "https://yt.example/s176.jpg", "width": 176, "height": 176 }
+                                        ]
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }]
+        });
+
+        let profile = parse_account_profile(&payload);
+        assert_eq!(
+            profile,
+            Some(UserProfile {
+                name: "Ada Lovelace".to_owned(),
+                handle: Some("@adalovelace".to_owned()),
+                email: Some("ada@example.com".to_owned()),
+                avatar_url: Some("https://yt.example/s176.jpg".to_owned()),
+            })
+        );
+        assert!(parse_account_profile(&json!({ "actions": [] })).is_none());
+    }
+
+    #[tokio::test]
+    async fn fetch_account_profile_calls_account_menu_with_sapisidhash() -> YtmResult<()> {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .map_err(|e| YtmError::Client(e.to_string()))?;
+        let addr = listener
+            .local_addr()
+            .map_err(|e| YtmError::Client(e.to_string()))?;
+        let captured = Arc::new(Mutex::new(String::new()));
+        let captured_ref = Arc::clone(&captured);
+
+        let server = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let req = read_http_request(&mut stream);
+                if let Ok(mut guard) = captured_ref.lock() {
+                    *guard = req;
+                }
+                let body = json!({
+                    "actions": [{
+                        "openPopupAction": {
+                            "popup": {
+                                "multiPageMenuRenderer": {
+                                    "header": {
+                                        "activeAccountHeaderRenderer": {
+                                            "accountName": { "runs": [{ "text": "Pear User" }] },
+                                            "channelHandle": { "runs": [{ "text": "@pearuser" }] },
+                                            "accountPhoto": {
+                                                "thumbnails": [{ "url": "https://yt.example/avatar.png", "width": 88, "height": 88 }]
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }]
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK
+Content-Type: application/json
+Content-Length: {}
+Connection: close
+
+{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let http = test_client()?;
+        let auth = YtmAuthManager::new(SecretVault::in_memory(), http.clone());
+        auth.save_cookie_header("SAPISID=profile_secret; SID=ok")?;
+        let actions = InnerTubeActionsClient::new(auth, http).with_base_url(format!("http://{addr}"));
+
+        let profile = actions.fetch_account_profile().await?;
+        let _ = server.join();
+
+        assert_eq!(
+            profile,
+            Some(UserProfile {
+                name: "Pear User".to_owned(),
+                handle: Some("@pearuser".to_owned()),
+                email: None,
+                avatar_url: Some("https://yt.example/avatar.png".to_owned()),
+            })
+        );
+        let req_text = captured.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(req_text.contains("POST /account/account_menu?prettyPrint=false"));
+        assert!(req_text.contains("SAPISIDHASH "));
+        assert!(req_text.contains("WEB_REMIX"));
+        Ok(())
+    }
+
+    #[test]
+    fn parse_account_profile_normalizes_protocol_relative_avatar_and_empty_simple_text() {
+        let payload = json!({
+            "activeAccountHeaderRenderer": {
+                "accountName": { "simpleText": "   ", "runs": [{ "text": "Fallback Name" }] },
+                "accountPhoto": {
+                    "thumbnails": [
+                        { "url": "javascript:alert(1)", "width": 999, "height": 999 },
+                        { "url": "//yt3.ggpht.com/avatar.jpg", "width": 88, "height": 88 }
+                    ]
+                }
+            }
+        });
+        let profile = parse_account_profile(&payload);
+        assert_eq!(
+            profile,
+            Some(UserProfile {
+                name: "Fallback Name".to_owned(),
+                handle: None,
+                email: None,
+                avatar_url: Some("https://yt3.ggpht.com/avatar.jpg".to_owned()),
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_account_profile_returns_auth_required_on_http_401() -> YtmResult<()> {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .map_err(|e| YtmError::Client(e.to_string()))?;
+        let addr = listener
+            .local_addr()
+            .map_err(|e| YtmError::Client(e.to_string()))?;
+        let server = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = read_http_request(&mut stream);
+                let resp = "HTTP/1.1 401 Unauthorized
+Content-Length: 0
+Connection: close
+
+";
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let http = test_client()?;
+        let auth = YtmAuthManager::new(SecretVault::in_memory(), http.clone());
+        auth.save_cookie_header("SAPISID=expired; SID=ok")?;
+        let actions = InnerTubeActionsClient::new(auth, http).with_base_url(format!("http://{addr}"));
+        let res = actions.fetch_account_profile().await;
+        let _ = server.join();
+        assert!(matches!(res, Err(YtmError::AuthRequired)));
+        Ok(())
     }
 }

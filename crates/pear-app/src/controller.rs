@@ -9,6 +9,7 @@ use pear_audio::{
     NullAudioSink, PreparedTrack, StreamUrlResolver,
 };
 use pear_core::{
+    AuthState,
     AppCommand, AppConfig, AppEvent, BotguardStatus, BrowseItem, EventBus, LikeStatus,
     PlaybackQueue, PlaybackStatus, PlayerSnapshot, RepeatMode, ToastLevel, Track, TrackId,
 };
@@ -32,6 +33,8 @@ const INITIAL_FEED_TRACK_LIMIT: usize = 25;
 /// Runtime dependencies injected into [`spawn_app_controller`].
 pub struct ControllerDeps {
     pub provider: Arc<dyn YtmProvider>,
+    pub rustypipe_provider: Option<Arc<RustyPipeYtmProvider>>,
+    pub auth: YtmAuthManager,
     pub ytm_actions: Arc<dyn YtmActions>,
     pub db: StorageDb,
     pub config_store: ConfigStore,
@@ -145,8 +148,9 @@ pub fn bootstrap_production(bus: &EventBus, handle: &Handle) -> anyhow::Result<A
         }
         probe_bus.publish_event(AppEvent::BotguardStatusChanged(status));
     });
+    let auth = YtmAuthManager::new(secrets.clone(), http_client.clone());
     let ytm_actions: Arc<dyn YtmActions> = Arc::new(InnerTubeActionsClient::new(
-        YtmAuthManager::new(secrets.clone(), http_client.clone()),
+        auth.clone(),
         http_client.clone(),
     ));
 
@@ -188,6 +192,8 @@ pub fn bootstrap_production(bus: &EventBus, handle: &Handle) -> anyhow::Result<A
         config,
         deps: ControllerDeps {
             provider,
+            rustypipe_provider: Some(provider_impl),
+            auth,
             ytm_actions,
             db,
             config_store,
@@ -291,6 +297,18 @@ enum InternalMessage {
         generation: u64,
         result: Result<(), String>,
     },
+    AuthStateResolved {
+        state: Option<AuthState>,
+        toast: Option<(ToastLevel, String)>,
+    },
+}
+
+enum AuthOp {
+    Initialize,
+    Refresh,
+    SaveCookieHeader(String),
+    ImportCookiesTxt(String),
+    SignOut,
 }
 
 enum SecretOp {
@@ -353,6 +371,9 @@ struct AppController {
     crossfade_generation: u64,
     plugin_manager: PluginManager,
     plugin_ctx: PluginContext,
+    auth_state: AuthState,
+    auth_tx: Option<flume::Sender<AuthOp>>,
+    auth_handle: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl AppController {
@@ -474,6 +495,24 @@ impl AppController {
             }
         });
 
+        let (auth_tx, auth_rx) = flume::unbounded::<AuthOp>();
+        let auth_worker_mgr = deps.auth.clone();
+        let auth_worker_rp = deps.rustypipe_provider.clone();
+        let auth_worker_actions = Arc::clone(&deps.ytm_actions);
+        let auth_worker_internal_tx = internal_tx.clone();
+        let auth_handle = handle.spawn(async move {
+            while let Ok(op) = auth_rx.recv_async().await {
+                run_auth_op(
+                    op,
+                    &auth_worker_mgr,
+                    auth_worker_rp.as_ref(),
+                    &auth_worker_actions,
+                    &auth_worker_internal_tx,
+                )
+                .await;
+            }
+        });
+
         let mut plugin_manager = PluginManager::new();
         register_builtin_plugins(&mut plugin_manager, deps.lyrics_store.clone());
 
@@ -506,6 +545,9 @@ impl AppController {
             crossfade_generation: 0,
             plugin_manager,
             plugin_ctx,
+            auth_state: AuthState::SignedOut,
+            auth_tx: Some(auth_tx),
+            auth_handle: Some(auth_handle),
         }
     }
 
@@ -529,6 +571,16 @@ impl AppController {
             (cfg_for_migration.plugins, ratings, saved_queue)
         })
         .await;
+
+        if let Some(rp_provider) = &self.deps.rustypipe_provider
+            && let Err(err) = self
+                .deps
+                .auth
+                .sync_rustypipe_session(rp_provider.inner_client())
+                .await
+        {
+            warn!(%err, "failed to sync RustyPipe session during startup");
+        }
 
         match startup {
             Ok((migrated_plugins, ratings_res, queue_res)) => {
@@ -580,6 +632,13 @@ impl AppController {
         self.publish_queue_and_state();
         self.bus
             .publish_event(AppEvent::PluginsStateChanged(self.plugin_manager.export_config()));
+        self.enqueue_auth_op(AuthOp::Initialize);
+    }
+
+    fn enqueue_auth_op(&self, op: AuthOp) {
+        if let Some(tx) = &self.auth_tx {
+            let _ = tx.send(op);
+        }
     }
 
     fn next_secret_gen(&mut self, plugin_id: &str, key: &str) -> u64 {
@@ -1213,6 +1272,18 @@ impl AppController {
                 self.bus
                     .publish_event(AppEvent::DownloadTrackRequested(track));
             }
+            AppCommand::SaveCookieHeader(raw) => {
+                self.enqueue_auth_op(AuthOp::SaveCookieHeader(raw));
+            }
+            AppCommand::ImportCookiesTxt(raw) => {
+                self.enqueue_auth_op(AuthOp::ImportCookiesTxt(raw));
+            }
+            AppCommand::SignOut => {
+                self.enqueue_auth_op(AuthOp::SignOut);
+            }
+            AppCommand::RefreshAuth => {
+                self.enqueue_auth_op(AuthOp::Refresh);
+            }
             AppCommand::UpdateConfig(mut new_config) => {
                 if new_config.validate().is_err() {
                     return;
@@ -1397,6 +1468,16 @@ impl AppController {
                     }
                 }
             },
+            InternalMessage::AuthStateResolved { state, toast } => {
+                if let Some(next_state) = state {
+                    self.auth_state = next_state.clone();
+                    self.bus
+                        .publish_event(AppEvent::AuthStateChanged(next_state));
+                }
+                if let Some((level, message)) = toast {
+                    self.bus.publish_event(AppEvent::Toast { level, message });
+                }
+            }
         }
     }
 
@@ -1594,6 +1675,254 @@ impl AppController {
     }
 }
 
+const MAX_COOKIES_FILE_BYTES: u64 = 2 * 1024 * 1024;
+
+fn looks_like_file_path(trimmed: &str) -> bool {
+    if trimmed.is_empty() || trimmed.contains('\n') || trimmed.contains('\t') {
+        return false;
+    }
+    if Path::new(trimmed).exists() {
+        return true;
+    }
+    let has_path_sep = trimmed.contains('/') || trimmed.contains('\\');
+    let has_txt_ext = trimmed.to_ascii_lowercase().ends_with(".txt");
+    (has_path_sep || has_txt_ext) && !trimmed.contains('=')
+}
+
+fn strip_matching_quotes(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2
+        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+    {
+        &trimmed[1..trimmed.len() - 1]
+    } else {
+        trimmed
+    }
+}
+
+fn read_cookies_file_bounded(path: &Path) -> Result<String, String> {
+    use std::io::Read as _;
+
+    let file = std::fs::File::open(path).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            format!("cookies file not found: {}", path.display())
+        } else {
+            format!("failed to open cookies file: {err}")
+        }
+    })?;
+    let meta = file
+        .metadata()
+        .map_err(|err| format!("failed to inspect cookies file: {err}"))?;
+    if !meta.is_file() {
+        return Err(format!("not a regular file: {}", path.display()));
+    }
+    if meta.len() > MAX_COOKIES_FILE_BYTES {
+        return Err("cookies file exceeds 2 MiB limit".to_owned());
+    }
+
+    let mut buf = Vec::new();
+    file.take(MAX_COOKIES_FILE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|err| format!("failed to read cookies file: {err}"))?;
+    if (buf.len() as u64) > MAX_COOKIES_FILE_BYTES {
+        return Err("cookies file exceeds 2 MiB limit".to_owned());
+    }
+    String::from_utf8(buf).map_err(|_| "cookies file is not valid UTF-8".to_owned())
+}
+
+async fn run_auth_op(
+    op: AuthOp,
+    auth: &YtmAuthManager,
+    rp: Option<&Arc<RustyPipeYtmProvider>>,
+    actions: &Arc<dyn YtmActions>,
+    internal_tx: &flume::Sender<InternalMessage>,
+) {
+    let is_initialize = matches!(op, AuthOp::Initialize);
+    let is_mutation = matches!(
+        op,
+        AuthOp::SaveCookieHeader(_) | AuthOp::ImportCookiesTxt(_) | AuthOp::SignOut
+    );
+    let user_initiated = !is_initialize;
+    type AuthOpOutcome = (Option<bool>, Option<(ToastLevel, String)>);
+    let op_result: Result<AuthOpOutcome, String> = match op {
+        AuthOp::Initialize | AuthOp::Refresh => Ok((None, None)),
+        AuthOp::SaveCookieHeader(raw) => {
+            let auth_c = auth.clone();
+            tokio::task::spawn_blocking(move || auth_c.save_cookie_header(&raw))
+                .await
+                .map_err(|err| format!("auth worker failed: {err}"))
+                .and_then(|res| res.map_err(|err| err.to_string()))
+                .map(|_| {
+                    (
+                        Some(true),
+                        Some((ToastLevel::Success, "Saved YouTube Music cookies".to_owned())),
+                    )
+                })
+        }
+        AuthOp::ImportCookiesTxt(raw) => {
+            let auth_c = auth.clone();
+            tokio::task::spawn_blocking(move || {
+                let candidate = strip_matching_quotes(&raw);
+                let content = if looks_like_file_path(candidate) {
+                    read_cookies_file_bounded(Path::new(candidate))?
+                } else {
+                    raw
+                };
+                auth_c
+                    .save_cookie_txt(&content)
+                    .map_err(|err| err.to_string())
+            })
+            .await
+            .map_err(|err| format!("auth worker failed: {err}"))
+            .and_then(|res| res)
+            .map(|_| {
+                (
+                    Some(true),
+                    Some((ToastLevel::Success, "Imported cookies.txt".to_owned())),
+                )
+            })
+        }
+        AuthOp::SignOut => {
+            let auth_c = auth.clone();
+            tokio::task::spawn_blocking(move || auth_c.sign_out())
+                .await
+                .map_err(|err| format!("auth worker failed: {err}"))
+                .and_then(|res| res.map_err(|err| err.to_string()))
+                .map(|()| {
+                    (
+                        Some(false),
+                        Some((ToastLevel::Info, "Signed out of YouTube Music".to_owned())),
+                    )
+                })
+        }
+    };
+
+    let (known_signed_in, mut toast) = match op_result {
+        Ok(res) => res,
+        Err(err) => {
+            let _ = internal_tx.send(InternalMessage::AuthStateResolved {
+                state: None,
+                toast: Some((ToastLevel::Error, format!("Authentication failed: {err}"))),
+            });
+            return;
+        }
+    };
+
+    let mut sync_failed = false;
+    if !is_initialize
+        && let Some(rp_provider) = rp
+        && let Err(err) = auth.sync_rustypipe_session(rp_provider.inner_client()).await
+    {
+        warn!(%err, "failed to sync RustyPipe session with stored cookies");
+        sync_failed = true;
+    }
+
+    let is_signed_in = match known_signed_in {
+        Some(flag) => flag,
+        None => {
+            let auth_c = auth.clone();
+            match tokio::task::spawn_blocking(move || auth_c.status()).await {
+                Ok(Ok(status)) => status.is_signed_in(),
+                Ok(Err(err)) => {
+                    warn!(%err, "failed to read auth status from system keyring");
+                    if user_initiated {
+                        toast = Some((
+                            ToastLevel::Error,
+                            format!("Failed to read authentication status: {err}"),
+                        ));
+                    }
+                    let _ = internal_tx.send(InternalMessage::AuthStateResolved {
+                        state: None,
+                        toast,
+                    });
+                    return;
+                }
+                Err(err) => {
+                    warn!(%err, "auth status worker task failed");
+                    if user_initiated {
+                        toast = Some((
+                            ToastLevel::Error,
+                            format!("Failed to check authentication status: {err}"),
+                        ));
+                    }
+                    let _ = internal_tx.send(InternalMessage::AuthStateResolved {
+                        state: None,
+                        toast,
+                    });
+                    return;
+                }
+            }
+        }
+    };
+
+    let next_state = if is_signed_in {
+        match actions.fetch_account_profile().await {
+            Ok(profile) => {
+                if sync_failed && user_initiated {
+                    toast = Some((
+                        ToastLevel::Warning,
+                        if is_mutation {
+                            "Cookies saved, but session sync with YouTube client failed".to_owned()
+                        } else {
+                            "Session sync with YouTube client failed".to_owned()
+                        },
+                    ));
+                }
+                AuthState::SignedIn(profile)
+            }
+            Err(YtmError::AuthRequired) => {
+                warn!("stored YouTube Music session was rejected (HTTP 401/403)");
+                if user_initiated {
+                    toast = Some((
+                        ToastLevel::Warning,
+                        if is_mutation {
+                            "Cookies saved, but YouTube Music rejected the session (expired or invalid)"
+                                .to_owned()
+                        } else {
+                            "YouTube Music rejected the stored session (expired or invalid)"
+                                .to_owned()
+                        },
+                    ));
+                }
+                AuthState::SignedIn(None)
+            }
+            Err(err) => {
+                debug!(%err, "unable to fetch YouTube Music account profile");
+                if sync_failed && user_initiated {
+                    toast = Some((
+                        ToastLevel::Warning,
+                        if is_mutation {
+                            "Cookies saved, but session sync with YouTube client failed".to_owned()
+                        } else {
+                            "Session sync with YouTube client failed".to_owned()
+                        },
+                    ));
+                }
+                AuthState::SignedIn(None)
+            }
+        }
+    } else {
+        if sync_failed && user_initiated {
+            toast = Some((
+                ToastLevel::Warning,
+                if is_mutation {
+                    "Local credentials cleared, but active YouTube client session could not be cleared"
+                        .to_owned()
+                } else {
+                    "Session sync with YouTube client failed".to_owned()
+                },
+            ));
+        }
+        AuthState::SignedOut
+    };
+
+    let _ = internal_tx.send(InternalMessage::AuthStateResolved {
+        state: Some(next_state),
+        toast,
+    });
+}
+
 /// Spawns the real background `AppController` loop on the Tokio runtime.
 pub fn spawn_app_controller(
     handle: &Handle,
@@ -1635,6 +1964,14 @@ pub fn spawn_app_controller(
                         drop(controller.secret_tx.take());
                         if let Some(h) = controller.secret_handle.take() {
                             let _ = h.await;
+                        }
+                        drop(controller.auth_tx.take());
+                        if let Some(mut h) = controller.auth_handle.take()
+                            && tokio::time::timeout(Duration::from_millis(800), &mut h)
+                                .await
+                                .is_err()
+                        {
+                            h.abort();
                         }
                         let _ = ack.send(());
                         shutdown_done = true;
@@ -1684,6 +2021,10 @@ pub fn spawn_app_controller(
             if let Some(h) = controller.secret_handle.take() {
                 let _ = h.await;
             }
+            drop(controller.auth_tx.take());
+            if let Some(h) = controller.auth_handle.take() {
+                let _ = h.await;
+            }
         }
         info!("app controller stopped");
     });
@@ -1721,6 +2062,7 @@ mod tests {
     struct MockYtmActions {
         outcome: MockLikeOutcome,
         calls: Arc<Mutex<Vec<(TrackId, LikeStatus)>>>,
+        profile: Option<pear_core::UserProfile>,
     }
 
     impl MockYtmActions {
@@ -1728,7 +2070,13 @@ mod tests {
             Self {
                 outcome,
                 calls: Arc::new(Mutex::new(Vec::new())),
+                profile: None,
             }
+        }
+
+        fn with_profile(mut self, profile: pear_core::UserProfile) -> Self {
+            self.profile = Some(profile);
+            self
         }
     }
 
@@ -1798,6 +2146,17 @@ mod tests {
 
         fn sync_library(&self) -> YtmFuture<'_, LibrarySnapshot> {
             Box::pin(async { Ok(LibrarySnapshot::default()) })
+        }
+
+        fn fetch_account_profile(&self) -> YtmFuture<'_, Option<pear_core::UserProfile>> {
+            let profile = self.profile.clone();
+            let outcome = self.outcome.clone();
+            Box::pin(async move {
+                if matches!(outcome, MockLikeOutcome::AuthRequired) {
+                    return Err(YtmError::AuthRequired);
+                }
+                Ok(profile)
+            })
         }
     }
 
@@ -1907,6 +2266,8 @@ mod tests {
             AudioEngineConfig::default(),
             NullAudioSink::new(48_000, 2),
         )?;
+        let secrets = SecretVault::in_memory();
+        let auth = YtmAuthManager::new(secrets.clone(), http_client.clone());
         let deps = ControllerDeps {
             provider: Arc::new(StubYtmProvider {
                 radio_tracks,
@@ -1914,11 +2275,13 @@ mod tests {
                 resolve_delay,
                 botguard_active: false,
             }),
+            rustypipe_provider: None,
+            auth,
             ytm_actions,
             db: db.clone(),
             config_store: config_store.clone(),
             cover_cache,
-            secrets: SecretVault::in_memory(),
+            secrets,
             http_client,
             audio,
             lyrics_store: new_shared_lyrics_store(),
@@ -2930,6 +3293,188 @@ mod tests {
         assert_eq!(ctrl.config.plugins.enabled.get("equalizer"), Some(&true));
 
         ctrl.deps.audio.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn auth_commands_save_cookies_fetch_profile_and_sign_out() -> anyhow::Result<()> {
+        let root = temp_test_dir("auth-commands");
+        let (bus, cmd_rx) = EventBus::new();
+        let events = bus.subscribe_events();
+        let handle = Handle::current();
+        let profile = pear_core::UserProfile {
+            name: "Grace Hopper".to_owned(),
+            handle: Some("@grace".to_owned()),
+            email: Some("grace@example.com".to_owned()),
+            avatar_url: Some("https://example.com/grace.png".to_owned()),
+        };
+        let actions: Arc<dyn YtmActions> =
+            Arc::new(MockYtmActions::new(MockLikeOutcome::Ok).with_profile(profile.clone()));
+        let db = StorageDb::open_in_memory()?;
+        let (deps, _db, _store) = make_test_deps_with(&bus, &handle, &root, Vec::new(), None, actions, db)?;
+        spawn_app_controller(&handle, bus.clone(), cmd_rx, AppConfig::default(), deps);
+
+        // Initial startup emits SignedOut.
+        let initial = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(AppEvent::AuthStateChanged(state)) = events.recv_async().await {
+                    break state;
+                }
+            }
+        })
+        .await?;
+        assert_eq!(initial, AuthState::SignedOut);
+
+        // Save valid Cookie header -> SignedIn(Some(profile)).
+        bus.send_command(AppCommand::SaveCookieHeader("SAPISID=valid_123; SID=ok".to_owned()))?;
+        let signed_in = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(AppEvent::AuthStateChanged(state)) = events.recv_async().await {
+                    break state;
+                }
+            }
+        })
+        .await?;
+        assert_eq!(signed_in, AuthState::SignedIn(Some(profile.clone())));
+
+        // Invalid cookie header emits error toast without signing out.
+        bus.send_command(AppCommand::SaveCookieHeader("SID=missing_sapisid".to_owned()))?;
+        let toast_lvl = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(AppEvent::Toast { level, message }) = events.recv_async().await
+                    && message.contains("Authentication failed")
+                {
+                    break level;
+                }
+            }
+        })
+        .await?;
+        assert_eq!(toast_lvl, ToastLevel::Error);
+
+        // SignOut clears session and emits SignedOut.
+        bus.send_command(AppCommand::SignOut)?;
+        let signed_out = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(AppEvent::AuthStateChanged(state)) = events.recv_async().await {
+                    break state;
+                }
+            }
+        })
+        .await?;
+        assert_eq!(signed_out, AuthState::SignedOut);
+
+        // Import Netscape cookies.txt -> SignedIn(Some(profile)).
+        let netscape = "# Netscape HTTP Cookie File
+.youtube.com	TRUE	/	TRUE	0	SAPISID	netscape_456
+";
+        bus.send_command(AppCommand::ImportCookiesTxt(netscape.to_owned()))?;
+        let imported = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(AppEvent::AuthStateChanged(state)) = events.recv_async().await {
+                    break state;
+                }
+            }
+        })
+        .await?;
+        assert_eq!(imported, AuthState::SignedIn(Some(profile)));
+
+        let (done_tx, done_rx) = flume::bounded(1);
+        bus.send_command(AppCommand::Shutdown(done_tx))?;
+        let _ = tokio::time::timeout(Duration::from_secs(2), done_rx.recv_async()).await;
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn auth_import_file_path_expired_warning_and_fifo_ordering() -> anyhow::Result<()> {
+        let root = temp_test_dir("auth-edge-cases");
+        let (bus, cmd_rx) = EventBus::new();
+        let events = bus.subscribe_events();
+        let handle = Handle::current();
+        let actions: Arc<dyn YtmActions> =
+            Arc::new(MockYtmActions::new(MockLikeOutcome::AuthRequired));
+        let db = StorageDb::open_in_memory()?;
+        let (deps, _db, _store) =
+            make_test_deps_with(&bus, &handle, &root, Vec::new(), None, actions, db)?;
+        let secrets = deps.secrets.clone();
+        spawn_app_controller(&handle, bus.clone(), cmd_rx, AppConfig::default(), deps);
+
+        // Drain initial SignedOut.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(AppEvent::AuthStateChanged(_)) = events.recv_async().await {
+                    break;
+                }
+            }
+        })
+        .await?;
+
+        // 1. Valid quoted file path import + AuthRequired from profile -> Warning toast.
+        let cookies_path = root.join("cookies.txt");
+        std::fs::write(
+            &cookies_path,
+            "# Netscape HTTP Cookie File
+.youtube.com	TRUE	/	TRUE	0	SAPISID	file_secret
+",
+        )?;
+        let quoted = format!("\"{}\"", cookies_path.display());
+        bus.send_command(AppCommand::ImportCookiesTxt(quoted))?;
+        let warn_msg = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(AppEvent::Toast {
+                    level: ToastLevel::Warning,
+                    message,
+                }) = events.recv_async().await
+                {
+                    break message;
+                }
+            }
+        })
+        .await?;
+        assert!(warn_msg.contains("rejected"));
+
+        // 2. Missing file path -> explicit "cookies file not found" error toast.
+        let missing = root.join("does_not_exist.txt");
+        bus.send_command(AppCommand::ImportCookiesTxt(missing.display().to_string()))?;
+        let not_found_msg = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(AppEvent::Toast {
+                    level: ToastLevel::Error,
+                    message,
+                }) = events.recv_async().await
+                {
+                    break message;
+                }
+            }
+        })
+        .await?;
+        assert!(not_found_msg.contains("cookies file not found"));
+
+        // 3. Back-to-back SaveCookieHeader then SignOut executes in strict FIFO order.
+        bus.send_command(AppCommand::SaveCookieHeader(
+            "SAPISID=fifo_1; SID=ok".to_owned(),
+        ))?;
+        bus.send_command(AppCommand::SignOut)?;
+        let final_state = tokio::time::timeout(Duration::from_secs(2), async {
+            let mut saw_signed_in = false;
+            loop {
+                if let Ok(AppEvent::AuthStateChanged(state)) = events.recv_async().await {
+                    if state.is_signed_in() {
+                        saw_signed_in = true;
+                    } else if saw_signed_in {
+                        break state;
+                    }
+                }
+            }
+        })
+        .await?;
+        assert_eq!(final_state, AuthState::SignedOut);
+        assert!(secrets.get_ytm_cookies()?.is_none());
+
+        let (done_tx, done_rx) = flume::bounded(1);
+        bus.send_command(AppCommand::Shutdown(done_tx))?;
+        let _ = tokio::time::timeout(Duration::from_secs(2), done_rx.recv_async()).await;
         let _ = std::fs::remove_dir_all(&root);
         Ok(())
     }

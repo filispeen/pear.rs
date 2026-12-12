@@ -225,7 +225,8 @@ impl PlayerStore {
             AppEvent::DownloadTrackRequested(_)
             | AppEvent::Toast { .. }
             | AppEvent::BotguardStatusChanged(_)
-            | AppEvent::PluginSecretStatusChanged { .. } => false,
+            | AppEvent::PluginSecretStatusChanged { .. }
+            | AppEvent::AuthStateChanged(_) => false,
         }
     }
 }

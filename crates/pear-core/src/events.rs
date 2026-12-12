@@ -8,6 +8,7 @@ const POSITION_TICK_HIGH_WATERMARK: usize = 192;
 
 use crate::config::{AppConfig, PluginsConfig};
 use crate::error::{CoreError, CoreResult};
+use crate::models::{AuthState};
 use crate::models::{LikeStatus, QueueEntry, RepeatMode, Track, TrackId};
 use crate::state::{PlayerSnapshot, SponsorSegment};
 
@@ -29,7 +30,7 @@ pub enum BotguardStatus {
 }
 
 /// Commands sent from the UI, system hotkeys, SMTC/MPRIS, or plugins to the background coordinator.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum AppCommand {
     Play,
     Pause,
@@ -73,8 +74,89 @@ pub enum AppCommand {
         key: String,
     },
     RequestDownload(Track),
+    SaveCookieHeader(String),
+    ImportCookiesTxt(String),
+    SignOut,
+    RefreshAuth,
     UpdateConfig(Box<AppConfig>),
     Shutdown(Sender<()>),
+}
+
+impl std::fmt::Debug for AppCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SaveCookieHeader(_) => f.write_str("SaveCookieHeader(<redacted>)"),
+            Self::ImportCookiesTxt(_) => f.write_str("ImportCookiesTxt(<redacted>)"),
+            Self::SavePluginSecret { plugin_id, key, .. } => f
+                .debug_struct("SavePluginSecret")
+                .field("plugin_id", plugin_id)
+                .field("key", key)
+                .field("value", &"<redacted>")
+                .finish(),
+            Self::Play => f.write_str("Play"),
+            Self::Pause => f.write_str("Pause"),
+            Self::TogglePlayPause => f.write_str("TogglePlayPause"),
+            Self::Stop => f.write_str("Stop"),
+            Self::NextTrack => f.write_str("NextTrack"),
+            Self::PreviousTrack => f.write_str("PreviousTrack"),
+            Self::SeekTo { position_ms } => f
+                .debug_struct("SeekTo")
+                .field("position_ms", position_ms)
+                .finish(),
+            Self::SetVolume(v) => f.debug_tuple("SetVolume").field(v).finish(),
+            Self::ToggleMute => f.write_str("ToggleMute"),
+            Self::SetPlaybackSpeed(s) => f.debug_tuple("SetPlaybackSpeed").field(s).finish(),
+            Self::SetRepeatMode(m) => f.debug_tuple("SetRepeatMode").field(m).finish(),
+            Self::CycleRepeatMode => f.write_str("CycleRepeatMode"),
+            Self::ToggleShuffle => f.write_str("ToggleShuffle"),
+            Self::PlayTracks { tracks, start_index } => f
+                .debug_struct("PlayTracks")
+                .field("tracks_len", &tracks.len())
+                .field("start_index", start_index)
+                .finish(),
+            Self::JumpToQueueIndex(idx) => f.debug_tuple("JumpToQueueIndex").field(idx).finish(),
+            Self::EnqueueNext(t) => f.debug_tuple("EnqueueNext").field(&t.id).finish(),
+            Self::EnqueueBack(t) => f.debug_tuple("EnqueueBack").field(&t.id).finish(),
+            Self::RemoveQueueIndex(idx) => f.debug_tuple("RemoveQueueIndex").field(idx).finish(),
+            Self::MoveQueueEntry { from, to } => f
+                .debug_struct("MoveQueueEntry")
+                .field("from", from)
+                .field("to", to)
+                .finish(),
+            Self::ClearQueue => f.write_str("ClearQueue"),
+            Self::StartRadio(id) => f.debug_tuple("StartRadio").field(id).finish(),
+            Self::SetLikeStatus { track_id, status } => f
+                .debug_struct("SetLikeStatus")
+                .field("track_id", track_id)
+                .field("status", status)
+                .finish(),
+            Self::SetPluginEnabled { plugin_id, enabled } => f
+                .debug_struct("SetPluginEnabled")
+                .field("plugin_id", plugin_id)
+                .field("enabled", enabled)
+                .finish(),
+            Self::UpdatePluginSetting { plugin_id, key, .. } => f
+                .debug_struct("UpdatePluginSetting")
+                .field("plugin_id", plugin_id)
+                .field("key", key)
+                .finish(),
+            Self::QueryPluginSecretStatus { plugin_id, key } => f
+                .debug_struct("QueryPluginSecretStatus")
+                .field("plugin_id", plugin_id)
+                .field("key", key)
+                .finish(),
+            Self::ClearPluginSecret { plugin_id, key } => f
+                .debug_struct("ClearPluginSecret")
+                .field("plugin_id", plugin_id)
+                .field("key", key)
+                .finish(),
+            Self::RequestDownload(t) => f.debug_tuple("RequestDownload").field(&t.id).finish(),
+            Self::SignOut => f.write_str("SignOut"),
+            Self::RefreshAuth => f.write_str("RefreshAuth"),
+            Self::UpdateConfig(_) => f.write_str("UpdateConfig(..)"),
+            Self::Shutdown(_) => f.write_str("Shutdown(..)"),
+        }
+    }
 }
 
 /// Events broadcast to all subscribers (GPUI UI, plugins, SMTC/MPRIS, tray).
@@ -112,6 +194,7 @@ pub enum AppEvent {
         message: String,
     },
     BotguardStatusChanged(BotguardStatus),
+    AuthStateChanged(AuthState),
 }
 
 /// Non-blocking `flume`-based command and event bus, safe for bridging Tokio and GPUI.
