@@ -16,6 +16,13 @@ pub const SECRET_YTM_COOKIES: &str = "ytm_cookies";
 pub const SECRET_LASTFM_SESSION: &str = "lastfm_session";
 pub const SECRET_LISTENBRAINZ_TOKEN: &str = "listenbrainz_token";
 
+/// Prefix for chunked keyring manifests (used when a secret exceeds OS keyring limits,
+/// such as Windows Credential Manager's 2,560-byte UTF-16 credential blob cap).
+const CHUNK_MANIFEST_PREFIX: &str = "pear-chunked:v1:";
+
+/// Maximum UTF-16 code units per keyring entry (1,024 units = 2,048 bytes < 2,560 bytes).
+const MAX_SINGLE_SECRET_UTF16_UNITS: usize = 1024;
+
 /// Abstraction for a secure secret store (system keyring or in-memory for tests).
 pub trait SecretStore: Send + Sync {
     fn set_secret(&self, key: &str, value: &str) -> StorageResult<()>;
@@ -50,21 +57,76 @@ impl SecretVault {
     }
 
     /// Stores a string secret under `key`.
+    ///
+    /// Values exceeding OS keyring entry size limits (for example Windows Credential
+    /// Manager's 2,560-byte UTF-16 limit) are transparently split across numbered parts.
     pub fn set(&self, key: &str, value: &str) -> StorageResult<()> {
         let key = validate_key(key)?;
-        self.store.set_secret(key, value)
+        let old_count = self.read_chunk_count(key).unwrap_or(0);
+
+        let needs_chunking = value.starts_with(CHUNK_MANIFEST_PREFIX)
+            || utf16_len(value) > MAX_SINGLE_SECRET_UTF16_UNITS;
+
+        if !needs_chunking {
+            self.store.set_secret(key, value)?;
+            for idx in 0..old_count {
+                let _ = self.store.delete_secret(&chunk_part_key(key, idx));
+            }
+            return Ok(());
+        }
+
+        let chunks = split_utf16_chunks(value, MAX_SINGLE_SECRET_UTF16_UNITS);
+        for (idx, chunk) in chunks.iter().enumerate() {
+            self.store.set_secret(&chunk_part_key(key, idx), chunk)?;
+        }
+        let manifest = format!("{CHUNK_MANIFEST_PREFIX}{}", chunks.len());
+        self.store.set_secret(key, &manifest)?;
+
+        for idx in chunks.len()..old_count {
+            let _ = self.store.delete_secret(&chunk_part_key(key, idx));
+        }
+        Ok(())
     }
 
     /// Reads a string secret by `key` (`Ok(None)` if not present).
     pub fn get(&self, key: &str) -> StorageResult<Option<String>> {
         let key = validate_key(key)?;
-        self.store.get_secret(key)
+        let Some(raw) = self.store.get_secret(key)? else {
+            return Ok(None);
+        };
+        let Some(count) = parse_chunk_manifest(&raw) else {
+            return Ok(Some(raw));
+        };
+
+        let mut combined = String::new();
+        for idx in 0..count {
+            let part_key = chunk_part_key(key, idx);
+            let Some(part) = self.store.get_secret(&part_key)? else {
+                return Err(StorageError::InvalidData(format!(
+                    "missing chunk {idx} of {count} for keyring secret"
+                )));
+            };
+            combined.push_str(&part);
+        }
+        Ok(Some(combined))
     }
 
     /// Deletes a secret by `key` (idempotent if already absent).
     pub fn delete(&self, key: &str) -> StorageResult<()> {
         let key = validate_key(key)?;
-        self.store.delete_secret(key)
+        let old_count = self.read_chunk_count(key).unwrap_or(0);
+        self.store.delete_secret(key)?;
+        for idx in 0..old_count {
+            let _ = self.store.delete_secret(&chunk_part_key(key, idx));
+        }
+        Ok(())
+    }
+
+    fn read_chunk_count(&self, key: &str) -> StorageResult<usize> {
+        let Some(raw) = self.store.get_secret(key)? else {
+            return Ok(0);
+        };
+        Ok(parse_chunk_manifest(&raw).unwrap_or(0))
     }
 
     /// Serializes a struct to JSON and saves it in the system keyring.
@@ -292,6 +354,41 @@ fn validate_key(key: &str) -> StorageResult<&str> {
     Ok(trimmed)
 }
 
+fn chunk_part_key(key: &str, idx: usize) -> String {
+    format!("{key}.__part.{idx}")
+}
+
+fn parse_chunk_manifest(raw: &str) -> Option<usize> {
+    raw.strip_prefix(CHUNK_MANIFEST_PREFIX)
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+}
+
+fn utf16_len(value: &str) -> usize {
+    value.chars().map(char::len_utf16).sum()
+}
+
+fn split_utf16_chunks(value: &str, max_units: usize) -> Vec<&str> {
+    let mut chunks = Vec::new();
+    let mut start = 0;
+    let mut units = 0;
+
+    for (byte_idx, ch) in value.char_indices() {
+        let ch_units = ch.len_utf16();
+        if units + ch_units > max_units && byte_idx > start {
+            chunks.push(&value[start..byte_idx]);
+            start = byte_idx;
+            units = 0;
+        }
+        units += ch_units;
+    }
+
+    if start < value.len() || chunks.is_empty() {
+        chunks.push(&value[start..]);
+    }
+    chunks
+}
+
 #[cfg(test)]
 mod tests {
     use serde::{Deserialize, Serialize};
@@ -325,6 +422,53 @@ mod tests {
         assert_eq!(vault.get_json::<OAuthPayload>(SECRET_YTM_OAUTH_TOKEN)?, Some(payload));
 
         assert!(matches!(vault.set("   ", "x"), Err(StorageError::InvalidData(_))));
+        Ok(())
+    }
+
+    #[test]
+    fn vault_chunks_large_secrets_and_cleans_up_parts() -> StorageResult<()> {
+        let store = Arc::new(MemorySecretStore::default());
+        let vault = SecretVault::with_store(Arc::clone(&store) as Arc<dyn SecretStore>);
+
+        // Larger than Windows Credential Manager's 2,560-byte UTF-16 limit.
+        let large_cookie = format!("SAPISID=abc; SID=xyz; DATA={}", "x".repeat(4200));
+        vault.set_ytm_cookies(&large_cookie)?;
+
+        // Manifest + numbered parts stored under the hood, transparent on get().
+        assert_eq!(
+            vault.get_ytm_cookies()?.as_deref(),
+            Some(large_cookie.as_str())
+        );
+        assert!(
+            store
+                .get_secret(&chunk_part_key(SECRET_YTM_COOKIES, 0))?
+                .is_some()
+        );
+        assert!(
+            store
+                .get_secret(&chunk_part_key(SECRET_YTM_COOKIES, 4))?
+                .is_some()
+        );
+
+        // Overwriting with a small secret cleans up stale chunk parts.
+        vault.set_ytm_cookies("SAPISID=small; SID=ok")?;
+        assert_eq!(
+            vault.get_ytm_cookies()?.as_deref(),
+            Some("SAPISID=small; SID=ok")
+        );
+        assert_eq!(
+            store.get_secret(&chunk_part_key(SECRET_YTM_COOKIES, 0))?,
+            None
+        );
+
+        // Deleting a chunked secret removes both manifest and all parts.
+        vault.set_ytm_cookies(&large_cookie)?;
+        vault.clear_ytm_cookies()?;
+        assert_eq!(vault.get_ytm_cookies()?, None);
+        assert_eq!(
+            store.get_secret(&chunk_part_key(SECRET_YTM_COOKIES, 0))?,
+            None
+        );
         Ok(())
     }
 }

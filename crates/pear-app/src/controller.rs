@@ -2822,6 +2822,7 @@ async fn run_auth_op(
     let (known_signed_in, mut toast) = match op_result {
         Ok(res) => res,
         Err(err) => {
+            warn!(%err, "authentication operation failed");
             let _ = internal_tx.send(InternalMessage::AuthStateResolved {
                 state: None,
                 toast: Some((ToastLevel::Error, format!("Authentication failed: {err}"))),
