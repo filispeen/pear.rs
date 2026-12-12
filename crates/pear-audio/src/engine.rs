@@ -22,6 +22,8 @@ use crate::stream::{
 
 /// Lead time before the crossfade window to notify the controller to prepare the next track.
 const CROSSFADE_PREPARE_LEAD_MS: u64 = 4_000;
+/// Lead time before EOF to notify the controller to prepare the next track for gapless playback.
+const GAPLESS_PREPARE_LEAD_MS: u64 = 4_000;
 
 /// Startup configuration for [`AudioEngine`].
 #[derive(Debug, Clone)]
@@ -113,6 +115,15 @@ pub enum AudioEngineEvent {
         track_id: Option<TrackId>,
         duration_ms: u64,
     },
+    /// Hook fired ~4s before EOF when crossfade is disabled so the next track can be prepared for gapless playback.
+    GaplessPrepareNext {
+        remaining_ms: u64,
+    },
+    /// Gapless transition completed seamlessly into the pre-opened next track without stopping audio output.
+    GaplessTransitioned {
+        track_id: Option<TrackId>,
+        duration_ms: u64,
+    },
     /// Entered or exited sustained silence (Skip Silences).
     SilenceChanged(bool),
     /// Audio output device switched successfully.
@@ -134,6 +145,8 @@ enum EngineCommand {
     },
     QueuePreparedCrossfade(Box<PreparedTrack>),
     CancelCrossfade,
+    QueueGaplessNext(Box<PreparedTrack>),
+    CancelGaplessNext,
     Play,
     Pause,
     Stop,
@@ -454,6 +467,24 @@ impl AudioEngine {
         let _ = self.inner.cmd_tx.send(EngineCommand::CancelCrossfade);
     }
 
+    /// Queues a pre-opened next track for seamless gapless transition at primary EOF.
+    pub fn queue_gapless_next(&self, track: PreparedTrack) -> AudioResult<()> {
+        self.send_cmd(EngineCommand::QueueGaplessNext(Box::new(track)))
+    }
+
+    /// Cancels any in-flight or queued gapless next-track preparation synchronously.
+    pub fn cancel_gapless_next(&self) {
+        {
+            let mut tokens = self
+                .inner
+                .cancel_tokens
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            tokens.cancel_secondary();
+        }
+        let _ = self.inner.cmd_tx.send(EngineCommand::CancelGaplessNext);
+    }
+
     pub fn play(&self) -> AudioResult<()> {
         self.send_cmd(EngineCommand::Play)
     }
@@ -623,6 +654,7 @@ struct ActiveTrack {
     duration_ms: u64,
     eof_reached: bool,
     crossfade_requested: bool,
+    gapless_requested: bool,
     leftover_pcm: Vec<f32>,
     leftover_offset: usize,
     leftover_sample_rate: u32,
@@ -651,6 +683,7 @@ impl ActiveTrack {
             duration_ms,
             eof_reached: false,
             crossfade_requested: false,
+            gapless_requested: false,
             leftover_pcm: Vec::new(),
             leftover_offset: 0,
             leftover_sample_rate: info.sample_rate,
@@ -901,6 +934,7 @@ struct EngineWorker {
     status: PlaybackStatus,
     primary: Option<ActiveTrack>,
     secondary: Option<ActiveTrack>,
+    secondary_is_gapless: bool,
     crossfade: Option<CrossfadeState>,
     raw_buf: Vec<f32>,
     secondary_buf: Vec<f32>,
@@ -939,6 +973,7 @@ impl EngineWorker {
             status: PlaybackStatus::Stopped,
             primary: None,
             secondary: None,
+            secondary_is_gapless: false,
             crossfade: None,
             raw_buf: Vec::with_capacity(4_096),
             secondary_buf: Vec::with_capacity(4_096),
@@ -1044,6 +1079,7 @@ impl EngineWorker {
                 self.dsp_buf.clear();
                 self.pending_offset = 0;
                 self.secondary = None;
+                self.secondary_is_gapless = false;
                 self.crossfade = None;
                 self.dsp.reset_state();
                 self.set_status(PlaybackStatus::Buffering, 0, known_duration_ms.unwrap_or(0));
@@ -1087,12 +1123,40 @@ impl EngineWorker {
                     "queued prepared next track for crossfade"
                 );
                 self.secondary = Some(prepared.track);
+                self.secondary_is_gapless = false;
             }
             EngineCommand::CancelCrossfade => {
-                self.secondary = None;
+                if !self.secondary_is_gapless {
+                    self.secondary = None;
+                    self.secondary_is_gapless = false;
+                }
                 self.crossfade = None;
                 if let Some(p) = self.primary.as_mut() {
                     p.crossfade_requested = false;
+                }
+            }
+            EngineCommand::QueueGaplessNext(prepared) => {
+                if prepared.track.cancel_token.is_cancelled() {
+                    debug!(
+                        track_id = ?prepared.track.track_id,
+                        "ignoring cancelled QueueGaplessNext command"
+                    );
+                    return;
+                }
+                debug!(
+                    track_id = ?prepared.track.track_id,
+                    "queued prepared next track for gapless transition"
+                );
+                self.secondary = Some(prepared.track);
+                self.secondary_is_gapless = true;
+            }
+            EngineCommand::CancelGaplessNext => {
+                if self.secondary_is_gapless {
+                    self.secondary = None;
+                    self.secondary_is_gapless = false;
+                }
+                if let Some(p) = self.primary.as_mut() {
+                    p.gapless_requested = false;
                 }
             }
             EngineCommand::Play => {
@@ -1116,6 +1180,7 @@ impl EngineWorker {
                 self.sink.flush();
                 self.primary = None;
                 self.secondary = None;
+                self.secondary_is_gapless = false;
                 self.crossfade = None;
                 self.dsp_buf.clear();
                 self.pending_offset = 0;
@@ -1132,6 +1197,7 @@ impl EngineWorker {
                     return;
                 }
                 self.secondary = None;
+                self.secondary_is_gapless = false;
                 self.crossfade = None;
                 {
                     let mut tokens = self
@@ -1149,6 +1215,7 @@ impl EngineWorker {
                         let dur = if let Some(track) = self.primary.as_mut() {
                             track.eof_reached = false;
                             track.crossfade_requested = false;
+                            track.gapless_requested = false;
                             track.leftover_pcm.clear();
                             track.leftover_offset = 0;
                             track.duration_ms
@@ -1240,6 +1307,7 @@ impl EngineWorker {
         self.sink.flush();
         self.dsp.reset_state();
         self.secondary = None;
+        self.secondary_is_gapless = false;
         self.crossfade = None;
         {
             let mut tokens = self
@@ -1403,6 +1471,7 @@ impl EngineWorker {
         }
         if drop_secondary {
             self.secondary = None;
+            self.secondary_is_gapless = false;
             self.crossfade = None;
         }
 
@@ -1430,6 +1499,20 @@ impl EngineWorker {
 
     fn update_crossfade_hook(&mut self, cf_cfg: CrossfadeConfig, in_sr: u32) {
         if !cf_cfg.enabled || cf_cfg.duration_ms == 0 {
+            let Some(primary) = self.primary.as_mut() else {
+                return;
+            };
+            if primary.duration_ms == 0 || primary.gapless_requested {
+                return;
+            }
+            let remaining_ms = primary
+                .duration_ms
+                .saturating_sub(primary.decoder.position_ms());
+            if remaining_ms <= GAPLESS_PREPARE_LEAD_MS {
+                primary.gapless_requested = true;
+                self.telemetry
+                    .publish(AudioEngineEvent::GaplessPrepareNext { remaining_ms });
+            }
             return;
         }
         let Some(primary) = self.primary.as_mut() else {
@@ -1482,14 +1565,24 @@ impl EngineWorker {
         let track_id = next_track.track_id.clone();
         let duration_ms = next_track.duration_ms;
         let pos_ms = next_track.decoder.position_ms();
+        let was_gapless = self.secondary_is_gapless;
+        self.secondary_is_gapless = false;
         self.primary = Some(next_track);
         self.crossfade = None;
         self.telemetry.set_state(self.status, pos_ms, duration_ms);
-        self.telemetry
-            .publish(AudioEngineEvent::CrossfadeCompleted {
-                track_id,
-                duration_ms,
-            });
+        if was_gapless {
+            self.telemetry
+                .publish(AudioEngineEvent::GaplessTransitioned {
+                    track_id,
+                    duration_ms,
+                });
+        } else {
+            self.telemetry
+                .publish(AudioEngineEvent::CrossfadeCompleted {
+                    track_id,
+                    duration_ms,
+                });
+        }
         self.maybe_emit_tick(true);
     }
 
@@ -1498,6 +1591,7 @@ impl EngineWorker {
         self.sink.set_playing(false);
         self.primary = None;
         self.secondary = None;
+        self.secondary_is_gapless = false;
         self.crossfade = None;
         self.dsp_buf.clear();
         self.pending_offset = 0;
@@ -2546,6 +2640,120 @@ mod tests {
 
         stop.store(true, Ordering::Release);
         let _ = srv.join();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn gapless_playback_transitions_seamlessly_without_track_ended() -> AudioResult<()> {
+        let rt = test_runtime()?;
+        let (bus, _cmd_rx) = EventBus::new();
+        let engine = AudioEngine::with_sink(
+            Box::new(NullAudioSink::new(OutputFormat::default())),
+            bus,
+            test_client()?,
+            rt.handle().clone(),
+            AudioEngineConfig::default(),
+        )?;
+        let events = engine.subscribe_events();
+
+        // Crossfade disabled (default); short 350ms WAV immediately enters the 4s gapless window.
+        let wav1 = make_sine_wav(440.0, 350, 48_000, 2);
+        let wav2 = make_sine_wav(660.0, 250, 48_000, 2);
+        let prepared = engine
+            .prepare_track(
+                AudioSource::Bytes {
+                    data: wav2,
+                    hint: DecodeHint::from_extension("wav"),
+                },
+                Some(TrackId::new("gapless-2")),
+                Some(250),
+            )
+            .await?;
+
+        engine.load_and_play(
+            AudioSource::Bytes {
+                data: wav1,
+                hint: DecodeHint::from_extension("wav"),
+            },
+            Some(TrackId::new("gapless-1")),
+            Some(350),
+        )?;
+        engine.queue_gapless_next(prepared)?;
+
+        let mut saw_prepare = false;
+        let mut saw_transitioned = false;
+        let mut transitioned_id = None;
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline && !saw_transitioned {
+            if let Ok(ev) = events.recv_timeout(Duration::from_millis(50)) {
+                match ev {
+                    AudioEngineEvent::GaplessPrepareNext { .. } => saw_prepare = true,
+                    AudioEngineEvent::GaplessTransitioned { track_id, .. } => {
+                        saw_transitioned = true;
+                        transitioned_id = track_id;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_prepare, "expected GaplessPrepareNext event");
+        assert!(saw_transitioned, "expected GaplessTransitioned event");
+        assert_eq!(transitioned_id, Some(TrackId::new("gapless-2")));
+        engine.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancel_gapless_next_falls_back_to_normal_track_ended() -> AudioResult<()> {
+        let rt = test_runtime()?;
+        let (bus, _cmd_rx) = EventBus::new();
+        let engine = AudioEngine::with_sink(
+            Box::new(NullAudioSink::new(OutputFormat::default())),
+            bus,
+            test_client()?,
+            rt.handle().clone(),
+            AudioEngineConfig::default(),
+        )?;
+        let events = engine.subscribe_events();
+
+        let wav1 = make_sine_wav(440.0, 250, 48_000, 2);
+        let wav2 = make_sine_wav(660.0, 250, 48_000, 2);
+        let prepared = engine
+            .prepare_track(
+                AudioSource::Bytes {
+                    data: wav2,
+                    hint: DecodeHint::from_extension("wav"),
+                },
+                Some(TrackId::new("gapless-cancelled")),
+                Some(250),
+            )
+            .await?;
+        engine.load_and_play(
+            AudioSource::Bytes {
+                data: wav1,
+                hint: DecodeHint::from_extension("wav"),
+            },
+            Some(TrackId::new("gapless-only")),
+            Some(250),
+        )?;
+        engine.queue_gapless_next(prepared)?;
+        engine.cancel_gapless_next();
+
+        let mut saw_ended = false;
+        let mut saw_gapless = false;
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline && !saw_ended {
+            if let Ok(ev) = events.recv_timeout(Duration::from_millis(50)) {
+                match ev {
+                    AudioEngineEvent::TrackEnded => saw_ended = true,
+                    AudioEngineEvent::GaplessTransitioned { .. } => saw_gapless = true,
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_ended, "expected TrackEnded after cancelling gapless next");
+        assert!(!saw_gapless, "cancelled gapless track must not transition");
+        engine.shutdown();
         Ok(())
     }
 }

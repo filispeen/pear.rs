@@ -5,88 +5,177 @@ use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, h_flex, v_flex,
 };
 use gpui_kit::{
-    AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, div, px, uniform_list,
+    Context, Entity, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, Window, div, px,
+    uniform_list,
 };
-use pear_core::{AppCommand, BrowseItem};
+use pear_core::{AppCommand, BrowseItem, EventBus, TrackId};
 use pear_plugins::{LyricsState, active_line_index};
+use tracing::error;
 
 use crate::app::{AppShell, RightPanelTab};
 use crate::data::LoadState;
 use crate::router::Route;
+use crate::stores::{CatalogStore, PlayerStore};
 use crate::ui::track_list;
 
-/// Right drawer panel with Queue, Lyrics, and Related tabs.
-#[inline(never)]
-pub fn render_right_panel(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElement {
-    let active_tab = shell.right_panel_tab;
-
-    v_flex()
-        .w(px(340.0))
-        .h_full()
-        .flex_shrink_0()
-        .bg(cx.theme().sidebar)
-        .border_l_1()
-        .border_color(cx.theme().border)
-        .child(
-            h_flex()
-                .items_center()
-                .justify_between()
-                .px_3()
-                .py_2()
-                .border_b_1()
-                .border_color(cx.theme().border)
-                .child(
-                    h_flex().gap_1().children(
-                        [
-                            RightPanelTab::Queue,
-                            RightPanelTab::Lyrics,
-                            RightPanelTab::Related,
-                        ]
-                        .into_iter()
-                        .map(|tab| {
-                            let selected = active_tab == tab;
-                            Button::new(match tab {
-                                RightPanelTab::Queue => "rp-tab-queue",
-                                RightPanelTab::Lyrics => "rp-tab-lyrics",
-                                RightPanelTab::Related => "rp-tab-related",
-                            })
-                            .ghost()
-                            .xsmall()
-                            .label(tab.label())
-                            .selected(selected)
-                            .toggled(selected)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.right_panel_tab = tab;
-                                if tab == RightPanelTab::Related {
-                                    this.ensure_related_loaded(cx);
-                                }
-                                cx.notify();
-                            }))
-                        }),
-                    ),
-                )
-                .child(
-                    Button::new("rp-close")
-                        .ghost()
-                        .xsmall()
-                        .icon(IconName::Close)
-                        .tooltip("Close Panel")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.close_right_panel(cx);
-                        })),
-                ),
-        )
-        .child(match active_tab {
-            RightPanelTab::Queue => render_queue_tab(shell, cx).into_any_element(),
-            RightPanelTab::Lyrics => render_lyrics_tab(shell, cx).into_any_element(),
-            RightPanelTab::Related => render_related_tab(shell, cx).into_any_element(),
-        })
-        .into_any_element()
+/// Standalone right drawer entity (Queue, Synced Lyrics, Related) observing [`PlayerStore`] and
+/// [`CatalogStore`] directly without triggering full [`AppShell`] repaints on position ticks.
+pub struct RightPanelView {
+    bus: EventBus,
+    player_store: Entity<PlayerStore>,
+    catalog_store: Entity<CatalogStore>,
+    shell: WeakEntity<AppShell>,
+    active_tab: RightPanelTab,
+    last_queue_revision: u64,
+    last_cover_revision: u64,
+    last_track_id: Option<TrackId>,
+    _subscriptions: Vec<Subscription>,
 }
 
-fn render_queue_tab(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoElement {
-    let count = shell.player_store.read(cx).queue_entries.len();
+impl RightPanelView {
+    pub fn new(
+        bus: EventBus,
+        player_store: Entity<PlayerStore>,
+        catalog_store: Entity<CatalogStore>,
+        shell: WeakEntity<AppShell>,
+        initial_tab: RightPanelTab,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let player_obs = cx.observe(&player_store, |this, player_entity, cx| {
+            let (queue_rev, cover_rev, track_id) = {
+                let player = player_entity.read(cx);
+                (
+                    player.queue_revision,
+                    player.cover_revision,
+                    player.snapshot.current_track.as_ref().map(|t| t.id.clone()),
+                )
+            };
+            let queue_changed = queue_rev != this.last_queue_revision;
+            let cover_changed = cover_rev != this.last_cover_revision;
+            let track_changed = track_id != this.last_track_id;
+            if queue_changed {
+                this.last_queue_revision = queue_rev;
+            }
+            if cover_changed {
+                this.last_cover_revision = cover_rev;
+            }
+            if track_changed {
+                this.last_track_id = track_id;
+            }
+            if this.active_tab == RightPanelTab::Lyrics
+                || queue_changed
+                || cover_changed
+                || track_changed
+            {
+                cx.notify();
+            }
+        });
+        let catalog_obs = cx.observe(&catalog_store, |this, _, cx| {
+            if this.active_tab == RightPanelTab::Related {
+                cx.notify();
+            }
+        });
+        Self {
+            bus,
+            player_store,
+            catalog_store,
+            shell,
+            active_tab: initial_tab,
+            last_queue_revision: 0,
+            last_cover_revision: 0,
+            last_track_id: None,
+            _subscriptions: vec![player_obs, catalog_obs],
+        }
+    }
+
+    pub fn set_tab(&mut self, tab: RightPanelTab, cx: &mut Context<Self>) {
+        if self.active_tab != tab {
+            self.active_tab = tab;
+            cx.notify();
+        }
+    }
+
+    pub fn dispatch(&self, command: AppCommand) {
+        if let Err(err) = self.bus.send_command(command) {
+            error!(%err, "failed to send command from RightPanelView");
+        }
+    }
+}
+
+impl Render for RightPanelView {
+    #[inline(never)]
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let active_tab = self.active_tab;
+
+        v_flex()
+            .w(px(340.0))
+            .h_full()
+            .flex_shrink_0()
+            .bg(cx.theme().sidebar)
+            .border_l_1()
+            .border_color(cx.theme().border)
+            .child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .px_3()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        h_flex().gap_1().children(
+                            [
+                                RightPanelTab::Queue,
+                                RightPanelTab::Lyrics,
+                                RightPanelTab::Related,
+                            ]
+                            .into_iter()
+                            .map(|tab| {
+                                let selected = active_tab == tab;
+                                Button::new(match tab {
+                                    RightPanelTab::Queue => "rp-tab-queue",
+                                    RightPanelTab::Lyrics => "rp-tab-lyrics",
+                                    RightPanelTab::Related => "rp-tab-related",
+                                })
+                                .ghost()
+                                .xsmall()
+                                .label(tab.label())
+                                .selected(selected)
+                                .toggled(selected)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.active_tab = tab;
+                                    let _ = this.shell.update(cx, |shell, cx| {
+                                        shell.sync_right_panel_tab_from_panel(tab, cx);
+                                    });
+                                    cx.notify();
+                                }))
+                            }),
+                        ),
+                    )
+                    .child(
+                        Button::new("rp-close")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Close)
+                            .tooltip("Close Panel")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let _ = this.shell.update(cx, |shell, cx| {
+                                    shell.close_right_panel(cx);
+                                });
+                            })),
+                    ),
+            )
+            .child(match active_tab {
+                RightPanelTab::Queue => render_queue_tab(self, cx).into_any_element(),
+                RightPanelTab::Lyrics => render_lyrics_tab(self, cx).into_any_element(),
+                RightPanelTab::Related => render_related_tab(self, cx).into_any_element(),
+            })
+    }
+}
+
+fn render_queue_tab(panel: &RightPanelView, cx: &mut Context<RightPanelView>) -> impl IntoElement {
+    let count = panel.player_store.read(cx).queue_entries.len();
     if count == 0 {
         return v_flex()
             .flex_1()
@@ -141,9 +230,9 @@ fn render_queue_tab(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoEl
     .into_any_element()
 }
 
-fn render_lyrics_tab(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoElement {
+fn render_lyrics_tab(panel: &RightPanelView, cx: &mut Context<RightPanelView>) -> impl IntoElement {
     let (track_label, position_ms, lyrics_state) = {
-        let player = shell.player_store.read(cx);
+        let player = panel.player_store.read(cx);
         let track_label = player
             .snapshot
             .current_track
@@ -299,8 +388,8 @@ fn render_lyrics_tab(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoE
     }
 }
 
-fn render_related_tab(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoElement {
-    let active_track = shell.player_store.read(cx).snapshot.current_track.clone();
+fn render_related_tab(panel: &RightPanelView, cx: &mut Context<RightPanelView>) -> impl IntoElement {
+    let active_track = panel.player_store.read(cx).snapshot.current_track.clone();
     let Some(current_track) = active_track else {
         return v_flex()
             .flex_1()
@@ -325,7 +414,7 @@ fn render_related_tab(shell: &AppShell, cx: &mut Context<AppShell>) -> impl Into
     };
 
     let related_state = {
-        let catalog = shell.catalog_store.read(cx);
+        let catalog = panel.catalog_store.read(cx);
         if catalog.related_track_id.as_ref() == Some(&current_track.id) {
             catalog.related_sections.clone()
         } else {
@@ -376,7 +465,9 @@ fn render_related_tab(shell: &AppShell, cx: &mut Context<AppShell>) -> impl Into
                     .xsmall()
                     .label("Retry")
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.reload_related(cx);
+                        let _ = this.shell.update(cx, |shell, cx| {
+                            shell.reload_related(cx);
+                        });
                     })),
             )
             .into_any_element(),
@@ -433,7 +524,13 @@ fn render_related_tab(shell: &AppShell, cx: &mut Context<AppShell>) -> impl Into
                                             start_index: 0,
                                         });
                                     }))
-                                    .child(div().text_xs().font_weight(FontWeight::MEDIUM).truncate().child(title))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .truncate()
+                                            .child(title),
+                                    )
                                     .child(
                                         div()
                                             .text_xs()
@@ -461,9 +558,18 @@ fn render_related_tab(shell: &AppShell, cx: &mut Context<AppShell>) -> impl Into
                                     .cursor_pointer()
                                     .hover(|style| style.bg(cx.theme().muted))
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.navigate(Route::Album(album_id.clone()), cx);
+                                        let id = album_id.clone();
+                                        let _ = this.shell.update(cx, |shell, cx| {
+                                            shell.navigate(Route::Album(id), cx);
+                                        });
                                     }))
-                                    .child(div().text_xs().font_weight(FontWeight::MEDIUM).truncate().child(title))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .truncate()
+                                            .child(title),
+                                    )
                                     .child(
                                         div()
                                             .text_xs()
@@ -489,9 +595,18 @@ fn render_related_tab(shell: &AppShell, cx: &mut Context<AppShell>) -> impl Into
                                     .cursor_pointer()
                                     .hover(|style| style.bg(cx.theme().muted))
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.navigate(Route::Playlist(playlist_id.clone()), cx);
+                                        let id = playlist_id.clone();
+                                        let _ = this.shell.update(cx, |shell, cx| {
+                                            shell.navigate(Route::Playlist(id), cx);
+                                        });
                                     }))
-                                    .child(div().text_xs().font_weight(FontWeight::MEDIUM).truncate().child(title))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .truncate()
+                                            .child(title),
+                                    )
                                     .child(
                                         div()
                                             .text_xs()
@@ -512,9 +627,18 @@ fn render_related_tab(shell: &AppShell, cx: &mut Context<AppShell>) -> impl Into
                                     .cursor_pointer()
                                     .hover(|style| style.bg(cx.theme().muted))
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.navigate(Route::Artist(artist_id.clone()), cx);
+                                        let id = artist_id.clone();
+                                        let _ = this.shell.update(cx, |shell, cx| {
+                                            shell.navigate(Route::Artist(id), cx);
+                                        });
                                     }))
-                                    .child(div().text_xs().font_weight(FontWeight::MEDIUM).truncate().child(name))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .truncate()
+                                            .child(name),
+                                    )
                                     .child(
                                         div()
                                             .text_xs()

@@ -1,13 +1,25 @@
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::prelude::FluentBuilder as _;
+use std::cell::Cell;
+use std::rc::Rc;
+
 use gpui_kit::{
-    App, Bounds, Context, Hsla, InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Role, StatefulInteractiveElement as _, Styled as _, Window, canvas, div,
-    hsla, px, relative,
+    App, Bounds, Context, Entity, Hsla, InteractiveElement as _, IntoElement, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Role,
+    StatefulInteractiveElement as _, Styled as _, Window, canvas, div, hsla, px, relative,
 };
 use pear_core::{AppCommand, SponsorCategory};
 
-use crate::app::AppShell;
+use crate::stores::PlayerStore;
+
+/// Host view capability required to drive interactive scrubbing on the seek bar.
+pub trait SeekBarHost: 'static {
+    fn player_store(&self) -> &Entity<PlayerStore>;
+    fn seek_bar_bounds(&self) -> &Rc<Cell<Bounds<Pixels>>>;
+    fn seek_scrub_ms(&self) -> Option<u64>;
+    fn set_seek_scrub_ms(&mut self, value: Option<u64>);
+    fn dispatch_seek_command(&self, command: AppCommand);
+}
 
 /// Converts a pointer X coordinate within `bounds` into a clamped `0.0..=1.0` ratio.
 fn pointer_x_to_ratio(pointer_x: Pixels, bounds: Bounds<Pixels>) -> Option<f32> {
@@ -62,85 +74,86 @@ fn sponsor_category_color(category: SponsorCategory) -> Hsla {
 }
 
 /// Updates the active seek scrub preview while dragging across the seek bar or shell window.
-pub fn handle_seek_scrub_move(
-    this: &mut AppShell,
+pub fn handle_seek_scrub_move<T: SeekBarHost>(
+    this: &mut T,
     event: &MouseMoveEvent,
-    cx: &mut Context<AppShell>,
+    cx: &mut Context<T>,
 ) {
-    let Some(prev_ms) = this.seek_scrub_ms else {
+    let Some(prev_ms) = this.seek_scrub_ms() else {
         return;
     };
     let (has_track, dur) = {
-        let snap = &this.player_store.read(cx).snapshot;
+        let snap = &this.player_store().read(cx).snapshot;
         (snap.current_track.is_some(), snap.duration_ms)
     };
     if !has_track || dur == 0 {
-        this.seek_scrub_ms = None;
+        this.set_seek_scrub_ms(None);
         cx.notify();
         return;
     }
     if event.pressed_button != Some(MouseButton::Left) {
-        this.seek_scrub_ms = None;
-        this.player_store.update(cx, |player, cx| {
+        this.set_seek_scrub_ms(None);
+        this.player_store().update(cx, |player, cx| {
             player.snapshot.position_ms = prev_ms;
             cx.notify();
         });
-        this.dispatch(AppCommand::SeekTo {
+        this.dispatch_seek_command(AppCommand::SeekTo {
             position_ms: prev_ms,
         });
         cx.notify();
         return;
     }
-    let bounds = this.seek_bar_bounds.get();
+    let bounds = this.seek_bar_bounds().get();
     if let Some(ratio) = pointer_x_to_ratio(event.position.x, bounds) {
         let target_ms = ratio_to_position_ms(ratio, dur);
         if target_ms != prev_ms {
-            this.seek_scrub_ms = Some(target_ms);
+            this.set_seek_scrub_ms(Some(target_ms));
             cx.notify();
         }
     }
 }
 
 /// Finalizes an active seek scrub on pointer release inside or outside the seek bar.
-pub fn finish_seek_scrub(
-    this: &mut AppShell,
+pub fn finish_seek_scrub<T: SeekBarHost>(
+    this: &mut T,
     event: &MouseUpEvent,
-    cx: &mut Context<AppShell>,
+    cx: &mut Context<T>,
 ) {
-    let Some(scrub_ms) = this.seek_scrub_ms.take() else {
+    let Some(scrub_ms) = this.seek_scrub_ms() else {
         return;
     };
-    let dur = this.player_store.read(cx).snapshot.duration_ms;
+    this.set_seek_scrub_ms(None);
+    let dur = this.player_store().read(cx).snapshot.duration_ms;
     let final_ms = if dur > 0 {
-        let bounds = this.seek_bar_bounds.get();
+        let bounds = this.seek_bar_bounds().get();
         pointer_x_to_ratio(event.position.x, bounds)
             .map_or(scrub_ms, |ratio| ratio_to_position_ms(ratio, dur))
     } else {
         scrub_ms
     };
-    this.player_store.update(cx, |player, cx| {
+    this.player_store().update(cx, |player, cx| {
         player.snapshot.position_ms = final_ms;
         cx.notify();
     });
-    this.dispatch(AppCommand::SeekTo {
+    this.dispatch_seek_command(AppCommand::SeekTo {
         position_ms: final_ms,
     });
     cx.notify();
 }
 
 /// Pixel-accurate interactive seek bar with buffering overlays and SponsorBlock markers.
-pub fn render_seek_bar(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoElement {
-    let snap = shell.player_store.read(cx).snapshot.clone();
+pub fn render_seek_bar<T: SeekBarHost>(host: &T, cx: &mut Context<T>) -> impl IntoElement {
+    let snap = host.player_store().read(cx).snapshot.clone();
     let has_track = snap.current_track.is_some();
     let duration_ms = snap.duration_ms;
-    let display_pos_ms = shell.seek_scrub_ms.unwrap_or(snap.position_ms);
+    let display_pos_ms = host.seek_scrub_ms().unwrap_or(snap.position_ms);
     let progress = if duration_ms == 0 {
         0.0
     } else {
         ((display_pos_ms as f64) / (duration_ms as f64)).clamp(0.0, 1.0) as f32
     };
-    let is_scrubbing = shell.seek_scrub_ms.is_some();
-    let bounds_cell = shell.seek_bar_bounds.clone();
+    let is_scrubbing = host.seek_scrub_ms().is_some();
+    let bounds_cell = host.seek_bar_bounds().clone();
 
     let buffered_color = cx.theme().muted_foreground.opacity(0.35);
     let buffered_segments: Vec<(f32, f32)> = snap
@@ -180,16 +193,16 @@ pub fn render_seek_bar(shell: &AppShell, cx: &mut Context<AppShell>) -> impl Int
             MouseButton::Left,
             cx.listener(|this, event: &MouseDownEvent, _window, cx| {
                 let (has_track, dur) = {
-                    let snap = &this.player_store.read(cx).snapshot;
+                    let snap = &this.player_store().read(cx).snapshot;
                     (snap.current_track.is_some(), snap.duration_ms)
                 };
                 if !has_track || dur == 0 {
                     return;
                 }
-                let bounds = this.seek_bar_bounds.get();
+                let bounds = this.seek_bar_bounds().get();
                 if let Some(ratio) = pointer_x_to_ratio(event.position.x, bounds) {
                     let target_ms = ratio_to_position_ms(ratio, dur);
-                    this.seek_scrub_ms = Some(target_ms);
+                    this.set_seek_scrub_ms(Some(target_ms));
                     cx.notify();
                 }
             }),

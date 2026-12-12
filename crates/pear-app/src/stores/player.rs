@@ -18,6 +18,8 @@ pub struct PlayerStore {
     pub current_cover_accent: Option<[u8; 3]>,
     pub lyrics_store: SharedLyricsStore,
     pub visualizer_bars: Vec<f32>,
+    pub cover_revision: u64,
+    pub queue_revision: u64,
     spectrum_analyzer: Option<pear_audio::SpectrumAnalyzer>,
     visualizer_enabled: bool,
     visualizer_target_bars: usize,
@@ -59,6 +61,8 @@ impl PlayerStore {
             current_cover_accent: None,
             lyrics_store,
             visualizer_bars: Vec::new(),
+            cover_revision: 0,
+            queue_revision: 0,
             spectrum_analyzer,
             visualizer_enabled,
             visualizer_target_bars,
@@ -80,6 +84,7 @@ impl PlayerStore {
                 let path = rx.recv_async().await.ok().flatten();
                 let _ = this.update(cx, |store, cx| {
                     store.covers.finish_load(url_owned, path);
+                    store.cover_revision = store.cover_revision.saturating_add(1);
                     cx.notify();
                 });
             })
@@ -195,6 +200,7 @@ impl PlayerStore {
                 self.prefetch_covers(urls, cx);
                 self.queue_entries = entries;
                 self.queue_current_index = current_index;
+                self.queue_revision = self.queue_revision.saturating_add(1);
                 true
             }
             AppEvent::SponsorSegmentsLoaded { track_id, segments } => {

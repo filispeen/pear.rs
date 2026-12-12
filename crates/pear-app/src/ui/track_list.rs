@@ -4,13 +4,14 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, AppContext as _, Context, FontWeight, InteractiveElement as _, IntoElement,
+    AnyElement, App, AppContext as _, Context, FontWeight, InteractiveElement as _, IntoElement,
     ObjectFit, ParentElement as _, Render, Role, StatefulInteractiveElement as _, Styled as _,
     StyledImage as _, Window, div, img, px,
 };
 use pear_core::{AppCommand, BrowseItem, BrowseSection, Thumbnail, Track};
 
 use crate::app::AppShell;
+use crate::ui::right_panel::RightPanelView;
 use crate::router::Route;
 
 /// Drag payload for reordering tracks in the playback queue.
@@ -61,7 +62,7 @@ pub fn pick_thumbnail_url(thumbnails: &[Thumbnail], target_width: u32) -> Option
 }
 
 /// Renders a rounded cover-art thumbnail from a cached local PNG path, or a styled placeholder.
-pub fn render_cover_art(path: Option<&Path>, size_px: f32, cx: &Context<AppShell>) -> AnyElement {
+pub fn render_cover_art(path: Option<&Path>, size_px: f32, cx: &App) -> AnyElement {
     let container = div()
         .size(px(size_px))
         .flex_shrink_0()
@@ -95,7 +96,7 @@ pub fn render_queue_row(
     track: &Track,
     cover_path: Option<&Path>,
     is_current: bool,
-    cx: &mut Context<AppShell>,
+    cx: &mut Context<RightPanelView>,
 ) -> AnyElement {
     let title = track.title.clone();
     let artists = track.artists_display();

@@ -333,6 +333,10 @@ enum InternalMessage {
         generation: u64,
         track: Box<PreparedTrack>,
     },
+    GaplessPrepared {
+        generation: u64,
+        track: Box<PreparedTrack>,
+    },
     InitialFeedLoaded(Vec<Track>),
     RadioLoaded {
         generation: u64,
@@ -1743,6 +1747,7 @@ impl AppController {
     fn invalidate_crossfade(&mut self) {
         self.crossfade_generation = self.crossfade_generation.wrapping_add(1);
         self.deps.audio.cancel_crossfade();
+        self.deps.audio.cancel_gapless_next();
     }
 
     fn invalidate_pending_radio_and_autoplay(&mut self) {
@@ -2327,6 +2332,9 @@ impl AppController {
                         if plugin_id == "skip-silences" && !enabled {
                             self.reset_silence_skip();
                         }
+                        if plugin_id == "crossfade" {
+                            self.invalidate_crossfade();
+                        }
                         self.config.plugins = self.plugin_manager.export_config();
                         self.persist_config_async();
                         self.bus
@@ -2352,6 +2360,9 @@ impl AppController {
                     Ok(_) => {
                         if plugin_id == "skip-silences" && self.silence_skip_active {
                             self.apply_effective_playback_speed();
+                        }
+                        if plugin_id == "crossfade" {
+                            self.invalidate_crossfade();
                         }
                         self.config.plugins = self.plugin_manager.export_config();
                         self.persist_config_async();
@@ -2557,6 +2568,13 @@ impl AppController {
                     .publish_event(AppEvent::ConfigChanged(Box::new(self.config.clone())));
                 self.publish_state();
             }
+            AppCommand::SaveWindowBounds(mut window_cfg) => {
+                window_cfg.normalize();
+                if self.config.window != window_cfg {
+                    self.config.window = window_cfg;
+                    self.persist_config_async();
+                }
+            }
             AppCommand::Shutdown(_) => {}
         }
     }
@@ -2620,6 +2638,18 @@ impl AppController {
                 }
                 if let Err(err) = self.deps.audio.queue_prepared_crossfade(*track) {
                     warn!(%err, "failed to queue prepared crossfade track");
+                }
+            }
+            InternalMessage::GaplessPrepared { generation, track } => {
+                if generation != self.crossfade_generation {
+                    debug!(
+                        track_id = ?track.track_id(),
+                        "ignoring stale prepared gapless track"
+                    );
+                    return;
+                }
+                if let Err(err) = self.deps.audio.queue_gapless_next(*track) {
+                    warn!(%err, "failed to queue prepared gapless track");
                 }
             }
             InternalMessage::InitialFeedLoaded(tracks) => {
@@ -3021,8 +3051,10 @@ impl AppController {
                 };
                 self.report_error(final_msg);
             }
-            AudioEngineEvent::CrossfadePrepareNext { remaining_ms } => {
-                debug!(remaining_ms, "crossfade prepare-next signal received");
+            AudioEngineEvent::CrossfadePrepareNext { remaining_ms }
+            | AudioEngineEvent::GaplessPrepareNext { remaining_ms } => {
+                let is_gapless = matches!(event, AudioEngineEvent::GaplessPrepareNext { .. });
+                debug!(remaining_ms, is_gapless, "prepare-next signal received");
                 if self.queue.repeat_mode() == RepeatMode::One {
                     return;
                 }
@@ -3047,7 +3079,8 @@ impl AppController {
                             warn!(
                                 track_id = %next_track.id,
                                 %err,
-                                "failed to resolve next track for crossfade"
+                                is_gapless,
+                                "failed to resolve next track for preload"
                             );
                             return;
                         }
@@ -3069,28 +3102,42 @@ impl AppController {
                         .await
                     {
                         Ok(prepared) => {
-                            let _ = tx.send(InternalMessage::CrossfadePrepared {
-                                generation,
-                                track: Box::new(prepared),
-                            });
+                            let msg = if is_gapless {
+                                InternalMessage::GaplessPrepared {
+                                    generation,
+                                    track: Box::new(prepared),
+                                }
+                            } else {
+                                InternalMessage::CrossfadePrepared {
+                                    generation,
+                                    track: Box::new(prepared),
+                                }
+                            };
+                            let _ = tx.send(msg);
                         }
                         Err(AudioError::Cancelled) => {
                             debug!(
                                 track_id = %next_track.id,
-                                "crossfade track preparation cancelled"
+                                is_gapless,
+                                "next track preparation cancelled"
                             );
                         }
                         Err(err) => {
                             warn!(
                                 track_id = %next_track.id,
                                 %err,
-                                "failed to prepare next track for crossfade"
+                                is_gapless,
+                                "failed to prepare next track"
                             );
                         }
                     }
                 });
             }
             AudioEngineEvent::CrossfadeCompleted {
+                track_id,
+                duration_ms,
+            }
+            | AudioEngineEvent::GaplessTransitioned {
                 track_id,
                 duration_ms,
             } => {

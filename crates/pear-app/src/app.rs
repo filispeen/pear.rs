@@ -10,11 +10,11 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext as _, Bounds, Context, Entity, FocusHandle, Focusable, Hsla,
     InteractiveElement as _, IntoElement, MouseMoveEvent, ParentElement as _, Pixels, Render,
-    Styled as _, Subscription, TestSupportExt as _, Window, actions, div, px,
+    Styled as _, Subscription, TestSupportExt as _, Window, WindowBounds, actions, div, px,
 };
 use pear_core::{
     AlbumId, AppCommand, AppConfig, AppEvent, ArtistId, BotguardStatus, EventBus, PlaylistId,
-    SearchFilter, ThemeMode, ToastLevel, Track,
+    SearchFilter, ThemeMode, ToastLevel, WindowConfig,
 };
 use pear_plugins::{
     PluginDescriptor, PluginSettings, SettingKind, SharedLyricsStore, builtin_plugin_descriptors,
@@ -107,6 +107,27 @@ impl LibraryTab {
     }
 }
 
+/// Captures and normalizes the current window geometry and maximized state for persistence.
+fn extract_window_config(window: &Window) -> WindowConfig {
+    let (bounds, maximized) = match window.window_bounds() {
+        WindowBounds::Windowed(bounds) => (bounds, false),
+        WindowBounds::Maximized(bounds) | WindowBounds::Fullscreen(bounds) => (bounds, true),
+    };
+    let width = bounds.size.width / px(1.0);
+    let height = bounds.size.height / px(1.0);
+    let x = bounds.origin.x / px(1.0);
+    let y = bounds.origin.y / px(1.0);
+    let mut cfg = WindowConfig {
+        width,
+        height,
+        x: if x.is_finite() { Some(x) } else { None },
+        y: if y.is_finite() { Some(y) } else { None },
+        maximized: maximized || window.is_maximized(),
+    };
+    cfg.normalize();
+    cfg
+}
+
 /// Main window shell for `pear-rs` (wrapped in `Root` via `gpui_kit::open_window`).
 ///
 /// Owns navigation, chrome UI state, and layout composition while delegating domain state
@@ -117,6 +138,8 @@ pub struct AppShell {
     pub player_store: Entity<PlayerStore>,
     pub catalog_store: Entity<CatalogStore>,
     pub library_store: Entity<LibraryStore>,
+    pub player_bar_view: Entity<ui::player_bar::PlayerBarView>,
+    pub right_panel_view: Entity<ui::right_panel::RightPanelView>,
     pub history: NavigationHistory,
     pub config: AppConfig,
     pub compact_sidebar: bool,
@@ -144,6 +167,12 @@ pub struct AppShell {
     toast_seq: u64,
     last_observed_track_id: Option<pear_core::TrackId>,
     last_observed_accent: Option<[u8; 3]>,
+    last_observed_cover_revision: u64,
+    last_observed_queue_revision: u64,
+    last_observed_playback_speed: f32,
+    window_bounds_save_gen: u64,
+    #[cfg(test)]
+    pub render_count: Arc<std::sync::atomic::AtomicUsize>,
     pub(crate) os_integration: OsIntegration,
     _subscriptions: Vec<Subscription>,
 }
@@ -238,15 +267,46 @@ impl AppShell {
             )
         });
 
+        let shell_weak = cx.entity().downgrade();
+        let player_bar_view = cx.new(|cx| {
+            ui::player_bar::PlayerBarView::new(
+                bus.clone(),
+                player_store.clone(),
+                shell_weak.clone(),
+                cx,
+            )
+        });
+        let right_panel_view = cx.new(|cx| {
+            ui::right_panel::RightPanelView::new(
+                bus.clone(),
+                player_store.clone(),
+                catalog_store.clone(),
+                shell_weak,
+                RightPanelTab::Queue,
+                cx,
+            )
+        });
+
         let player_obs = cx.observe(&player_store, |shell, player_entity, cx| {
-            let (snap, cover_accent) = {
+            let (snap, cover_accent, cover_rev, queue_rev) = {
                 let player = player_entity.read(cx);
-                (player.snapshot.clone(), player.current_cover_accent)
+                (
+                    player.snapshot.clone(),
+                    player.current_cover_accent,
+                    player.cover_revision,
+                    player.queue_revision,
+                )
             };
             shell.config.audio.volume = snap.volume;
             shell.config.audio.muted = snap.muted;
+            let speed_changed = (snap.playback_speed - shell.last_observed_playback_speed).abs() > 0.001;
             shell.config.audio.playback_speed = snap.playback_speed;
+            if speed_changed {
+                shell.last_observed_playback_speed = snap.playback_speed;
+            }
             shell.os_integration.sync_snapshot(&snap);
+
+            let mut needs_shell_notify = shell.mini_player_mode;
 
             let current_id = snap.current_track.as_ref().map(|t| t.id.clone());
             if current_id != shell.last_observed_track_id {
@@ -255,6 +315,7 @@ impl AppShell {
                 if current_id.is_none() && shell.config.theme.dynamic_accent {
                     theme::apply_accent_color(theme::pear_brand_accent(), cx);
                 }
+                needs_shell_notify = true;
             }
 
             if cover_accent != shell.last_observed_accent {
@@ -266,9 +327,28 @@ impl AppShell {
                     );
                     theme::apply_accent_color(accent, cx);
                 }
+                needs_shell_notify = true;
             }
 
-            cx.notify();
+            if cover_rev != shell.last_observed_cover_revision {
+                shell.last_observed_cover_revision = cover_rev;
+                needs_shell_notify = true;
+            }
+
+            if queue_rev != shell.last_observed_queue_revision {
+                shell.last_observed_queue_revision = queue_rev;
+                if shell.palette_open || matches!(shell.history.current(), Route::Home) {
+                    needs_shell_notify = true;
+                }
+            }
+
+            if speed_changed && matches!(shell.history.current(), Route::Settings) {
+                needs_shell_notify = true;
+            }
+
+            if needs_shell_notify {
+                cx.notify();
+            }
         });
         let catalog_obs = cx.observe(&catalog_store, |_, _, cx| cx.notify());
         let library_obs = cx.observe(&library_store, |_, _, cx| cx.notify());
@@ -378,9 +458,16 @@ impl AppShell {
             integration
         };
 
+        let window_bounds_sub = cx.observe_window_bounds(window, |shell, window, cx| {
+            shell.schedule_window_bounds_save(window, cx);
+        });
+
         let weak = cx.entity().downgrade();
-        window.on_window_should_close(cx, move |_window, cx| {
-            let _ = weak.update(cx, |s, _| s.os_integration.shutdown());
+        window.on_window_should_close(cx, move |window, cx| {
+            let _ = weak.update(cx, |s, _| {
+                s.save_window_bounds_now(window);
+                s.os_integration.shutdown();
+            });
             cx.quit();
             true
         });
@@ -395,6 +482,8 @@ impl AppShell {
             player_store,
             catalog_store,
             library_store,
+            player_bar_view,
+            right_panel_view,
             history: NavigationHistory::new(Route::Home),
             config,
             compact_sidebar,
@@ -422,6 +511,12 @@ impl AppShell {
             toast_seq: 0,
             last_observed_track_id: None,
             last_observed_accent: None,
+            last_observed_cover_revision: 0,
+            last_observed_queue_revision: 0,
+            last_observed_playback_speed: 1.0,
+            window_bounds_save_gen: 0,
+            #[cfg(test)]
+            render_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             os_integration,
             _subscriptions: vec![
                 player_obs,
@@ -429,6 +524,7 @@ impl AppShell {
                 library_obs,
                 search_sub,
                 palette_sub,
+                window_bounds_sub,
                 quit_sub,
             ],
         };
@@ -447,8 +543,32 @@ impl AppShell {
         }
     }
 
-    pub fn request_download(&self, track: Track) {
-        self.dispatch(AppCommand::RequestDownload(track));
+    fn schedule_window_bounds_save(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.window_bounds_save_gen = self.window_bounds_save_gen.saturating_add(1);
+        let next = extract_window_config(window);
+        if next == self.config.window {
+            return;
+        }
+        let save_gen = self.window_bounds_save_gen;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(500))
+                .await;
+            let _ = this.update(cx, |shell, _cx| {
+                if shell.window_bounds_save_gen == save_gen && shell.config.window != next {
+                    shell.config.window = next.clone();
+                    shell.dispatch(AppCommand::SaveWindowBounds(next));
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn save_window_bounds_now(&mut self, window: &Window) {
+        self.window_bounds_save_gen = self.window_bounds_save_gen.saturating_add(1);
+        let next = extract_window_config(window);
+        self.config.window = next.clone();
+        self.dispatch(AppCommand::SaveWindowBounds(next));
     }
 
     #[must_use]
@@ -815,7 +935,18 @@ impl AppShell {
     }
 
     pub fn toggle_mini_player_mode(&mut self, cx: &mut Context<Self>) {
+        self.toggle_mini_player_mode_inner(true, cx);
+    }
+
+    pub fn toggle_mini_player_mode_from_bar(&mut self, cx: &mut Context<Self>) {
+        self.toggle_mini_player_mode_inner(false, cx);
+    }
+
+    fn toggle_mini_player_mode_inner(&mut self, notify_bar: bool, cx: &mut Context<Self>) {
         self.mini_player_mode = !self.mini_player_mode;
+        if notify_bar {
+            self.player_bar_view.update(cx, |_, cx| cx.notify());
+        }
         cx.notify();
     }
 
@@ -1016,15 +1147,41 @@ impl AppShell {
         });
     }
 
+    pub fn sync_right_panel_tab_from_panel(&mut self, tab: RightPanelTab, cx: &mut Context<Self>) {
+        self.right_panel_tab = tab;
+        if tab == RightPanelTab::Related {
+            self.ensure_related_loaded(cx);
+        }
+        self.player_bar_view.update(cx, |_, cx| cx.notify());
+        cx.notify();
+    }
+
     pub fn toggle_right_panel_tab(&mut self, tab: RightPanelTab, cx: &mut Context<Self>) {
+        self.toggle_right_panel_tab_inner(tab, true, cx);
+    }
+
+    pub fn toggle_right_panel_tab_from_bar(&mut self, tab: RightPanelTab, cx: &mut Context<Self>) {
+        self.toggle_right_panel_tab_inner(tab, false, cx);
+    }
+
+    fn toggle_right_panel_tab_inner(
+        &mut self,
+        tab: RightPanelTab,
+        notify_bar: bool,
+        cx: &mut Context<Self>,
+    ) {
         if self.right_panel_open && self.right_panel_tab == tab {
             self.right_panel_open = false;
         } else {
             self.right_panel_tab = tab;
             self.right_panel_open = true;
+            self.right_panel_view.update(cx, |panel, cx| panel.set_tab(tab, cx));
             if tab == RightPanelTab::Related {
                 self.ensure_related_loaded(cx);
             }
+        }
+        if notify_bar {
+            self.player_bar_view.update(cx, |_, cx| cx.notify());
         }
         cx.notify();
     }
@@ -1032,6 +1189,7 @@ impl AppShell {
     pub fn close_right_panel(&mut self, cx: &mut Context<Self>) {
         if self.right_panel_open {
             self.right_panel_open = false;
+            self.player_bar_view.update(cx, |_, cx| cx.notify());
             cx.notify();
         }
     }
@@ -1048,11 +1206,13 @@ impl AppShell {
                 {
                     desc.enabled = enabled;
                 }
+                self.player_bar_view.update(cx, |_, cx| cx.notify());
                 true
             }
             AppEvent::PluginsStateChanged(plugins_cfg) => {
                 self.config.plugins = plugins_cfg;
                 self.plugin_descriptors = builtin_plugin_descriptors(&self.config.plugins);
+                self.player_bar_view.update(cx, |_, cx| cx.notify());
                 true
             }
             AppEvent::PluginSecretStatusChanged {
@@ -1073,6 +1233,7 @@ impl AppShell {
                 self.config = *config;
                 if plugins_changed {
                     self.plugin_descriptors = builtin_plugin_descriptors(&self.config.plugins);
+                    self.player_bar_view.update(cx, |_, cx| cx.notify());
                 }
                 let mode_changed = self.config.theme.mode != prev_mode;
                 let accent_changed = self.config.theme.dynamic_accent != prev_dynamic
@@ -1152,6 +1313,28 @@ impl AppShell {
     }
 }
 
+impl ui::seek_bar::SeekBarHost for AppShell {
+    fn player_store(&self) -> &Entity<PlayerStore> {
+        &self.player_store
+    }
+
+    fn seek_bar_bounds(&self) -> &Rc<Cell<Bounds<Pixels>>> {
+        &self.seek_bar_bounds
+    }
+
+    fn seek_scrub_ms(&self) -> Option<u64> {
+        self.seek_scrub_ms
+    }
+
+    fn set_seek_scrub_ms(&mut self, value: Option<u64>) {
+        self.seek_scrub_ms = value;
+    }
+
+    fn dispatch_seek_command(&self, command: AppCommand) {
+        self.dispatch(command);
+    }
+}
+
 impl Focusable for AppShell {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
         self.focus_handle.clone()
@@ -1160,14 +1343,22 @@ impl Focusable for AppShell {
 
 impl Render for AppShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        self.render_count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
         v_flex()
             .relative()
             .size_full()
             .key_context("PearShell")
             .track_focus(&self.focus_handle)
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _window, cx| {
-                if this.seek_scrub_ms.is_some() {
+                if this.mini_player_mode && this.seek_scrub_ms.is_some() {
                     ui::seek_bar::handle_seek_scrub_move(this, event, cx);
+                } else if this.player_bar_view.read(cx).is_scrubbing() {
+                    this.player_bar_view.update(cx, |bar, cx| {
+                        ui::seek_bar::handle_seek_scrub_move(bar, event, cx);
+                    });
                 }
             }))
             .on_action(cx.listener(|this, _: &OpenCommandPalette, window, cx| {
@@ -1243,10 +1434,10 @@ impl Render for AppShell {
                                 .child(ui::pages::render_active_page(self, cx)),
                         )
                         .when(self.right_panel_open, |row| {
-                            row.child(ui::right_panel::render_right_panel(self, cx))
+                            row.child(self.right_panel_view.clone())
                         }),
                 )
-                .child(ui::player_bar::render_player_bar(self, cx))
+                .child(self.player_bar_view.clone())
             })
             .when_some(self.active_toast.clone(), |root, (_seq, level, message)| {
                 let tag = match level {
@@ -1948,5 +2139,66 @@ mod tests {
         assert!(cmds.iter().any(|c| matches!(c, AppCommand::ImportFirefoxCookies { profile_path: None })));
         assert!(cmds.iter().any(|c| matches!(c, AppCommand::RefreshAuth)));
         assert!(cmds.iter().any(|c| matches!(c, AppCommand::SignOut)));
+    }
+
+    #[gpui_kit::test]
+    async fn headless_shell_skips_root_render_on_position_ticks_and_persists_window_bounds(
+        cx: &mut TestAppContext,
+    ) {
+        let mut h = setup_headless_shell(cx);
+
+        let track = Track::new(TrackId::new("granular-track-1"), "Granular Track");
+        h.bus
+            .publish_event(AppEvent::TrackChanged(Some(track.clone())));
+        h.bus.publish_event(AppEvent::PlayerStateChanged(PlayerSnapshot {
+            status: PlaybackStatus::Playing,
+            current_track: Some(track),
+            position_ms: 1_000,
+            duration_ms: 180_000,
+            ..PlayerSnapshot::default()
+        }));
+        h.visual_cx.run_until_parked();
+
+        let render_counter = h
+            .visual_cx
+            .update(|_window, cx| h.shell.read(cx).render_count.clone());
+        let renders_before = render_counter.load(Ordering::Relaxed);
+
+        // Pure playback position ticks must update PlayerStore (and PlayerBarView)
+        // without triggering a full AppShell root re-render.
+        for sec in 2..=6 {
+            h.bus.publish_event(AppEvent::PlaybackPositionTick {
+                position_ms: sec * 1_000,
+                duration_ms: 180_000,
+            });
+        }
+        h.visual_cx.run_until_parked();
+
+        let renders_after = render_counter.load(Ordering::Relaxed);
+        assert_eq!(
+            renders_before, renders_after,
+            "AppShell must not re-render on pure PlaybackPositionTick updates"
+        );
+        h.visual_cx.update(|window, cx| {
+            assert_eq!(
+                h.shell.read(cx).player_store.read(cx).snapshot.position_ms,
+                6_000
+            );
+            h.shell.update(cx, |shell, _cx| {
+                shell.save_window_bounds_now(window);
+            });
+        });
+
+        let mut saved_window = None;
+        while let Ok(cmd) = h.cmd_rx.try_recv() {
+            if let AppCommand::SaveWindowBounds(cfg) = cmd {
+                saved_window = Some(cfg);
+            }
+        }
+        let Some(cfg) = saved_window else {
+            panic!("expected AppCommand::SaveWindowBounds");
+        };
+        assert!(cfg.width >= pear_core::MIN_WINDOW_WIDTH);
+        assert!(cfg.height >= pear_core::MIN_WINDOW_HEIGHT);
     }
 }

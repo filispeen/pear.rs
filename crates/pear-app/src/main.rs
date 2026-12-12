@@ -18,7 +18,7 @@ use app::{
 };
 use data::UiDataClient;
 use gpui_kit::component::TitleBar;
-use gpui_kit::{App, AppContext as _, Bounds, KeyBinding, WindowBounds, WindowOptions, px, size};
+use gpui_kit::{App, AppContext as _, Bounds, KeyBinding, WindowBounds, WindowOptions, point, px, size};
 use pear_core::EventBus;
 use tracing::error;
 use tracing_subscriber::EnvFilter;
@@ -104,9 +104,19 @@ fn main() -> anyhow::Result<()> {
             register_keybindings(cx);
             theme::configure_initial_theme(&config.theme, cx);
 
-            let bounds = Bounds::centered(None, size(px(1360.0), px(860.0)), cx);
+            let (win_w, win_h) = config.window.sanitized_size();
+            let win_size = size(px(win_w), px(win_h));
+            let bounds = match config.window.sanitized_origin() {
+                Some((x, y)) => Bounds::new(point(px(x), px(y)), win_size),
+                None => Bounds::centered(None, win_size, cx),
+            };
+            let window_bounds = if config.window.maximized {
+                WindowBounds::Maximized(bounds)
+            } else {
+                WindowBounds::Windowed(bounds)
+            };
             let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_bounds: Some(window_bounds),
                 ..TitleBar::window_options()
             };
 

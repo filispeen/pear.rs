@@ -7,7 +7,7 @@ use tracing::{debug, trace, warn};
 const EVENT_SUBSCRIBER_CAPACITY: usize = 256;
 const POSITION_TICK_HIGH_WATERMARK: usize = 192;
 
-use crate::config::{AppConfig, AudioQuality, PluginsConfig};
+use crate::config::{AppConfig, AudioQuality, PluginsConfig, WindowConfig};
 use crate::error::{CoreError, CoreResult};
 use crate::models::{
     AlbumId, AlbumSummary, ArtistId, ArtistSummary, AuthState, LikeStatus, PlaylistId,
@@ -139,6 +139,7 @@ pub enum AppCommand {
     },
     SetAudioQuality(AudioQuality),
     UpdateConfig(Box<AppConfig>),
+    SaveWindowBounds(WindowConfig),
     Shutdown(Sender<()>),
 }
 
@@ -298,6 +299,7 @@ impl std::fmt::Debug for AppCommand {
                 .finish(),
             Self::SetAudioQuality(q) => f.debug_tuple("SetAudioQuality").field(q).finish(),
             Self::UpdateConfig(_) => f.write_str("UpdateConfig(..)"),
+            Self::SaveWindowBounds(w) => f.debug_tuple("SaveWindowBounds").field(w).finish(),
             Self::Shutdown(_) => f.write_str("Shutdown(..)"),
         }
     }

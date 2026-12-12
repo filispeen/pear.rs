@@ -1,476 +1,607 @@
+use std::cell::Cell;
+use std::rc::Rc;
 use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, IconName, Selectable as _, Sizable as _, h_flex, v_flex,
 };
-use gpui_kit::{AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Role, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, div, px};
-use pear_core::{AppCommand, LikeStatus, PlaybackStatus, RepeatMode, format_duration};
+use gpui_kit::{
+    Bounds, Context, Entity, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
+    Pixels, Render, Role, StatefulInteractiveElement as _, Styled as _, Subscription,
+    TestSupportExt as _, WeakEntity, Window, div, px,
+};
+use pear_core::{
+    AppCommand, EventBus, LikeStatus, PlaybackStatus, RepeatMode, TrackId, format_duration,
+};
 use pear_plugins::{format_playback_speed, next_playback_speed, step_volume};
 use serde_json::json;
+use tracing::error;
 
 use crate::app::{AppShell, RightPanelTab};
-use crate::ui::{seek_bar, track_list};
+use crate::stores::PlayerStore;
+use crate::ui::seek_bar::{self, SeekBarHost};
+use crate::ui::track_list;
 
-/// Bottom player bar with metadata, transport controls, timeline, volume, and right-panel toggles.
-#[inline(never)]
-pub fn render_player_bar(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElement {
-    let (snap, cover_path, visualizer_bars) = {
-        let player = shell.player_store.read(cx);
-        let snap = player.snapshot.clone();
-        let cover_path = snap
+/// Standalone bottom player bar entity observing [`PlayerStore`] directly so high-frequency
+/// playback position and visualizer ticks repaint only the bar instead of the full [`AppShell`].
+pub struct PlayerBarView {
+    bus: EventBus,
+    player_store: Entity<PlayerStore>,
+    shell: WeakEntity<AppShell>,
+    seek_bar_bounds: Rc<Cell<Bounds<Pixels>>>,
+    seek_scrub_ms: Option<u64>,
+    last_track_id: Option<TrackId>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl PlayerBarView {
+    pub fn new(
+        bus: EventBus,
+        player_store: Entity<PlayerStore>,
+        shell: WeakEntity<AppShell>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let player_obs = cx.observe(&player_store, |this, player_entity, cx| {
+            let current_id = player_entity
+                .read(cx)
+                .snapshot
+                .current_track
+                .as_ref()
+                .map(|t| t.id.clone());
+            if current_id != this.last_track_id {
+                this.last_track_id = current_id;
+                this.seek_scrub_ms = None;
+            }
+            cx.notify();
+        });
+        Self {
+            bus,
+            player_store,
+            shell,
+            seek_bar_bounds: Rc::new(Cell::new(Bounds::default())),
+            seek_scrub_ms: None,
+            last_track_id: None,
+            _subscriptions: vec![player_obs],
+        }
+    }
+
+    #[must_use]
+    pub fn is_scrubbing(&self) -> bool {
+        self.seek_scrub_ms.is_some()
+    }
+
+    pub fn dispatch(&self, command: AppCommand) {
+        if let Err(err) = self.bus.send_command(command) {
+            error!(%err, "failed to send command from PlayerBarView");
+        }
+    }
+}
+
+impl SeekBarHost for PlayerBarView {
+    fn player_store(&self) -> &Entity<PlayerStore> {
+        &self.player_store
+    }
+
+    fn seek_bar_bounds(&self) -> &Rc<Cell<Bounds<Pixels>>> {
+        &self.seek_bar_bounds
+    }
+
+    fn seek_scrub_ms(&self) -> Option<u64> {
+        self.seek_scrub_ms
+    }
+
+    fn set_seek_scrub_ms(&mut self, value: Option<u64>) {
+        self.seek_scrub_ms = value;
+    }
+
+    fn dispatch_seek_command(&self, command: AppCommand) {
+        self.dispatch(command);
+    }
+}
+
+impl Render for PlayerBarView {
+    #[inline(never)]
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (snap, cover_path, visualizer_bars) = {
+            let player = self.player_store.read(cx);
+            let snap = player.snapshot.clone();
+            let cover_path = snap
+                .current_track
+                .as_ref()
+                .and_then(|t| t.best_thumbnail(256))
+                .and_then(|thumb| player.cover_path(&thumb.url))
+                .map(std::path::Path::to_path_buf);
+            (snap, cover_path, player.visualizer_bars.clone())
+        };
+        let (
+            downloader_enabled,
+            visualizer_enabled,
+            vol_step,
+            speed_enabled,
+            configured_speed,
+            right_panel_open,
+            right_panel_tab,
+            mini_player_mode,
+        ) = self
+            .shell
+            .upgrade()
+            .map(|shell_entity| {
+                let shell = shell_entity.read(cx);
+                let precise_enabled = shell.is_plugin_enabled("precise-volume");
+                let vol_step = if precise_enabled {
+                    shell
+                        .plugin_settings("precise-volume")
+                        .map_or(2, |s| s.get_i64("step_percent", 2))
+                } else {
+                    10
+                };
+                let configured_speed = shell
+                    .plugin_settings("playback-speed")
+                    .map(|s| s.get_f64("speed", 1.0) as f32);
+                (
+                    shell.is_plugin_enabled("downloader"),
+                    shell.is_plugin_enabled("audio-visualizer"),
+                    vol_step,
+                    shell.is_plugin_enabled("playback-speed"),
+                    configured_speed,
+                    shell.right_panel_open,
+                    shell.right_panel_tab,
+                    shell.mini_player_mode,
+                )
+            })
+            .unwrap_or((
+                false,
+                false,
+                10,
+                false,
+                None,
+                true,
+                RightPanelTab::Queue,
+                false,
+            ));
+
+        let has_track = snap.current_track.is_some();
+        let title = snap
             .current_track
             .as_ref()
-            .and_then(|t| t.best_thumbnail(256))
-            .and_then(|thumb| player.cover_path(&thumb.url))
-            .map(std::path::Path::to_path_buf);
-        (snap, cover_path, player.visualizer_bars.clone())
-    };
-    let has_track = snap.current_track.is_some();
-    let title = snap
-        .current_track
-        .as_ref()
-        .map_or_else(|| "Nothing Playing".to_owned(), |t| t.title.clone());
-    let artists = match snap.status {
-        PlaybackStatus::Buffering => "Buffering...".to_owned(),
-        PlaybackStatus::Error => snap
-            .error_message
-            .clone()
-            .unwrap_or_else(|| "Playback error".to_owned()),
-        _ => snap.current_track.as_ref().map_or_else(
-            || "Select a track to start listening".to_owned(),
-            |t| t.artists_display(),
-        ),
-    };
-    let current_track = snap.current_track.clone();
-    let track_id = current_track.as_ref().map(|t| t.id.clone());
-    let downloader_enabled = shell.is_plugin_enabled("downloader");
-    let like_status = snap
-        .current_track
-        .as_ref()
-        .map_or(LikeStatus::Indifferent, |t| t.like_status);
+            .map_or_else(|| "Nothing Playing".to_owned(), |t| t.title.clone());
+        let artists = match snap.status {
+            PlaybackStatus::Buffering => "Buffering...".to_owned(),
+            PlaybackStatus::Error => snap
+                .error_message
+                .clone()
+                .unwrap_or_else(|| "Playback error".to_owned()),
+            _ => snap.current_track.as_ref().map_or_else(
+                || "Select a track to start listening".to_owned(),
+                |t| t.artists_display(),
+            ),
+        };
+        let current_track = snap.current_track.clone();
+        let track_id = current_track.as_ref().map(|t| t.id.clone());
+        let like_status = snap
+            .current_track
+            .as_ref()
+            .map_or(LikeStatus::Indifferent, |t| t.like_status);
 
-    let play_icon = if snap.is_playing() {
-        IconName::Pause
-    } else {
-        IconName::Play
-    };
-    let display_pos_ms = shell.seek_scrub_ms.unwrap_or(snap.position_ms);
-    let elapsed_str = format_duration(Duration::from_millis(display_pos_ms));
-    let total_str = format_duration(Duration::from_millis(snap.duration_ms));
-    let repeat_active = !matches!(snap.repeat_mode, RepeatMode::Off);
-    let repeat_tooltip = match snap.repeat_mode {
-        RepeatMode::Off => "Repeat: Off",
-        RepeatMode::All => "Repeat: All",
-        RepeatMode::One => "Repeat: One",
-    };
+        let play_icon = if snap.is_playing() {
+            IconName::Pause
+        } else {
+            IconName::Play
+        };
+        let display_pos_ms = self.seek_scrub_ms.unwrap_or(snap.position_ms);
+        let elapsed_str = format_duration(Duration::from_millis(display_pos_ms));
+        let total_str = format_duration(Duration::from_millis(snap.duration_ms));
+        let repeat_active = !matches!(snap.repeat_mode, RepeatMode::Off);
+        let repeat_tooltip = match snap.repeat_mode {
+            RepeatMode::Off => "Repeat: Off",
+            RepeatMode::All => "Repeat: All",
+            RepeatMode::One => "Repeat: One",
+        };
 
-    let effective_vol = snap.effective_volume();
-    let vol_percent = (effective_vol * 100.0).round() as u8;
-    let current_vol = snap.volume;
-    let position_ms = snap.position_ms;
-    let duration_ms = snap.duration_ms;
+        let effective_vol = snap.effective_volume();
+        let vol_percent = (effective_vol * 100.0).round() as u8;
+        let current_vol = snap.volume;
+        let position_ms = snap.position_ms;
+        let duration_ms = snap.duration_ms;
 
-    h_flex()
-        .id("player-bar")
-        .test_support()
-        .role(Role::Toolbar)
-        .aria_label("Playback controls")
-        .h(px(84.0))
-        .w_full()
-        .flex_shrink_0()
-        .items_center()
-        .justify_between()
-        .gap_4()
-        .px_4()
-        .bg(cx.theme().sidebar)
-        .border_t_1()
-        .border_color(cx.theme().border)
-        // Left section: cover art, title/artist, and Like/Dislike
-        .child(
-            h_flex()
-                .w(px(300.0))
-                .min_w_0()
-                .items_center()
-                .gap_3()
-                .child(track_list::render_cover_art(cover_path.as_deref(), 48.0, cx))
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .truncate()
-                                .child(title),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .truncate()
-                                .child(artists),
-                        ),
-                )
-                .child({
-                    let mut actions = h_flex()
-                        .items_center()
-                        .gap_1()
-                        .child({
-                            let id_opt = track_id.clone();
-                            let liked = matches!(like_status, LikeStatus::Like);
-                            Button::new("pb-like")
-                                .ghost()
-                                .xsmall()
-                                .icon(IconName::ThumbsUp)
-                                .disabled(!has_track)
-                                .selected(liked)
-                                .toggled(liked)
-                                .tooltip("Like")
-                                .on_click(cx.listener(move |this, _, _, _| {
-                                    if let Some(id) = id_opt.clone() {
-                                        let next = if liked {
-                                            LikeStatus::Indifferent
-                                        } else {
-                                            LikeStatus::Like
-                                        };
-                                        this.dispatch(AppCommand::SetLikeStatus {
-                                            track_id: id,
-                                            status: next,
-                                        });
-                                    }
-                                }))
-                        })
-                        .child({
-                            let id_opt = track_id;
-                            let disliked = matches!(like_status, LikeStatus::Dislike);
-                            Button::new("pb-dislike")
-                                .ghost()
-                                .xsmall()
-                                .icon(IconName::ThumbsDown)
-                                .disabled(!has_track)
-                                .selected(disliked)
-                                .toggled(disliked)
-                                .tooltip("Dislike")
-                                .on_click(cx.listener(move |this, _, _, _| {
-                                    if let Some(id) = id_opt.clone() {
-                                        let next = if disliked {
-                                            LikeStatus::Indifferent
-                                        } else {
-                                            LikeStatus::Dislike
-                                        };
-                                        this.dispatch(AppCommand::SetLikeStatus {
-                                            track_id: id,
-                                            status: next,
-                                        });
-                                    }
-                                }))
-                        });
+        h_flex()
+            .id("player-bar")
+            .test_support()
+            .role(Role::Toolbar)
+            .aria_label("Playback controls")
+            .h(px(84.0))
+            .w_full()
+            .flex_shrink_0()
+            .items_center()
+            .justify_between()
+            .gap_4()
+            .px_4()
+            .bg(cx.theme().sidebar)
+            .border_t_1()
+            .border_color(cx.theme().border)
+            // Left section: cover art, title/artist, and Like/Dislike
+            .child(
+                h_flex()
+                    .w(px(300.0))
+                    .min_w_0()
+                    .items_center()
+                    .gap_3()
+                    .child(track_list::render_cover_art(cover_path.as_deref(), 48.0, cx))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .truncate()
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .truncate()
+                                    .child(artists),
+                            ),
+                    )
+                    .child({
+                        let mut actions = h_flex()
+                            .items_center()
+                            .gap_1()
+                            .child({
+                                let id_opt = track_id.clone();
+                                let liked = matches!(like_status, LikeStatus::Like);
+                                Button::new("pb-like")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::ThumbsUp)
+                                    .disabled(!has_track)
+                                    .selected(liked)
+                                    .toggled(liked)
+                                    .tooltip("Like")
+                                    .on_click(cx.listener(move |this, _, _, _| {
+                                        if let Some(id) = id_opt.clone() {
+                                            let next = if liked {
+                                                LikeStatus::Indifferent
+                                            } else {
+                                                LikeStatus::Like
+                                            };
+                                            this.dispatch(AppCommand::SetLikeStatus {
+                                                track_id: id,
+                                                status: next,
+                                            });
+                                        }
+                                    }))
+                            })
+                            .child({
+                                let id_opt = track_id;
+                                let disliked = matches!(like_status, LikeStatus::Dislike);
+                                Button::new("pb-dislike")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::ThumbsDown)
+                                    .disabled(!has_track)
+                                    .selected(disliked)
+                                    .toggled(disliked)
+                                    .tooltip("Dislike")
+                                    .on_click(cx.listener(move |this, _, _, _| {
+                                        if let Some(id) = id_opt.clone() {
+                                            let next = if disliked {
+                                                LikeStatus::Indifferent
+                                            } else {
+                                                LikeStatus::Dislike
+                                            };
+                                            this.dispatch(AppCommand::SetLikeStatus {
+                                                track_id: id,
+                                                status: next,
+                                            });
+                                        }
+                                    }))
+                            });
 
-                    if downloader_enabled {
-                        let track_opt = current_track;
-                        actions = actions.child(
-                            Button::new("pb-download")
-                                .ghost()
-                                .xsmall()
-                                .label("Save")
-                                .disabled(!has_track)
-                                .tooltip("Download Track")
-                                .on_click(cx.listener(move |this, _, _, _| {
-                                    if let Some(track) = track_opt.clone() {
-                                        this.request_download(track);
-                                    }
-                                })),
-                        );
-                    }
-                    actions
-                }),
-        )
-        // Center section: optional FFT visualizer, transport controls, and timeline
-        .child({
-            let show_viz = shell.is_plugin_enabled("audio-visualizer")
-                && !visualizer_bars.is_empty();
-            let mut center = v_flex()
-                .flex_1()
-                .max_w(px(560.0))
-                .items_center()
-                .gap_1();
-
-            if show_viz {
-                center = center.child(
-                    h_flex()
-                        .w_full()
-                        .h(px(18.0))
-                        .items_end()
-                        .justify_center()
-                        .gap(px(2.0))
-                        .children(visualizer_bars.iter().copied().map(|level| {
-                            let h = 2.0 + level.clamp(0.0, 1.0) * 16.0;
-                            div()
-                                .flex_1()
-                                .max_w(px(8.0))
-                                .h(px(h))
-                                .rounded_sm()
-                                .bg(cx.theme().primary)
-                        })),
-                );
-            }
-
-            center
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            Button::new("pb-shuffle")
-                                .ghost()
-                                .xsmall()
-                                .icon(IconName::Replace)
-                                .selected(snap.shuffled)
-                                .toggled(snap.shuffled)
-                                .tooltip("Shuffle")
-                                .on_click(cx.listener(|this, _, _, _| {
-                                    this.dispatch(AppCommand::ToggleShuffle);
-                                })),
-                        )
-                        .child(
-                            Button::new("pb-prev")
-                                .ghost()
-                                .small()
-                                .icon(IconName::ArrowLeft)
-                                .disabled(!snap.can_go_previous() && position_ms <= 3_000)
-                                .tooltip("Previous Track")
-                                .on_click(cx.listener(|this, _, _, _| {
-                                    this.dispatch(AppCommand::PreviousTrack);
-                                })),
-                        )
-                        .child(
-                            Button::new("pb-play-pause")
-                                .primary()
-                                .small()
-                                .icon(play_icon)
-                                .disabled(!has_track)
-                                .tooltip(if snap.is_playing() { "Pause" } else { "Play" })
-                                .on_click(cx.listener(|this, _, _, _| {
-                                    this.dispatch(AppCommand::TogglePlayPause);
-                                })),
-                        )
-                        .child(
-                            Button::new("pb-next")
-                                .ghost()
-                                .small()
-                                .icon(IconName::ArrowRight)
-                                .disabled(!snap.can_go_next())
-                                .tooltip("Next Track")
-                                .on_click(cx.listener(|this, _, _, _| {
-                                    this.dispatch(AppCommand::NextTrack);
-                                })),
-                        )
-                        .child({
-                            let mut btn = Button::new("pb-repeat")
-                                .ghost()
-                                .xsmall()
-                                .icon(IconName::RotateCw)
-                                .selected(repeat_active)
-                                .toggled(repeat_active)
-                                .tooltip(repeat_tooltip)
-                                .on_click(cx.listener(|this, _, _, _| {
-                                    this.dispatch(AppCommand::CycleRepeatMode);
-                                }));
-                            if matches!(snap.repeat_mode, RepeatMode::One) {
-                                btn = btn.label("1");
-                            }
-                            btn
-                        }),
-                )
-                .child(
-                    h_flex()
-                        .w_full()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .w(px(40.0))
-                                .text_right()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(elapsed_str),
-                        )
-                        .child(
-                            Button::new("pb-seek-back")
-                                .ghost()
-                                .xsmall()
-                                .icon(IconName::Minus)
-                                .disabled(!has_track)
-                                .tooltip("Seek -10s")
-                                .on_click(cx.listener(move |this, _, _, _| {
-                                    this.dispatch(AppCommand::SeekTo {
-                                        position_ms: position_ms.saturating_sub(10_000),
-                                    });
-                                })),
-                        )
-                        .child(seek_bar::render_seek_bar(shell, cx))
-                        .child(
-                            Button::new("pb-seek-fwd")
-                                .ghost()
-                                .xsmall()
-                                .icon(IconName::Plus)
-                                .disabled(!has_track)
-                                .tooltip("Seek +10s")
-                                .on_click(cx.listener(move |this, _, _, _| {
-                                    this.dispatch(AppCommand::SeekTo {
-                                        position_ms: position_ms
-                                            .saturating_add(10_000)
-                                            .min(duration_ms),
-                                    });
-                                })),
-                        )
-                        .child(
-                            div()
-                                .w(px(40.0))
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(total_str),
-                        ),
-                )
-        })
-        // Right section: playback speed, volume, and right-panel toggles (Queue / Lyrics / Related)
-        .child({
-            let precise_enabled = shell.is_plugin_enabled("precise-volume");
-            let vol_step = if precise_enabled {
-                shell
-                    .plugin_settings("precise-volume")
-                    .map_or(2, |s| s.get_i64("step_percent", 2))
-            } else {
-                10
-            };
-            let speed_enabled = shell.is_plugin_enabled("playback-speed");
-            let current_speed = shell
-                .plugin_settings("playback-speed")
-                .map_or(snap.playback_speed, |s| s.get_f64("speed", 1.0) as f32);
-
-            let mut right = h_flex()
-                .w(px(320.0))
-                .items_center()
-                .justify_end()
-                .gap_2();
-
-            if speed_enabled {
-                let speed_label = format_playback_speed(current_speed);
-                let next_speed = next_playback_speed(current_speed);
-                right = right.child(
-                    Button::new("pb-speed-cycle")
-                        .ghost()
-                        .xsmall()
-                        .label(speed_label)
-                        .selected((current_speed - 1.0).abs() > 0.01)
-                        .toggled((current_speed - 1.0).abs() > 0.01)
-                        .tooltip("Cycle Playback Speed")
-                        .on_click(cx.listener(move |this, _, _, _| {
-                            this.update_plugin_setting(
-                                "playback-speed",
-                                "speed",
-                                json!(f64::from(next_speed)),
+                        if downloader_enabled {
+                            let track_opt = current_track;
+                            actions = actions.child(
+                                Button::new("pb-download")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Save")
+                                    .disabled(!has_track)
+                                    .tooltip("Download Track")
+                                    .on_click(cx.listener(move |this, _, _, _| {
+                                        if let Some(track) = track_opt.clone() {
+                                            this.dispatch(AppCommand::RequestDownload(track));
+                                        }
+                                    })),
                             );
-                        })),
-                );
-            }
+                        }
+                        actions
+                    }),
+            )
+            // Center section: optional FFT visualizer, transport controls, and timeline
+            .child({
+                let show_viz = visualizer_enabled && !visualizer_bars.is_empty();
+                let mut center = v_flex()
+                    .flex_1()
+                    .max_w(px(560.0))
+                    .items_center()
+                    .gap_1();
 
-            right
-                .child(
-                    Button::new("pb-vol-down")
-                        .ghost()
-                        .xsmall()
-                        .icon(IconName::Minus)
-                        .tooltip(format!("Volume -{vol_step}%"))
-                        .on_click(cx.listener(move |this, _, _, _| {
-                            let next = step_volume(current_vol, -1, vol_step);
-                            this.dispatch(AppCommand::SetVolume(next));
-                        })),
-                )
-                .child(
-                    Button::new("pb-mute")
-                        .ghost()
-                        .xsmall()
-                        .label(if snap.muted {
-                            "Mute".to_owned()
-                        } else {
-                            format!("{vol_percent}%")
-                        })
-                        .selected(snap.muted)
-                        .toggled(snap.muted)
-                        .tooltip("Toggle Mute")
-                        .on_click(cx.listener(|this, _, _, _| {
-                            this.dispatch(AppCommand::ToggleMute);
-                        })),
-                )
-                .child(
-                    Button::new("pb-vol-up")
-                        .ghost()
-                        .xsmall()
-                        .icon(IconName::Plus)
-                        .tooltip(format!("Volume +{vol_step}%"))
-                        .on_click(cx.listener(move |this, _, _, _| {
-                            let next = step_volume(current_vol, 1, vol_step);
-                            this.dispatch(AppCommand::SetVolume(next));
-                        })),
-                )
-                .child(div().w(px(1.0)).h(px(20.0)).bg(cx.theme().border))
-                .child({
-                    let active =
-                        shell.right_panel_open && shell.right_panel_tab == RightPanelTab::Queue;
-                    Button::new("pb-toggle-queue")
-                        .ghost()
-                        .xsmall()
-                        .icon(IconName::GalleryVerticalEnd)
-                        .selected(active)
-                        .toggled(active)
-                        .tooltip("Queue")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.toggle_right_panel_tab(RightPanelTab::Queue, cx);
-                        }))
-                })
-                .child({
-                    let active =
-                        shell.right_panel_open && shell.right_panel_tab == RightPanelTab::Lyrics;
-                    Button::new("pb-toggle-lyrics")
-                        .ghost()
-                        .xsmall()
-                        .icon(IconName::FileText)
-                        .selected(active)
-                        .toggled(active)
-                        .tooltip("Lyrics")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.toggle_right_panel_tab(RightPanelTab::Lyrics, cx);
-                        }))
-                })
-                .child({
-                    let active =
-                        shell.right_panel_open && shell.right_panel_tab == RightPanelTab::Related;
-                    Button::new("pb-toggle-related")
-                        .ghost()
-                        .xsmall()
-                        .icon(IconName::Star)
-                        .selected(active)
-                        .toggled(active)
-                        .tooltip("Related")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.toggle_right_panel_tab(RightPanelTab::Related, cx);
-                        }))
-                })
-                .child(
-                    Button::new("pb-toggle-mini")
-                        .ghost()
-                        .xsmall()
-                        .icon(IconName::PanelBottom)
-                        .selected(shell.mini_player_mode)
-                        .toggled(shell.mini_player_mode)
-                        .tooltip("Mini-Player (Ctrl+Shift+P)")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.toggle_mini_player_mode(cx);
-                        })),
-                )
-        })
-        .into_any_element()
+                if show_viz {
+                    center = center.child(
+                        h_flex()
+                            .w_full()
+                            .h(px(18.0))
+                            .items_end()
+                            .justify_center()
+                            .gap(px(2.0))
+                            .children(visualizer_bars.iter().copied().map(|level| {
+                                let h = 2.0 + level.clamp(0.0, 1.0) * 16.0;
+                                div()
+                                    .flex_1()
+                                    .max_w(px(8.0))
+                                    .h(px(h))
+                                    .rounded_sm()
+                                    .bg(cx.theme().primary)
+                            })),
+                    );
+                }
+
+                center
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Button::new("pb-shuffle")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Replace)
+                                    .selected(snap.shuffled)
+                                    .toggled(snap.shuffled)
+                                    .tooltip("Shuffle")
+                                    .on_click(cx.listener(|this, _, _, _| {
+                                        this.dispatch(AppCommand::ToggleShuffle);
+                                    })),
+                            )
+                            .child(
+                                Button::new("pb-prev")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::ArrowLeft)
+                                    .disabled(!snap.can_go_previous() && position_ms <= 3_000)
+                                    .tooltip("Previous Track")
+                                    .on_click(cx.listener(|this, _, _, _| {
+                                        this.dispatch(AppCommand::PreviousTrack);
+                                    })),
+                            )
+                            .child(
+                                Button::new("pb-play-pause")
+                                    .primary()
+                                    .small()
+                                    .icon(play_icon)
+                                    .disabled(!has_track)
+                                    .tooltip(if snap.is_playing() { "Pause" } else { "Play" })
+                                    .on_click(cx.listener(|this, _, _, _| {
+                                        this.dispatch(AppCommand::TogglePlayPause);
+                                    })),
+                            )
+                            .child(
+                                Button::new("pb-next")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::ArrowRight)
+                                    .disabled(!snap.can_go_next())
+                                    .tooltip("Next Track")
+                                    .on_click(cx.listener(|this, _, _, _| {
+                                        this.dispatch(AppCommand::NextTrack);
+                                    })),
+                            )
+                            .child({
+                                let mut btn = Button::new("pb-repeat")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::RotateCw)
+                                    .selected(repeat_active)
+                                    .toggled(repeat_active)
+                                    .tooltip(repeat_tooltip)
+                                    .on_click(cx.listener(|this, _, _, _| {
+                                        this.dispatch(AppCommand::CycleRepeatMode);
+                                    }));
+                                if matches!(snap.repeat_mode, RepeatMode::One) {
+                                    btn = btn.label("1");
+                                }
+                                btn
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .w(px(40.0))
+                                    .text_right()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(elapsed_str),
+                            )
+                            .child(
+                                Button::new("pb-seek-back")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Minus)
+                                    .disabled(!has_track)
+                                    .tooltip("Seek -10s")
+                                    .on_click(cx.listener(move |this, _, _, _| {
+                                        this.dispatch(AppCommand::SeekTo {
+                                            position_ms: position_ms.saturating_sub(10_000),
+                                        });
+                                    })),
+                            )
+                            .child(seek_bar::render_seek_bar(self, cx))
+                            .child(
+                                Button::new("pb-seek-fwd")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Plus)
+                                    .disabled(!has_track)
+                                    .tooltip("Seek +10s")
+                                    .on_click(cx.listener(move |this, _, _, _| {
+                                        this.dispatch(AppCommand::SeekTo {
+                                            position_ms: position_ms
+                                                .saturating_add(10_000)
+                                                .min(duration_ms),
+                                        });
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .w(px(40.0))
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(total_str),
+                            ),
+                    )
+            })
+            // Right section: playback speed, volume, and right-panel toggles (Queue / Lyrics / Related)
+            .child({
+                let current_speed = configured_speed.unwrap_or(snap.playback_speed);
+
+                let mut right = h_flex()
+                    .w(px(320.0))
+                    .items_center()
+                    .justify_end()
+                    .gap_2();
+
+                if speed_enabled {
+                    let speed_label = format_playback_speed(current_speed);
+                    let next_speed = next_playback_speed(current_speed);
+                    right = right.child(
+                        Button::new("pb-speed-cycle")
+                            .ghost()
+                            .xsmall()
+                            .label(speed_label)
+                            .selected((current_speed - 1.0).abs() > 0.01)
+                            .toggled((current_speed - 1.0).abs() > 0.01)
+                            .tooltip("Cycle Playback Speed")
+                            .on_click(cx.listener(move |this, _, _, _| {
+                                this.dispatch(AppCommand::UpdatePluginSetting {
+                                    plugin_id: "playback-speed".to_owned(),
+                                    key: "speed".to_owned(),
+                                    value: json!(f64::from(next_speed)),
+                                });
+                            })),
+                    );
+                }
+
+                right
+                    .child(
+                        Button::new("pb-vol-down")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Minus)
+                            .tooltip(format!("Volume -{vol_step}%"))
+                            .on_click(cx.listener(move |this, _, _, _| {
+                                let next = step_volume(current_vol, -1, vol_step);
+                                this.dispatch(AppCommand::SetVolume(next));
+                            })),
+                    )
+                    .child(
+                        Button::new("pb-mute")
+                            .ghost()
+                            .xsmall()
+                            .label(if snap.muted {
+                                "Mute".to_owned()
+                            } else {
+                                format!("{vol_percent}%")
+                            })
+                            .selected(snap.muted)
+                            .toggled(snap.muted)
+                            .tooltip("Toggle Mute")
+                            .on_click(cx.listener(|this, _, _, _| {
+                                this.dispatch(AppCommand::ToggleMute);
+                            })),
+                    )
+                    .child(
+                        Button::new("pb-vol-up")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Plus)
+                            .tooltip(format!("Volume +{vol_step}%"))
+                            .on_click(cx.listener(move |this, _, _, _| {
+                                let next = step_volume(current_vol, 1, vol_step);
+                                this.dispatch(AppCommand::SetVolume(next));
+                            })),
+                    )
+                    .child(div().w(px(1.0)).h(px(20.0)).bg(cx.theme().border))
+                    .child({
+                        let active = right_panel_open && right_panel_tab == RightPanelTab::Queue;
+                        Button::new("pb-toggle-queue")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::GalleryVerticalEnd)
+                            .selected(active)
+                            .toggled(active)
+                            .tooltip("Queue")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let _ = this.shell.update(cx, |shell, cx| {
+                                    shell.toggle_right_panel_tab_from_bar(RightPanelTab::Queue, cx);
+                                });
+                                cx.notify();
+                            }))
+                    })
+                    .child({
+                        let active = right_panel_open && right_panel_tab == RightPanelTab::Lyrics;
+                        Button::new("pb-toggle-lyrics")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::FileText)
+                            .selected(active)
+                            .toggled(active)
+                            .tooltip("Lyrics")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let _ = this.shell.update(cx, |shell, cx| {
+                                    shell.toggle_right_panel_tab_from_bar(RightPanelTab::Lyrics, cx);
+                                });
+                                cx.notify();
+                            }))
+                    })
+                    .child({
+                        let active = right_panel_open && right_panel_tab == RightPanelTab::Related;
+                        Button::new("pb-toggle-related")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Star)
+                            .selected(active)
+                            .toggled(active)
+                            .tooltip("Related")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let _ = this.shell.update(cx, |shell, cx| {
+                                    shell.toggle_right_panel_tab_from_bar(RightPanelTab::Related, cx);
+                                });
+                                cx.notify();
+                            }))
+                    })
+                    .child(
+                        Button::new("pb-toggle-mini")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::PanelBottom)
+                            .selected(mini_player_mode)
+                            .toggled(mini_player_mode)
+                            .tooltip("Mini-Player (Ctrl+Shift+P)")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let _ = this.shell.update(cx, |shell, cx| {
+                                    shell.toggle_mini_player_mode_from_bar(cx);
+                                });
+                                cx.notify();
+                            })),
+                    )
+            })
+    }
 }

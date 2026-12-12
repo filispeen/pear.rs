@@ -137,6 +137,90 @@ impl Default for PrivacyConfig {
     }
 }
 
+/// Default main window width in logical pixels.
+pub const DEFAULT_WINDOW_WIDTH: f32 = 1360.0;
+/// Default main window height in logical pixels.
+pub const DEFAULT_WINDOW_HEIGHT: f32 = 860.0;
+/// Minimum valid main window width in logical pixels.
+pub const MIN_WINDOW_WIDTH: f32 = 800.0;
+/// Minimum valid main window height in logical pixels.
+pub const MIN_WINDOW_HEIGHT: f32 = 600.0;
+/// Upper sanity bound for persisted window dimensions.
+const MAX_WINDOW_DIMENSION: f32 = 16_384.0;
+
+/// Persisted desktop window geometry and maximized state.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WindowConfig {
+    pub width: f32,
+    pub height: f32,
+    pub x: Option<f32>,
+    pub y: Option<f32>,
+    pub maximized: bool,
+}
+
+impl Default for WindowConfig {
+    fn default() -> Self {
+        Self {
+            width: DEFAULT_WINDOW_WIDTH,
+            height: DEFAULT_WINDOW_HEIGHT,
+            x: None,
+            y: None,
+            maximized: false,
+        }
+    }
+}
+
+impl WindowConfig {
+    /// Returns validated `(width, height)` enforcing `>= 800x600`, falling back to `1360x860`
+    /// if persisted dimensions are invalid, non-finite, or out of bounds.
+    #[must_use]
+    pub fn sanitized_size(&self) -> (f32, f32) {
+        let valid_w = self.width.is_finite()
+            && self.width >= MIN_WINDOW_WIDTH
+            && self.width <= MAX_WINDOW_DIMENSION;
+        let valid_h = self.height.is_finite()
+            && self.height >= MIN_WINDOW_HEIGHT
+            && self.height <= MAX_WINDOW_DIMENSION;
+        if valid_w && valid_h {
+            (self.width, self.height)
+        } else {
+            (DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT)
+        }
+    }
+
+    /// Returns validated `(x, y)` origin if both coordinates are finite and within reasonable bounds.
+    #[must_use]
+    pub fn sanitized_origin(&self) -> Option<(f32, f32)> {
+        let (Some(x), Some(y)) = (self.x, self.y) else {
+            return None;
+        };
+        if x.is_finite()
+            && y.is_finite()
+            && (-MAX_WINDOW_DIMENSION..=MAX_WINDOW_DIMENSION).contains(&x)
+            && (-MAX_WINDOW_DIMENSION..=MAX_WINDOW_DIMENSION).contains(&y)
+        {
+            Some((x, y))
+        } else {
+            None
+        }
+    }
+
+    /// Normalizes out-of-range fields in place so invalid geometry never persists.
+    pub fn normalize(&mut self) {
+        let (w, h) = self.sanitized_size();
+        self.width = w;
+        self.height = h;
+        if let Some((x, y)) = self.sanitized_origin() {
+            self.x = Some(x);
+            self.y = Some(y);
+        } else {
+            self.x = None;
+            self.y = None;
+        }
+    }
+}
+
 /// Full `pear-rs` application configuration supporting TOML and `settings.json` export.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -148,6 +232,9 @@ pub struct AppConfig {
     /// Privacy and YouTube Music telemetry preferences.
     #[serde(default)]
     pub privacy: PrivacyConfig,
+    /// Persisted desktop window geometry.
+    #[serde(default)]
+    pub window: WindowConfig,
     /// Optional path override for the `rustypipe-botguard` sidecar binary.
     #[serde(default)]
     pub botguard_bin: Option<String>,
@@ -161,6 +248,7 @@ impl Default for AppConfig {
             audio: AudioConfig::default(),
             plugins: PluginsConfig::default(),
             privacy: PrivacyConfig::default(),
+            window: WindowConfig::default(),
             botguard_bin: None,
         }
     }
@@ -171,6 +259,7 @@ impl AppConfig {
         if self.botguard_bin.as_deref().is_some_and(|s| s.trim().is_empty()) {
             self.botguard_bin = None;
         }
+        self.window.normalize();
     }
 
     /// Validates configuration invariants after loading or importing.
@@ -262,6 +351,17 @@ mod tests {
         let legacy_toml = "schema_version = 1\n";
         let parsed_legacy = AppConfig::from_toml_str(legacy_toml)?;
         assert!(parsed_legacy.privacy.report_playback_history);
+        assert_eq!(parsed_legacy.window, WindowConfig::default());
+
+        let too_small = WindowConfig {
+            width: 320.0,
+            height: 200.0,
+            x: Some(f32::NAN),
+            y: Some(50.0),
+            maximized: false,
+        };
+        assert_eq!(too_small.sanitized_size(), (DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT));
+        assert_eq!(too_small.sanitized_origin(), None);
 
         Ok(())
     }
