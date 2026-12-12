@@ -1005,11 +1005,18 @@ impl YtmProvider for RustyPipeYtmProvider {
                     .map(|t| t.trim().to_owned())
                     .filter(|t| !t.is_empty());
 
+                let player_duration_ms = (player.details.duration > 0)
+                    .then(|| u64::from(player.details.duration).saturating_mul(1_000));
                 let candidates: Vec<StreamCandidate> = player
                     .audio_streams
                     .into_iter()
                     .filter_map(|s| {
                         let drm = s.drm_track_type.is_some() || !s.drm_systems.is_empty();
+                        let duration_ms = s
+                            .duration_ms
+                            .map(u64::from)
+                            .filter(|&ms| ms > 0)
+                            .or(player_duration_ms);
                         let direct_url = s
                             .url
                             .as_deref()
@@ -1023,6 +1030,7 @@ impl YtmProvider for RustyPipeYtmProvider {
                                 codec: format!("{:?}", s.codec),
                                 bitrate_bps: s.bitrate,
                                 content_length: Some(s.size).filter(|&n| n > 0),
+                                duration_ms,
                                 drm,
                                 sabr: None,
                             })
@@ -1033,6 +1041,7 @@ impl YtmProvider for RustyPipeYtmProvider {
                                 codec: format!("{:?}", s.codec),
                                 bitrate_bps: s.bitrate,
                                 content_length: Some(s.size).filter(|&n| n > 0),
+                                duration_ms,
                                 drm,
                                 sabr: Some(pear_audio::SabrStreamParams {
                                     abr_url: abr_url.to_owned(),
@@ -1806,6 +1815,26 @@ fn parse_mime_and_codec(raw_mime: &str) -> (String, String) {
     (base_mime, codec)
 }
 
+fn extract_player_duration_ms(
+    fmt: &serde_json::Value,
+    body: &serde_json::Value,
+) -> Option<u64> {
+    let parse_u64 = |v: &serde_json::Value| {
+        v.as_str()
+            .and_then(|s| s.parse::<u64>().ok())
+            .or_else(|| v.as_u64())
+    };
+    fmt.get("approxDurationMs")
+        .and_then(parse_u64)
+        .filter(|&ms| ms > 0)
+        .or_else(|| {
+            body.pointer("/videoDetails/lengthSeconds")
+                .and_then(parse_u64)
+                .filter(|&secs| secs > 0)
+                .map(|secs| secs.saturating_mul(1_000))
+        })
+}
+
 fn select_visionos_audio_format(
     body: &serde_json::Value,
     quality: AudioQuality,
@@ -1848,6 +1877,7 @@ fn select_visionos_audio_format(
             .get("drmFamilies")
             .and_then(serde_json::Value::as_array)
             .is_some_and(|arr| !arr.is_empty());
+        let duration_ms = extract_player_duration_ms(fmt, body);
         let itag = fmt.get("itag").and_then(serde_json::Value::as_u64);
 
         entries.push((
@@ -1857,6 +1887,7 @@ fn select_visionos_audio_format(
                 codec,
                 bitrate_bps,
                 content_length,
+                duration_ms,
                 drm,
                 sabr: None,
             },
@@ -2089,12 +2120,14 @@ fn extract_progressive_audio_stream(body: &serde_json::Value) -> Option<Resolved
         .and_then(|b| u32::try_from(b).ok())
         .unwrap_or(128_000);
 
+    let duration_ms = extract_player_duration_ms(chosen, body);
     Some(ResolvedAudioStream {
         url,
         mime_type: "audio/mp4".to_owned(),
         codec: "Aac".to_owned(),
         bitrate_bps,
         content_length,
+        duration_ms,
         is_opus: false,
         sabr: None,
     })

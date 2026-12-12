@@ -2100,6 +2100,14 @@ impl AppController {
                 }
                 match result {
                     Ok(resolved) => {
+                        let effective_duration_ms = duration_ms.or(resolved.duration_ms);
+                        if let Some(ms) = effective_duration_ms
+                            && ms > 0
+                            && self.snapshot.duration_ms == 0
+                        {
+                            self.snapshot.duration_ms = ms;
+                            self.publish_state();
+                        }
                         let hint = DecodeHint::from_mime_type(resolved.mime_type.clone());
                         let source = AudioSource::HttpStream {
                             track_id: track_id.clone(),
@@ -2110,7 +2118,7 @@ impl AppController {
                         match self
                             .deps
                             .audio
-                            .load_and_play(source, Some(track_id.clone()), duration_ms)
+                            .load_and_play(source, Some(track_id.clone()), effective_duration_ms)
                         {
                             Ok(()) => {
                                 self.active_loaded_track = Some(track_id);
@@ -2531,6 +2539,7 @@ impl AppController {
                             return;
                         }
                     };
+                    let effective_duration_ms = next_track.duration_ms.or(resolved.duration_ms);
                     let hint = DecodeHint::from_mime_type(resolved.mime_type.clone());
                     let source = AudioSource::HttpStream {
                         track_id: next_track.id.clone(),
@@ -2542,7 +2551,7 @@ impl AppController {
                         .prepare_track(
                             source,
                             Some(next_track.id.clone()),
-                            next_track.duration_ms,
+                            effective_duration_ms,
                         )
                         .await
                     {

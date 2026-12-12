@@ -221,6 +221,7 @@ mod tests {
                     codec: "opus".to_owned(),
                     bitrate_bps: 160_000,
                     content_length: Some(4_096_000),
+                    duration_ms: Some(180_000),
                     is_opus: true,
                     sabr: None,
                 })
