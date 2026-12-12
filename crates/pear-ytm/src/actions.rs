@@ -1466,9 +1466,10 @@ mod tests {
                     guard.push(format!("{path}|{has_sapisid}"));
                 }
 
-                let body = if path.starts_with("/playlist/create") {
+                let route = path.strip_prefix("/youtubei/v1").unwrap_or(path);
+                let body = if route.starts_with("/playlist/create") {
                     r#"{"playlistId":"PL_created_42"}"#.to_owned()
-                } else if path.starts_with("/browse?") && req.contains("FEmusic_liked_videos") {
+                } else if route.starts_with("/browse?") && req.contains("FEmusic_liked_videos") {
                     json!({
                         "contents": {
                             "musicResponsiveListItemRenderer": {
@@ -1484,7 +1485,7 @@ mod tests {
                         }
                     })
                     .to_string()
-                } else if path.starts_with("/browse?") && req.contains("FEmusic_liked_playlists") {
+                } else if route.starts_with("/browse?") && req.contains("FEmusic_liked_playlists") {
                     json!({
                         "contents": {
                             "musicTwoRowItemRenderer": {
@@ -1494,7 +1495,7 @@ mod tests {
                         }
                     })
                     .to_string()
-                } else if path.starts_with("/browse?") && req.contains("FEmusic_history") {
+                } else if route.starts_with("/browse?") && req.contains("FEmusic_history") {
                     json!({
                         "contents": {
                             "musicResponsiveListItemRenderer": {
@@ -1543,7 +1544,7 @@ mod tests {
 
         let _ = server.join();
         let paths = recorded_paths.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        assert_eq!(paths.len(), 8);
+        assert_eq!(paths.len(), 11);
         assert!(paths.iter().all(|p| p.ends_with("|true")));
         Ok(())
     }
