@@ -267,9 +267,10 @@ fn render_search_results(
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .cursor_pointer()
                                                     .on_click(cx.listener(move |this, _, _, _| {
-                                                        this.dispatch(AppCommand::PlayTrack(
-                                                            play_track.clone(),
-                                                        ));
+                                                        this.dispatch(AppCommand::PlayTracks {
+                                                            tracks: vec![play_track.clone()],
+                                                            start_index: 0,
+                                                        });
                                                     }))
                                                     .child(Icon::new(IconName::Play).size_3())
                                                     .child("Play"),
@@ -290,7 +291,7 @@ fn render_search_results(
                                                     .hover(move |s| s.bg(ytm.hover))
                                                     .on_click(cx.listener(move |this, _, _, _| {
                                                         this.dispatch(AppCommand::StartRadio(
-                                                            radio_track.clone(),
+                                                            radio_track.id.clone(),
                                                         ));
                                                     }))
                                                     .child("Radio"),

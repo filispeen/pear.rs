@@ -234,11 +234,10 @@ fn render_account_badge(
     cx: &mut Context<AppShell>,
 ) -> AnyElement {
     match auth_state {
-        AuthState::SignedIn { profile } => {
+        AuthState::SignedIn(profile) => {
             let initial = profile
-                .name
-                .chars()
-                .find(|c| !c.is_whitespace())
+                .as_ref()
+                .and_then(|p| p.name.chars().find(|c| !c.is_whitespace()))
                 .map_or('Y', |c| c.to_ascii_uppercase())
                 .to_string();
             div()
@@ -261,7 +260,7 @@ fn render_account_badge(
                 .child(initial)
                 .into_any_element()
         }
-        AuthState::SigningIn => div()
+        AuthState::SigningIn { .. } => div()
             .id("tb-account-signing-in")
             .px_3()
             .h(px(28.0))
@@ -299,7 +298,7 @@ fn render_account_badge(
 fn render_window_controls(
     is_maximized: bool,
     ytm: crate::theme::YtmPalette,
-    cx: &mut Context<AppShell>,
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] cx: &mut Context<AppShell>,
 ) -> AnyElement {
     let hover_bg = ytm.hover;
     let icon_color = ytm.text_primary;
