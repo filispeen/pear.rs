@@ -560,7 +560,12 @@ pub fn render_browse_section(
             })
             .collect();
 
-        h_flex().flex_wrap().gap_x_4().gap_y_1().children(rows)
+        h_flex()
+            .flex_wrap()
+            .gap_x_4()
+            .gap_y_1()
+            .children(rows)
+            .into_any_element()
     } else {
         let mut track_cursor = 0usize;
         let mut cards = Vec::with_capacity(section.items.len());
@@ -688,6 +693,7 @@ pub fn render_browse_section(
             .gap_5()
             .pb_2()
             .children(cards)
+            .into_any_element()
     };
 
     v_flex()
