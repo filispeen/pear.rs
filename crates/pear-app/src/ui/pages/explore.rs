@@ -45,6 +45,7 @@ pub fn render_explore(shell: &AppShell, cx: &mut Context<AppShell>) -> impl Into
             h_flex()
                 .w_full()
                 .gap_4()
+                .items_center()
                 .child(
                     h_flex()
                         .id("explore-tile-new-releases")
@@ -57,10 +58,12 @@ pub fn render_explore(shell: &AppShell, cx: &mut Context<AppShell>) -> impl Into
                         .bg(if new_releases_active {
                             ytm.active
                         } else {
-                            ytm.surface_elevated
+                            ytm.surface
                         })
+                        .border_1()
+                        .border_color(ytm.divider)
                         .cursor_pointer()
-                        .hover(move |s| s.bg(ytm.active))
+                        .hover(move |s| s.bg(ytm.hover_strong))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.load_explore(cx);
                         }))
@@ -72,7 +75,7 @@ pub fn render_explore(shell: &AppShell, cx: &mut Context<AppShell>) -> impl Into
                         .child(
                             div()
                                 .text_base()
-                                .font_weight(FontWeight::SEMIBOLD)
+                                .font_weight(FontWeight::BOLD)
                                 .text_color(ytm.text_primary)
                                 .child("New releases"),
                         ),
@@ -89,10 +92,12 @@ pub fn render_explore(shell: &AppShell, cx: &mut Context<AppShell>) -> impl Into
                         .bg(if charts_active {
                             ytm.active
                         } else {
-                            ytm.surface_elevated
+                            ytm.surface
                         })
+                        .border_1()
+                        .border_color(ytm.divider)
                         .cursor_pointer()
-                        .hover(move |s| s.bg(ytm.active))
+                        .hover(move |s| s.bg(ytm.hover_strong))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if charts_active {
                                 this.load_explore(cx);
@@ -108,7 +113,7 @@ pub fn render_explore(shell: &AppShell, cx: &mut Context<AppShell>) -> impl Into
                         .child(
                             div()
                                 .text_base()
-                                .font_weight(FontWeight::SEMIBOLD)
+                                .font_weight(FontWeight::BOLD)
                                 .text_color(ytm.text_primary)
                                 .child("Charts"),
                         ),
@@ -125,10 +130,12 @@ pub fn render_explore(shell: &AppShell, cx: &mut Context<AppShell>) -> impl Into
                         .bg(if active_mood.is_some() {
                             ytm.active
                         } else {
-                            ytm.surface_elevated
+                            ytm.surface
                         })
+                        .border_1()
+                        .border_color(ytm.divider)
                         .cursor_pointer()
-                        .hover(move |s| s.bg(ytm.active))
+                        .hover(move |s| s.bg(ytm.hover_strong))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.select_mood(None, cx);
                         }))
@@ -140,7 +147,7 @@ pub fn render_explore(shell: &AppShell, cx: &mut Context<AppShell>) -> impl Into
                         .child(
                             div()
                                 .text_base()
-                                .font_weight(FontWeight::SEMIBOLD)
+                                .font_weight(FontWeight::BOLD)
                                 .text_color(ytm.text_primary)
                                 .child("Moods & genres"),
                         ),
@@ -189,7 +196,7 @@ pub fn render_explore(shell: &AppShell, cx: &mut Context<AppShell>) -> impl Into
                     .gap_3()
                     .child(
                         div()
-                            .text_xl()
+                            .text_2xl()
                             .font_weight(FontWeight::BOLD)
                             .text_color(ytm.text_primary)
                             .child("Moods & genres"),
@@ -216,6 +223,8 @@ pub fn render_explore(shell: &AppShell, cx: &mut Context<AppShell>) -> impl Into
                 .p_6()
                 .rounded_lg()
                 .bg(ytm.surface)
+                .border_1()
+                .border_color(ytm.divider)
                 .child(
                     div()
                         .text_sm()
@@ -232,6 +241,8 @@ pub fn render_explore(shell: &AppShell, cx: &mut Context<AppShell>) -> impl Into
                 .gap_3()
                 .rounded_lg()
                 .bg(ytm.surface)
+                .border_1()
+                .border_color(ytm.divider)
                 .child(
                     div()
                         .text_sm()
@@ -269,6 +280,8 @@ pub fn render_explore(shell: &AppShell, cx: &mut Context<AppShell>) -> impl Into
                 .p_6()
                 .rounded_lg()
                 .bg(ytm.surface)
+                .border_1()
+                .border_color(ytm.divider)
                 .child(
                     div()
                         .text_sm()

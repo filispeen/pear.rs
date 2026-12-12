@@ -6,7 +6,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, ElementId, FontWeight, InteractiveElement as _,
     IntoElement, ObjectFit, ParentElement as _, Render, Role, StatefulInteractiveElement as _,
-    Styled as _, StyledImage as _, Window, div, img, px,
+    Styled as _, StyledImage as _, Window, div, hsla, img, px,
 };
 use pear_core::{AppCommand, BrowseItem, BrowseSection, Thumbnail, Track};
 
@@ -63,7 +63,7 @@ pub fn pick_thumbnail_url(thumbnails: &[Thumbnail], target_width: u32) -> Option
         .map(|t| t.url.as_str())
 }
 
-/// Renders a YouTube Music style filter chip (white fill / dark ink when active).
+/// Renders a YouTube Music style filter chip (solid white fill / dark ink when active).
 pub fn render_ytm_chip(
     id: impl Into<ElementId>,
     label: impl Into<String>,
@@ -101,7 +101,7 @@ pub fn render_ytm_chip(
         .into_any_element()
 }
 
-/// Renders a rounded square cover-art thumbnail from a cached local PNG path, or a clean placeholder.
+/// Renders a compact rounded square cover-art thumbnail (`rounded_sm`) for track rows and player bar.
 pub fn render_cover_art(path: Option<&Path>, size_px: f32, cx: &App) -> AnyElement {
     let ytm = ytm_palette(cx.theme());
     let container = div()
@@ -128,6 +128,58 @@ pub fn render_cover_art(path: Option<&Path>, size_px: f32, cx: &App) -> AnyEleme
             .child(Icon::new(IconName::Play).size_4())
             .into_any_element()
     }
+}
+
+/// Renders a YouTube Music shelf/hero cover-art image (`rounded_lg` 8px radius) with an optional
+/// bottom-right circular play cue matching `ytmusic-two-row-item-renderer`.
+pub fn render_card_cover_art(
+    path: Option<&Path>,
+    size_px: f32,
+    show_play_badge: bool,
+    cx: &App,
+) -> AnyElement {
+    let ytm = ytm_palette(cx.theme());
+    let mut container = div()
+        .relative()
+        .size(px(size_px))
+        .flex_shrink_0()
+        .rounded_lg()
+        .overflow_hidden()
+        .bg(ytm.surface_elevated)
+        .flex()
+        .items_center()
+        .justify_center();
+
+    if let Some(local_path) = path {
+        container = container.child(
+            img(local_path.to_path_buf())
+                .size_full()
+                .object_fit(ObjectFit::Cover),
+        );
+    } else {
+        container = container
+            .text_color(ytm.text_muted)
+            .child(Icon::new(IconName::Play).size_6());
+    }
+
+    if show_play_badge {
+        container = container.child(
+            div()
+                .absolute()
+                .bottom_2()
+                .right_2()
+                .size(px(34.0))
+                .rounded_full()
+                .bg(hsla(0.0, 0.0, 0.0, 0.65))
+                .text_color(hsla(0.0, 0.0, 1.0, 1.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(Icon::new(IconName::Play).size_4()),
+        );
+    }
+
+    container.into_any_element()
 }
 
 /// Renders a circular artist avatar thumbnail from a cached local PNG path, or a clean placeholder.
@@ -383,8 +435,8 @@ pub fn render_track_row(
         .into_any_element()
 }
 
-/// Renders a [`BrowseSection`] shelf in YouTube Music style: compact song rows for
-/// track-only shelves (e.g., Quick picks) and clean borderless media/artist cards for others.
+/// Renders a [`BrowseSection`] shelf in YouTube Music style: compact 56px song rows for
+/// track-only shelves (e.g., Quick picks) and clean borderless 200px media/artist cards for others.
 pub fn render_browse_section(
     section_idx: usize,
     section: &BrowseSection,
@@ -407,7 +459,7 @@ pub fn render_browse_section(
     let subtitle = section.subtitle.clone();
 
     let body = if all_tracks {
-        // Quick picks / Trending songs: compact 2-column YouTube Music track grid.
+        // Quick picks / Trending songs: compact YouTube Music 56px track rows.
         let current_id = shell
             .player_store
             .read(cx)
@@ -432,13 +484,13 @@ pub fn render_browse_section(
 
                 h_flex()
                     .id(("browse-quick-track", card_key))
-                    .w(px(360.0))
-                    .h(px(58.0))
+                    .w(px(380.0))
+                    .h(px(QUEUE_ROW_HEIGHT_PX))
                     .px_2()
                     .gap_3()
                     .items_center()
                     .justify_between()
-                    .rounded_md()
+                    .rounded_lg()
                     .when(is_playing, |el| el.bg(ytm.active))
                     .cursor_pointer()
                     .hover(move |s| s.bg(ytm.hover))
@@ -511,10 +563,10 @@ pub fn render_browse_section(
                     cards.push(
                         v_flex()
                             .id(("browse-track", card_key))
-                            .w(px(184.0))
+                            .w(px(200.0))
                             .p_2()
                             .gap_2()
-                            .rounded_md()
+                            .rounded_lg()
                             .cursor_pointer()
                             .hover(move |s| s.bg(ytm.hover))
                             .on_click(cx.listener(move |this, _, _, _| {
@@ -523,7 +575,7 @@ pub fn render_browse_section(
                                     start_index: start_idx,
                                 });
                             }))
-                            .child(render_cover_art(cover.as_deref(), 168.0, cx))
+                            .child(render_card_cover_art(cover.as_deref(), 184.0, true, cx))
                             .child(
                                 div()
                                     .text_sm()
@@ -625,7 +677,7 @@ pub fn render_browse_section(
                         div()
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(ytm.text_muted)
+                            .text_color(ytm.text_secondary)
                             .child(sub.to_uppercase()),
                     )
                 })
@@ -641,7 +693,7 @@ pub fn render_browse_section(
         .into_any_element()
 }
 
-/// Renders a borderless YouTube Music media card (album or playlist) navigating to `route`.
+/// Renders a borderless 200px YouTube Music media card (album or playlist) navigating to `route`.
 pub fn render_nav_card(
     id_prefix: &'static str,
     key: usize,
@@ -654,16 +706,16 @@ pub fn render_nav_card(
     let ytm = ytm_palette(cx.theme());
     v_flex()
         .id((id_prefix, key))
-        .w(px(184.0))
+        .w(px(200.0))
         .p_2()
         .gap_2()
-        .rounded_md()
+        .rounded_lg()
         .cursor_pointer()
         .hover(move |s| s.bg(ytm.hover))
         .on_click(cx.listener(move |this, _, _, cx| {
             this.navigate(route.clone(), cx);
         }))
-        .child(render_cover_art(cover, 168.0, cx))
+        .child(render_card_cover_art(cover, 184.0, true, cx))
         .child(
             div()
                 .text_sm()
@@ -682,7 +734,7 @@ pub fn render_nav_card(
         .into_any_element()
 }
 
-/// Renders a circular YouTube Music artist card with centered name and subscriber count.
+/// Renders a circular 200px YouTube Music artist card with centered name and subscriber count.
 pub fn render_artist_card(
     id_prefix: &'static str,
     key: usize,
@@ -695,17 +747,17 @@ pub fn render_artist_card(
     let ytm = ytm_palette(cx.theme());
     v_flex()
         .id((id_prefix, key))
-        .w(px(184.0))
+        .w(px(200.0))
         .p_2()
         .gap_2()
         .items_center()
-        .rounded_md()
+        .rounded_lg()
         .cursor_pointer()
         .hover(move |s| s.bg(ytm.hover))
         .on_click(cx.listener(move |this, _, _, cx| {
             this.navigate(route.clone(), cx);
         }))
-        .child(render_circle_cover_art(cover, 160.0, cx))
+        .child(render_circle_cover_art(cover, 176.0, cx))
         .child(
             div()
                 .w_full()

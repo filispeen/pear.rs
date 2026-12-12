@@ -1,17 +1,42 @@
 use std::ops::Range;
 
-use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, div, uniform_list,
+    Role, StatefulInteractiveElement as _, Styled as _, div, px, uniform_list,
 };
-use pear_core::{AppCommand, Track};
+use pear_core::{AppCommand, PlaylistSummary, Track};
 
 use crate::app::{AppShell, LibraryTab};
 use crate::router::Route;
 use crate::theme::ytm_palette;
 use crate::ui::track_list;
+
+fn deduplicate_playlists(
+    synced: Vec<PlaylistSummary>,
+    local: Vec<PlaylistSummary>,
+) -> Vec<PlaylistSummary> {
+    let mut combined = Vec::with_capacity(synced.len() + local.len());
+    let mut seen_liked = false;
+    for pl in synced.into_iter().chain(local) {
+        let id = pl.id.as_str();
+        let is_liked =
+            id == "LM" || id == "VLLM" || pl.title.trim().eq_ignore_ascii_case("Liked Music");
+        if is_liked {
+            if seen_liked {
+                continue;
+            }
+            seen_liked = true;
+        } else if combined
+            .iter()
+            .any(|existing: &PlaylistSummary| existing.id == pl.id)
+        {
+            continue;
+        }
+        combined.push(pl);
+    }
+    combined
+}
 
 /// Library screen with YouTube Music category chips and real playlists, songs, albums, artists, and history.
 pub fn render_library(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoElement {
@@ -60,23 +85,45 @@ pub fn render_library(shell: &AppShell, cx: &mut Context<AppShell>) -> impl Into
                         .gap_2()
                         .flex_shrink_0()
                         .child(
-                            Button::new("library-sync-ytm")
-                                .ghost()
-                                .small()
-                                .icon(IconName::RotateCw)
-                                .label("Sync YTM")
+                            h_flex()
+                                .id("library-sync-ytm")
+                                .role(Role::Button)
+                                .h(px(32.0))
+                                .px_3()
+                                .gap_2()
+                                .items_center()
+                                .rounded_full()
+                                .bg(ytm.chip_bg)
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ytm.text_primary)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(ytm.chip_hover))
                                 .on_click(cx.listener(|this, _, _, _| {
                                     this.dispatch(AppCommand::SyncLibrary);
-                                })),
+                                }))
+                                .child(Icon::new(IconName::RotateCw).size_3())
+                                .child("Sync YTM"),
                         )
                         .child(
-                            Button::new("library-refresh")
-                                .ghost()
-                                .small()
-                                .label("Refresh")
+                            h_flex()
+                                .id("library-refresh")
+                                .role(Role::Button)
+                                .h(px(32.0))
+                                .px_3()
+                                .items_center()
+                                .rounded_full()
+                                .border_1()
+                                .border_color(ytm.border_strong)
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ytm.text_primary)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(ytm.hover))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.load_library(cx);
-                                })),
+                                }))
+                                .child("Refresh"),
                         ),
                 ),
         )
@@ -95,16 +142,15 @@ fn render_playlists_tab(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElem
         let lib = shell.library_store.read(cx);
         (lib.local_playlists.clone(), lib.synced_playlists.clone())
     };
-    let all_playlists: Vec<_> = synced_playlists
-        .into_iter()
-        .chain(local_playlists)
-        .collect();
+    let all_playlists = deduplicate_playlists(synced_playlists, local_playlists);
     if all_playlists.is_empty() {
         return v_flex()
             .p_6()
             .gap_2()
             .rounded_lg()
             .bg(ytm.surface)
+            .border_1()
+            .border_color(ytm.divider)
             .child(
                 div()
                     .text_sm()
@@ -166,6 +212,8 @@ fn render_albums_tab(
             .gap_2()
             .rounded_lg()
             .bg(ytm.surface)
+            .border_1()
+            .border_color(ytm.divider)
             .child(
                 div()
                     .text_sm()
@@ -242,6 +290,8 @@ fn render_artists_tab(
             .gap_2()
             .rounded_lg()
             .bg(ytm.surface)
+            .border_1()
+            .border_color(ytm.divider)
             .child(
                 div()
                     .text_sm()
@@ -335,6 +385,8 @@ fn render_liked_tab(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElement 
             .p_6()
             .rounded_lg()
             .bg(ytm.surface)
+            .border_1()
+            .border_color(ytm.divider)
             .child(
                 div()
                     .text_sm()
@@ -366,6 +418,8 @@ fn render_history_tab(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElemen
             .p_6()
             .rounded_lg()
             .bg(ytm.surface)
+            .border_1()
+            .border_color(ytm.divider)
             .child(
                 div()
                     .text_sm()

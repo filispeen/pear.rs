@@ -9,17 +9,20 @@ use pear_core::AppCommand;
 
 use crate::app::AppShell;
 use crate::data::LoadState;
+use crate::router::Route;
 use crate::theme::ytm_palette;
 use crate::ui::track_list;
 
-/// Home screen displaying live YouTube Music shelves, continuations, and quick queue resume.
+/// Home screen displaying live YouTube Music mood filters, shelves, continuations,
+/// and quick queue resume.
 pub fn render_home(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoElement {
     let ytm = ytm_palette(cx.theme());
-    let (home_sections, has_more) = {
+    let (home_sections, has_more, moods) = {
         let catalog = shell.catalog_store.read(cx);
         (
             catalog.home_sections.clone(),
             catalog.home_continuation.is_some(),
+            catalog.explore_moods.clone(),
         )
     };
     let (current_idx, quick_queue): (Option<usize>, Vec<_>) = {
@@ -48,10 +51,33 @@ pub fn render_home(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoEle
         .px_8()
         .py_6()
         .gap_8()
+        // Top row: optional mood filter chips (when loaded) + subtle Refresh action.
         .child(
             h_flex()
+                .w_full()
                 .items_center()
-                .justify_end()
+                .justify_between()
+                .gap_4()
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .flex_wrap()
+                        .gap_2()
+                        .children(moods.into_iter().take(8).enumerate().map(|(idx, mood)| {
+                            let mood_id = mood.id.clone();
+                            track_list::render_ytm_chip(
+                                ("home-mood-chip", idx),
+                                mood.title,
+                                false,
+                                move |this, _, cx| {
+                                    this.select_mood(Some(mood_id.clone()), cx);
+                                    this.navigate(Route::Explore, cx);
+                                },
+                                cx,
+                            )
+                        })),
+                )
                 .child(
                     Button::new("home-refresh")
                         .ghost()
@@ -68,6 +94,8 @@ pub fn render_home(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoEle
                 .p_6()
                 .rounded_lg()
                 .bg(ytm.surface)
+                .border_1()
+                .border_color(ytm.divider)
                 .child(
                     div()
                         .text_sm()
@@ -80,6 +108,8 @@ pub fn render_home(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoEle
                 .gap_3()
                 .rounded_lg()
                 .bg(ytm.surface)
+                .border_1()
+                .border_color(ytm.divider)
                 .child(
                     div()
                         .text_sm()
@@ -109,6 +139,8 @@ pub fn render_home(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoEle
                 .p_6()
                 .rounded_lg()
                 .bg(ytm.surface)
+                .border_1()
+                .border_color(ytm.divider)
                 .child(
                     div()
                         .text_sm()
@@ -135,6 +167,8 @@ pub fn render_home(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoEle
                                 .px_5()
                                 .rounded_full()
                                 .bg(ytm.chip_bg)
+                                .border_1()
+                                .border_color(ytm.divider)
                                 .text_color(ytm.text_primary)
                                 .text_sm()
                                 .font_weight(FontWeight::MEDIUM)
@@ -177,11 +211,22 @@ pub fn render_home(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoEle
                 v_flex()
                     .gap_3()
                     .child(
-                        div()
-                            .text_2xl()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(ytm.text_primary)
-                            .child("Continue listening"),
+                        v_flex()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(ytm.text_secondary)
+                                    .child("FROM YOUR QUEUE"),
+                            )
+                            .child(
+                                div()
+                                    .text_2xl()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(ytm.text_primary)
+                                    .child("Continue listening"),
+                            ),
                     )
                     .child(v_flex().children(quick_rows)),
             )

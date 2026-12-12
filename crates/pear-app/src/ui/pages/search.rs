@@ -4,7 +4,7 @@ use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, div, px,
+    Role, StatefulInteractiveElement as _, Styled as _, div, px,
 };
 use pear_core::{AppCommand, SearchFilter, SearchResults};
 
@@ -14,7 +14,8 @@ use crate::router::Route;
 use crate::theme::ytm_palette;
 use crate::ui::track_list;
 
-/// Search screen with YouTube Music style input, filter chips, Top Result card, and continuations.
+/// Search screen with YouTube Music style input, autocomplete suggestions panel,
+/// filter chips, Top Result spotlight card, and continuations.
 pub fn render_search(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoElement {
     let ytm = ytm_palette(cx.theme());
     let (active_filter, search_query, search_suggestions, search_results) = {
@@ -36,59 +37,91 @@ pub fn render_search(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoE
         .py_6()
         .gap_6()
         .child(
-            h_flex()
+            v_flex()
                 .w_full()
                 .max_w(px(720.0))
-                .items_center()
                 .gap_2()
-                .child(div().flex_1().min_w_0().child(Input::new(&shell.search_input)))
                 .child(
-                    div()
-                        .id("search-submit")
-                        .h(px(34.0))
-                        .px_4()
-                        .rounded_full()
-                        .bg(ytm.pill_bg)
-                        .text_color(ytm.pill_fg)
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .flex()
+                    h_flex()
+                        .w_full()
                         .items_center()
                         .gap_2()
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            let query = this.search_input.read(cx).value().to_string();
-                            this.submit_search(query, cx);
-                        }))
-                        .child(Icon::new(IconName::Search).size_3())
-                        .child("Search"),
-                ),
-        )
-        .when(!search_suggestions.is_empty(), |col| {
-            let suggestion_chips: Vec<_> = search_suggestions
-                .iter()
-                .take(8)
-                .enumerate()
-                .map(|(idx, suggestion)| {
-                    let text = suggestion.clone();
-                    track_list::render_ytm_chip(
-                        ("search-suggest", idx),
-                        text.clone(),
-                        false,
-                        move |this, window, cx| {
-                            let selected_query = text.clone();
-                            this.search_input.update(cx, |input, cx| {
-                                input.set_value(selected_query.clone(), window, cx);
-                            });
-                            this.submit_search(selected_query, cx);
-                        },
-                        cx,
-                    )
-                })
-                .collect();
+                        .child(div().flex_1().min_w_0().child(Input::new(&shell.search_input)))
+                        .child(
+                            div()
+                                .id("search-submit")
+                                .role(Role::Button)
+                                .h(px(36.0))
+                                .px_4()
+                                .rounded_full()
+                                .bg(ytm.pill_bg)
+                                .text_color(ytm.pill_fg)
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let query = this.search_input.read(cx).value().to_string();
+                                    this.submit_search(query, cx);
+                                }))
+                                .child(Icon::new(IconName::Search).size_3())
+                                .child("Search"),
+                        ),
+                )
+                .when(!search_suggestions.is_empty(), |col| {
+                    let suggestion_rows: Vec<_> = search_suggestions
+                        .iter()
+                        .take(8)
+                        .enumerate()
+                        .map(|(idx, suggestion)| {
+                            let text = suggestion.clone();
+                            let label = text.clone();
+                            h_flex()
+                                .id(("search-suggest", idx))
+                                .role(Role::Button)
+                                .w_full()
+                                .h(px(36.0))
+                                .px_3()
+                                .gap_3()
+                                .items_center()
+                                .rounded_md()
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(ytm.hover))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    let selected_query = text.clone();
+                                    this.search_input.update(cx, |input, cx| {
+                                        input.set_value(selected_query.clone(), window, cx);
+                                    });
+                                    this.submit_search(selected_query, cx);
+                                }))
+                                .child(
+                                    div()
+                                        .text_color(ytm.text_muted)
+                                        .child(Icon::new(IconName::Search).size_3()),
+                                )
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(ytm.text_primary)
+                                        .truncate()
+                                        .child(label),
+                                )
+                        })
+                        .collect();
 
-            col.child(h_flex().flex_wrap().gap_2().children(suggestion_chips))
-        })
+                    col.child(
+                        v_flex()
+                            .p_1()
+                            .rounded_lg()
+                            .bg(ytm.surface_elevated)
+                            .border_1()
+                            .border_color(ytm.border_strong)
+                            .children(suggestion_rows),
+                    )
+                }),
+        )
         .child(
             h_flex()
                 .flex_wrap()
@@ -111,6 +144,8 @@ pub fn render_search(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoE
                 .p_6()
                 .rounded_lg()
                 .bg(ytm.surface)
+                .border_1()
+                .border_color(ytm.divider)
                 .child(
                     div()
                         .text_sm()
@@ -122,6 +157,8 @@ pub fn render_search(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoE
                 .p_6()
                 .rounded_lg()
                 .bg(ytm.surface)
+                .border_1()
+                .border_color(ytm.divider)
                 .child(
                     div()
                         .text_sm()
@@ -134,6 +171,8 @@ pub fn render_search(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoE
                 .gap_3()
                 .rounded_lg()
                 .bg(ytm.surface)
+                .border_1()
+                .border_color(ytm.divider)
                 .child(
                     div()
                         .text_sm()
@@ -175,6 +214,8 @@ fn render_search_results(
             .p_6()
             .rounded_lg()
             .bg(ytm.surface)
+            .border_1()
+            .border_color(ytm.divider)
             .child(
                 div()
                     .text_sm()
@@ -228,7 +269,14 @@ fn render_search_results(
                             .items_center()
                             .rounded_lg()
                             .bg(ytm.surface)
-                            .child(track_list::render_cover_art(cover.as_deref(), 88.0, cx))
+                            .border_1()
+                            .border_color(ytm.divider)
+                            .child(track_list::render_card_cover_art(
+                                cover.as_deref(),
+                                96.0,
+                                false,
+                                cx,
+                            ))
                             .child(
                                 v_flex()
                                     .flex_1()
@@ -256,7 +304,8 @@ fn render_search_results(
                                             .child(
                                                 h_flex()
                                                     .id("search-top-play")
-                                                    .h(px(32.0))
+                                                    .role(Role::Button)
+                                                    .h(px(34.0))
                                                     .px_4()
                                                     .gap_2()
                                                     .items_center()
@@ -278,12 +327,13 @@ fn render_search_results(
                                             .child(
                                                 h_flex()
                                                     .id("search-top-radio")
-                                                    .h(px(32.0))
+                                                    .role(Role::Button)
+                                                    .h(px(34.0))
                                                     .px_4()
                                                     .items_center()
                                                     .rounded_full()
                                                     .border_1()
-                                                    .border_color(ytm.search_border)
+                                                    .border_color(ytm.border_strong)
                                                     .text_color(ytm.text_primary)
                                                     .text_xs()
                                                     .font_weight(FontWeight::MEDIUM)
@@ -478,6 +528,8 @@ fn render_search_results(
                         .px_5()
                         .rounded_full()
                         .bg(ytm.chip_bg)
+                        .border_1()
+                        .border_color(ytm.divider)
                         .text_color(ytm.text_primary)
                         .text_sm()
                         .font_weight(FontWeight::MEDIUM)
