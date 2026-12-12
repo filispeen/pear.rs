@@ -2643,32 +2643,30 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn gapless_playback_transitions_seamlessly_without_track_ended() -> AudioResult<()> {
+    #[test]
+    fn gapless_playback_transitions_seamlessly_without_track_ended() -> AudioResult<()> {
         let rt = test_runtime()?;
         let (bus, _cmd_rx) = EventBus::new();
-        let engine = AudioEngine::with_sink(
-            Box::new(NullAudioSink::new(OutputFormat::default())),
+        let engine = AudioEngine::start_with_sink(
             bus,
             test_client()?,
             rt.handle().clone(),
             AudioEngineConfig::default(),
+            NullAudioSink::new(48_000, 2),
         )?;
         let events = engine.subscribe_events();
 
         // Crossfade disabled (default); short 350ms WAV immediately enters the 4s gapless window.
-        let wav1 = make_sine_wav(440.0, 350, 48_000, 2);
-        let wav2 = make_sine_wav(660.0, 250, 48_000, 2);
-        let prepared = engine
-            .prepare_track(
-                AudioSource::Bytes {
-                    data: wav2,
-                    hint: DecodeHint::from_extension("wav"),
-                },
-                Some(TrackId::new("gapless-2")),
-                Some(250),
-            )
-            .await?;
+        let wav1 = build_sine_wav(48_000, 16_800, 440.0);
+        let wav2 = build_sine_wav(48_000, 12_000, 660.0);
+        let prepared = rt.block_on(engine.prepare_track(
+            AudioSource::Bytes {
+                data: wav2,
+                hint: DecodeHint::from_extension("wav"),
+            },
+            Some(TrackId::new("gapless-2")),
+            Some(250),
+        ))?;
 
         engine.load_and_play(
             AudioSource::Bytes {
@@ -2703,31 +2701,29 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn cancel_gapless_next_falls_back_to_normal_track_ended() -> AudioResult<()> {
+    #[test]
+    fn cancel_gapless_next_falls_back_to_normal_track_ended() -> AudioResult<()> {
         let rt = test_runtime()?;
         let (bus, _cmd_rx) = EventBus::new();
-        let engine = AudioEngine::with_sink(
-            Box::new(NullAudioSink::new(OutputFormat::default())),
+        let engine = AudioEngine::start_with_sink(
             bus,
             test_client()?,
             rt.handle().clone(),
             AudioEngineConfig::default(),
+            NullAudioSink::new(48_000, 2),
         )?;
         let events = engine.subscribe_events();
 
-        let wav1 = make_sine_wav(440.0, 250, 48_000, 2);
-        let wav2 = make_sine_wav(660.0, 250, 48_000, 2);
-        let prepared = engine
-            .prepare_track(
-                AudioSource::Bytes {
-                    data: wav2,
-                    hint: DecodeHint::from_extension("wav"),
-                },
-                Some(TrackId::new("gapless-cancelled")),
-                Some(250),
-            )
-            .await?;
+        let wav1 = build_sine_wav(48_000, 12_000, 440.0);
+        let wav2 = build_sine_wav(48_000, 12_000, 660.0);
+        let prepared = rt.block_on(engine.prepare_track(
+            AudioSource::Bytes {
+                data: wav2,
+                hint: DecodeHint::from_extension("wav"),
+            },
+            Some(TrackId::new("gapless-cancelled")),
+            Some(250),
+        ))?;
         engine.load_and_play(
             AudioSource::Bytes {
                 data: wav1,

@@ -979,8 +979,9 @@ impl YtmProvider for RustyPipeYtmProvider {
     fn artist<'a>(&'a self, id: &'a ArtistId) -> YtmFuture<'a, Artist> {
         let artist_id = id.as_str().to_owned();
         Box::pin(async move {
+            let query = self.client.query();
             let (artist_res, browse_payload) = tokio::join!(
-                self.client.query().music_artist(&artist_id, false),
+                query.music_artist(&artist_id, false),
                 self.post_web_remix_browse(&artist_id),
             );
             let artist = artist_res.map_err(map_rp_error)?;
@@ -2374,13 +2375,11 @@ fn parse_search_continuation_page(
                         let width = t
                             .get("width")
                             .and_then(serde_json::Value::as_u64)
-                            .and_then(|v| u32::try_from(v).ok())
-                            .unwrap_or(0);
+                            .and_then(|v| u32::try_from(v).ok());
                         let height = t
                             .get("height")
                             .and_then(serde_json::Value::as_u64)
-                            .and_then(|v| u32::try_from(v).ok())
-                            .unwrap_or(0);
+                            .and_then(|v| u32::try_from(v).ok());
                         Some(Thumbnail {
                             url: url.to_owned(),
                             width,
