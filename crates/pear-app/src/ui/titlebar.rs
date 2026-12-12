@@ -47,6 +47,7 @@ pub fn render_titlebar(
 
     h_flex()
         .id("app-titlebar")
+        .aria_label(format!("YouTube Music - {}", shell.history.current().title()))
         .w_full()
         .h(px(TITLEBAR_HEIGHT_PX))
         .flex_shrink_0()
