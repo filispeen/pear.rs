@@ -147,6 +147,7 @@ pub struct AppShell {
     pub right_panel_open: bool,
     pub right_panel_tab: RightPanelTab,
     pub library_tab: LibraryTab,
+    pub shelf_offsets: HashMap<String, usize>,
     pub search_input: Entity<InputState>,
     pub auth_cookie_input: Entity<InputState>,
     pub auth_advanced_expanded: bool,
@@ -495,6 +496,7 @@ impl AppShell {
             right_panel_open: false,
             right_panel_tab: RightPanelTab::Queue,
             library_tab: LibraryTab::Playlists,
+            shelf_offsets: HashMap::new(),
             search_input,
             auth_cookie_input,
             auth_advanced_expanded: false,
@@ -929,6 +931,15 @@ impl AppShell {
         theme::apply_accent_color(self.effective_static_accent(), cx);
         self.dispatch(AppCommand::UpdateConfig(Box::new(self.config.clone())));
         cx.notify();
+    }
+
+    /// Updates the horizontal carousel start offset for a browse shelf.
+    pub fn set_shelf_offset(&mut self, key: String, offset: usize, cx: &mut Context<Self>) {
+        let current = self.shelf_offsets.get(&key).copied().unwrap_or(0);
+        if offset != current {
+            self.shelf_offsets.insert(key, offset);
+            cx.notify();
+        }
     }
 
     pub fn toggle_compact_sidebar(&mut self, cx: &mut Context<Self>) {

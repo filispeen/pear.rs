@@ -3,7 +3,7 @@ use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, h_flex, v_fl
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, div, px,
+    StatefulInteractiveElement as _, Styled as _, div, hsla, px,
 };
 use pear_core::AppCommand;
 
@@ -13,10 +13,25 @@ use crate::router::Route;
 use crate::theme::ytm_palette;
 use crate::ui::track_list;
 
+/// Default YouTube Music Home mood chips shown before live Explore moods finish loading.
+const DEFAULT_HOME_MOODS: &[&str] = &[
+    "Energize",
+    "Relax",
+    "Feel good",
+    "Party",
+    "Workout",
+    "Commute",
+    "Romance",
+    "Sad",
+    "Focus",
+    "Sleep",
+];
+
 /// Home screen displaying live YouTube Music mood filters, single-row carousels,
 /// continuations, and quick queue resume inside a centered content column.
 pub fn render_home(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoElement {
     let ytm = ytm_palette(cx.theme());
+    let is_dark = cx.theme().mode.is_dark();
     let (home_sections, has_more, moods) = {
         let catalog = shell.catalog_store.read(cx);
         (
@@ -43,20 +58,80 @@ pub fn render_home(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoEle
         (player.queue_current_index, quick)
     };
 
+    let mood_chips: Vec<_> = if moods.is_empty() {
+        DEFAULT_HOME_MOODS
+            .iter()
+            .enumerate()
+            .map(|(idx, label)| {
+                track_list::render_ytm_chip(
+                    ("home-default-mood-chip", idx),
+                    (*label).to_owned(),
+                    false,
+                    |this, _, cx| {
+                        this.load_explore(cx);
+                        this.navigate(Route::Explore, cx);
+                    },
+                    cx,
+                )
+            })
+            .collect()
+    } else {
+        moods
+            .into_iter()
+            .take(10)
+            .enumerate()
+            .map(|(idx, mood)| {
+                let mood_id = mood.id.clone();
+                track_list::render_ytm_chip(
+                    ("home-mood-chip", idx),
+                    mood.title,
+                    false,
+                    move |this, _, cx| {
+                        this.select_mood(Some(mood_id.clone()), cx);
+                        this.navigate(Route::Explore, cx);
+                    },
+                    cx,
+                )
+            })
+            .collect()
+    };
+
     v_flex()
         .id("page-home-scroll")
+        .relative()
         .flex_1()
         .min_h_0()
         .overflow_y_scroll()
         .items_center()
         .px_8()
         .py_6()
+        // Subtle YouTube Music ambient atmospheric wash behind the top of Home in dark mode.
+        .when(is_dark, |page| {
+            page.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(220.0))
+                    .bg(hsla(214.0 / 360.0, 0.42, 0.22, 0.14)),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(120.0))
+                    .bg(hsla(210.0 / 360.0, 0.50, 0.26, 0.10)),
+            )
+        })
         .child(
             v_flex()
                 .w_full()
                 .max_w(px(1280.0))
                 .gap_8()
-                // Top row: translucent YTM mood filter chips + subtle Refresh action.
+                // Top row: translucent YTM mood filter chips + unobtrusive icon-only Refresh.
                 .child(
                     h_flex()
                         .w_full()
@@ -69,26 +144,14 @@ pub fn render_home(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoEle
                                 .min_w_0()
                                 .flex_wrap()
                                 .gap_2()
-                                .children(moods.into_iter().take(10).enumerate().map(|(idx, mood)| {
-                                    let mood_id = mood.id.clone();
-                                    track_list::render_ytm_chip(
-                                        ("home-mood-chip", idx),
-                                        mood.title,
-                                        false,
-                                        move |this, _, cx| {
-                                            this.select_mood(Some(mood_id.clone()), cx);
-                                            this.navigate(Route::Explore, cx);
-                                        },
-                                        cx,
-                                    )
-                                })),
+                                .children(mood_chips),
                         )
                         .child(
                             Button::new("home-refresh")
                                 .ghost()
                                 .xsmall()
                                 .icon(IconName::RotateCw)
-                                .label("Refresh")
+                                .tooltip("Refresh Home")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.load_home(cx);
                                 })),
@@ -227,7 +290,7 @@ pub fn render_home(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoEle
                                     )
                                     .child(
                                         div()
-                                            .text_2xl()
+                                            .text_size(px(30.0))
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(ytm.text_primary)
                                             .child("Continue listening"),

@@ -53,8 +53,6 @@ pub fn render_titlebar(
         .flex_shrink_0()
         .items_center()
         .bg(ytm.canvas)
-        .border_b_1()
-        .border_color(ytm.divider)
         .when(cfg!(target_os = "macos") && !is_fullscreen, |bar| {
             bar.pl(px(80.0)).pr_4()
         })
@@ -64,6 +62,9 @@ pub fn render_titlebar(
         // Left cluster: 40x40 guide toggle, YTM ringed red logo + Music wordmark, history arrows.
         .child(
             h_flex()
+                .when(!shell.compact_sidebar && !cfg!(target_os = "macos"), |el| {
+                    el.w(px(224.0))
+                })
                 .flex_shrink_0()
                 .items_center()
                 .gap_3()
@@ -163,13 +164,13 @@ pub fn render_titlebar(
                         ),
                 ),
         )
-        // Left drag spacer.
+        // Left drag spacer aligning the search box with the centered main content column.
         .child(
             div()
                 .id("tb-drag-left")
                 .flex_1()
-                .min_w(px(16.0))
-                .max_w(px(140.0))
+                .min_w(px(24.0))
+                .max_w(px(200.0))
                 .h_full()
                 .window_control_area(WindowControlArea::Drag),
         )
@@ -185,13 +186,12 @@ pub fn render_titlebar(
                 .min_w_0()
                 .max_w(px(480.0))
                 .items_center()
-                .justify_between()
                 .h(px(40.0))
-                .px_3()
+                .px_4()
                 .rounded_lg()
                 .bg(ytm.search_bg)
                 .border_1()
-                .border_color(ytm.border_strong)
+                .border_color(ytm.search_border)
                 .text_sm()
                 .text_color(ytm.text_secondary)
                 .cursor_pointer()
@@ -210,17 +210,6 @@ pub fn render_titlebar(
                                 .truncate()
                                 .child("Search songs, albums, artists, podcasts"),
                         ),
-                )
-                .child(
-                    div()
-                        .px_2()
-                        .py(px(2.0))
-                        .rounded_sm()
-                        .bg(ytm.chip_bg)
-                        .text_xs()
-                        .text_color(ytm.text_muted)
-                        .flex_shrink_0()
-                        .child("Ctrl+K"),
                 ),
         )
         // Flexible right drag spacer.

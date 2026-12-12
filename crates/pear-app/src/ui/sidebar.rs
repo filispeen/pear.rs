@@ -94,7 +94,7 @@ fn render_nav_entry(
             .justify_center()
             .rounded_lg()
             .cursor_pointer()
-            .when(active, |el| el.bg(ytm.hover))
+            .when(active, |el| el.bg(ytm.active))
             .hover(move |s| s.bg(ytm.hover_strong))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.navigate(target.clone(), cx);
@@ -125,7 +125,7 @@ fn render_nav_entry(
             .items_center()
             .rounded_lg()
             .cursor_pointer()
-            .when(active, |el| el.bg(ytm.hover))
+            .when(active, |el| el.bg(ytm.active))
             .hover(move |s| s.bg(ytm.hover_strong))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.navigate(target.clone(), cx);
@@ -248,7 +248,7 @@ pub fn render_sidebar(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElemen
                                     .py(px(6.0))
                                     .rounded_lg()
                                     .cursor_pointer()
-                                    .when(liked_active, |el| el.bg(ytm.hover))
+                                    .when(liked_active, |el| el.bg(ytm.active))
                                     .hover(move |s| s.bg(ytm.hover_strong))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.library_tab = LibraryTab::Liked;
@@ -256,15 +256,15 @@ pub fn render_sidebar(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElemen
                                     }))
                                     .child(
                                         div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_size(px(13.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(ytm.text_primary)
                                             .truncate()
                                             .child("Liked Music"),
                                     )
                                     .child(
                                         div()
-                                            .text_xs()
+                                            .text_size(px(11.0))
                                             .text_color(ytm.text_muted)
                                             .truncate()
                                             .child(if liked_count > 0 {
@@ -290,26 +290,22 @@ pub fn render_sidebar(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElemen
                                     .py(px(6.0))
                                     .rounded_lg()
                                     .cursor_pointer()
-                                    .when(active, |el| el.bg(ytm.hover))
+                                    .when(active, |el| el.bg(ytm.active))
                                     .hover(move |s| s.bg(ytm.hover_strong))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.navigate(route.clone(), cx);
                                     }))
                                     .child(
                                         div()
-                                            .text_sm()
-                                            .font_weight(if active {
-                                                FontWeight::SEMIBOLD
-                                            } else {
-                                                FontWeight::NORMAL
-                                            })
+                                            .text_size(px(13.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(ytm.text_primary)
                                             .truncate()
                                             .child(pl.title),
                                     )
                                     .child(
                                         div()
-                                            .text_xs()
+                                            .text_size(px(11.0))
                                             .text_color(ytm.text_muted)
                                             .truncate()
                                             .child(subtitle),

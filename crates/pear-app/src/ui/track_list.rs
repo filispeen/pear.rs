@@ -46,6 +46,12 @@ impl Render for QueueDragPreview {
 /// Fixed row height in pixels for virtualized `uniform_list` track rows.
 pub const QUEUE_ROW_HEIGHT_PX: f32 = 56.0;
 
+/// Returns a formatted duration string only when the track carries a known duration,
+/// omitting placeholder dashes (`--:--`) on rows like Explore Trending or music videos.
+fn optional_duration_display(track: &Track) -> Option<String> {
+    track.duration_ms.map(|_| track.duration_display())
+}
+
 /// Picks the best thumbnail URL from a slice of [`Thumbnail`] entries.
 #[must_use]
 pub fn pick_thumbnail_url(thumbnails: &[Thumbnail], target_width: u32) -> Option<&str> {
@@ -239,7 +245,7 @@ pub fn render_queue_row(
     let ytm = ytm_palette(cx.theme());
     let title = track.title.clone();
     let artists = track.artists_display();
-    let duration = track.duration_display();
+    let duration = optional_duration_display(track);
 
     let a11y_label = format!("{title} by {artists}");
     let drag_title = title.clone();
@@ -326,12 +332,9 @@ pub fn render_queue_row(
                 .flex_shrink_0()
                 .items_center()
                 .gap_1()
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(ytm.text_muted)
-                        .child(duration),
-                )
+                .when_some(duration, |row, dur| {
+                    row.child(div().text_xs().text_color(ytm.text_muted).child(dur))
+                })
                 .child(
                     Button::new(("queue-remove", index))
                         .ghost()
@@ -365,7 +368,7 @@ pub fn render_track_row(
         .as_ref()
         .map(|a| a.title.clone())
         .unwrap_or_default();
-    let duration = track.duration_display();
+    let duration = optional_duration_display(track);
 
     h_flex()
         .id((id_prefix, index))
@@ -442,13 +445,15 @@ pub fn render_track_row(
                     .child(album),
             )
         })
-        .child(
-            div()
-                .flex_shrink_0()
-                .text_xs()
-                .text_color(ytm.text_muted)
-                .child(duration),
-        )
+        .when_some(duration, |row, dur| {
+            row.child(
+                div()
+                    .flex_shrink_0()
+                    .text_xs()
+                    .text_color(ytm.text_muted)
+                    .child(dur),
+            )
+        })
         .into_any_element()
 }
 
@@ -497,7 +502,7 @@ pub fn render_browse_section(
                 let tracks_ctx = section_tracks.clone();
                 let title = track.title.clone();
                 let artists = track.artists_display();
-                let duration = track.duration_display();
+                let duration = optional_duration_display(track);
 
                 h_flex()
                     .id(("browse-quick-track", card_key))
@@ -549,13 +554,15 @@ pub fn render_browse_section(
                                     ),
                             ),
                     )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(ytm.text_muted)
-                            .flex_shrink_0()
-                            .child(duration),
-                    )
+                    .when_some(duration, |row, dur| {
+                        row.child(
+                            div()
+                                .text_xs()
+                                .text_color(ytm.text_muted)
+                                .flex_shrink_0()
+                                .child(dur),
+                        )
+                    })
                     .into_any_element()
             })
             .collect();
@@ -585,7 +592,7 @@ pub fn render_browse_section(
                     cards.push(
                         v_flex()
                             .id(("browse-track", card_key))
-                            .w(px(200.0))
+                            .w(px(196.0))
                             .flex_shrink_0()
                             .p_2()
                             .gap_2()
@@ -598,7 +605,7 @@ pub fn render_browse_section(
                                     start_index: start_idx,
                                 });
                             }))
-                            .child(render_card_cover_art(cover.as_deref(), 184.0, false, cx))
+                            .child(render_card_cover_art(cover.as_deref(), 180.0, false, cx))
                             .child(
                                 div()
                                     .text_sm()
@@ -686,38 +693,167 @@ pub fn render_browse_section(
                 }
             }
         }
+        let total_cards = cards.len();
+        let shelf_key = format!("{}:{section_idx}", section.title);
+        let max_offset = total_cards.saturating_sub(6);
+        let offset = shell
+            .shelf_offsets
+            .get(&shelf_key)
+            .copied()
+            .unwrap_or(0)
+            .min(max_offset);
+        let visible_cards: Vec<_> = cards.into_iter().skip(offset).collect();
+
         h_flex()
             .id(("shelf-carousel", section_idx))
             .w_full()
             .overflow_x_scroll()
-            .gap_5()
+            .gap_4()
             .pb_2()
-            .children(cards)
+            .children(visible_cards)
             .into_any_element()
     };
+
+    let show_carousel_controls = !all_tracks && section.items.len() > 6;
+    let shelf_key = format!("{}:{section_idx}", section.title);
+    let max_offset = section.items.len().saturating_sub(6);
+    let current_offset = shell
+        .shelf_offsets
+        .get(&shelf_key)
+        .copied()
+        .unwrap_or(0)
+        .min(max_offset);
+    let can_prev = current_offset > 0;
+    let can_next = current_offset < max_offset;
 
     v_flex()
         .flex_shrink_0()
         .gap_4()
         .child(
-            v_flex()
-                .gap_1()
-                .when_some(subtitle, |col, sub| {
-                    col.child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(ytm.text_secondary)
-                            .child(sub.to_uppercase()),
-                    )
-                })
+            h_flex()
+                .w_full()
+                .items_end()
+                .justify_between()
+                .gap_4()
                 .child(
-                    div()
-                        .text_2xl()
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(ytm.text_primary)
-                        .child(heading),
-                ),
+                    v_flex()
+                        .gap_1()
+                        .min_w_0()
+                        .when_some(subtitle, |col, sub| {
+                            col.child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(ytm.text_secondary)
+                                    .child(sub.to_uppercase()),
+                            )
+                        })
+                        .child(
+                            div()
+                                .text_size(px(30.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(ytm.text_primary)
+                                .child(heading),
+                        ),
+                )
+                .when(show_carousel_controls, |hdr| {
+                    let prev_key = shelf_key.clone();
+                    let next_key = shelf_key.clone();
+                    let more_key = shelf_key;
+                    let prev_target = current_offset.saturating_sub(4);
+                    let next_target = current_offset.saturating_add(4).min(max_offset);
+                    hdr.child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id(("shelf-more", section_idx))
+                                    .h(px(32.0))
+                                    .px_3()
+                                    .rounded_full()
+                                    .border_1()
+                                    .border_color(ytm.border_strong)
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(ytm.text_primary)
+                                    .flex()
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(ytm.hover))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let target = if can_next { next_target } else { 0 };
+                                        this.set_shelf_offset(more_key.clone(), target, cx);
+                                    }))
+                                    .child(if can_next { "More" } else { "Start" }),
+                            )
+                            .child(
+                                div()
+                                    .id(("shelf-prev", section_idx))
+                                    .size(px(36.0))
+                                    .rounded_full()
+                                    .border_1()
+                                    .border_color(if can_prev {
+                                        ytm.border_strong
+                                    } else {
+                                        ytm.divider
+                                    })
+                                    .text_color(if can_prev {
+                                        ytm.text_primary
+                                    } else {
+                                        ytm.text_muted
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .when(can_prev, |btn| {
+                                        btn.cursor_pointer()
+                                            .hover(move |s| s.bg(ytm.hover))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.set_shelf_offset(
+                                                    prev_key.clone(),
+                                                    prev_target,
+                                                    cx,
+                                                );
+                                            }))
+                                    })
+                                    .child(Icon::new(IconName::ChevronLeft).size_4()),
+                            )
+                            .child(
+                                div()
+                                    .id(("shelf-next", section_idx))
+                                    .size(px(36.0))
+                                    .rounded_full()
+                                    .border_1()
+                                    .border_color(if can_next {
+                                        ytm.border_strong
+                                    } else {
+                                        ytm.divider
+                                    })
+                                    .text_color(if can_next {
+                                        ytm.text_primary
+                                    } else {
+                                        ytm.text_muted
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .when(can_next, |btn| {
+                                        btn.cursor_pointer()
+                                            .hover(move |s| s.bg(ytm.hover))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.set_shelf_offset(
+                                                    next_key.clone(),
+                                                    next_target,
+                                                    cx,
+                                                );
+                                            }))
+                                    })
+                                    .child(Icon::new(IconName::ChevronRight).size_4()),
+                            ),
+                    )
+                }),
         )
         .child(body)
         .into_any_element()
@@ -736,7 +872,7 @@ pub fn render_nav_card(
     let ytm = ytm_palette(cx.theme());
     v_flex()
         .id((id_prefix, key))
-        .w(px(200.0))
+        .w(px(196.0))
         .flex_shrink_0()
         .p_2()
         .gap_2()
@@ -746,7 +882,7 @@ pub fn render_nav_card(
         .on_click(cx.listener(move |this, _, _, cx| {
             this.navigate(route.clone(), cx);
         }))
-        .child(render_card_cover_art(cover, 184.0, false, cx))
+        .child(render_card_cover_art(cover, 180.0, false, cx))
         .child(
             div()
                 .text_sm()
@@ -778,7 +914,7 @@ pub fn render_artist_card(
     let ytm = ytm_palette(cx.theme());
     v_flex()
         .id((id_prefix, key))
-        .w(px(200.0))
+        .w(px(196.0))
         .flex_shrink_0()
         .p_2()
         .gap_2()
@@ -789,7 +925,7 @@ pub fn render_artist_card(
         .on_click(cx.listener(move |this, _, _, cx| {
             this.navigate(route.clone(), cx);
         }))
-        .child(render_circle_cover_art(cover, 176.0, cx))
+        .child(render_circle_cover_art(cover, 172.0, cx))
         .child(
             div()
                 .w_full()
