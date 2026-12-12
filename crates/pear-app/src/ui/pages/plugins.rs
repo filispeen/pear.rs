@@ -13,7 +13,7 @@ use pear_plugins::{PluginDescriptor, SettingField, SettingKind};
 use serde_json::json;
 
 use crate::app::AppShell;
-use crate::theme::ytm_palette;
+use crate::theme::{YTM_CONTENT_MAX_WIDTH_PX, ytm_palette};
 
 /// Plugins Manager screen with hot-toggle and auto-generated typed settings UI.
 pub fn render_plugins(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoElement {
@@ -28,51 +28,57 @@ pub fn render_plugins(shell: &AppShell, cx: &mut Context<AppShell>) -> impl Into
         .flex_1()
         .min_h_0()
         .overflow_y_scroll()
+        .items_center()
         .px_8()
         .py_6()
-        .gap_5()
         .child(
-            h_flex()
-                .items_center()
-                .justify_between()
+            v_flex()
+                .w_full()
+                .max_w(px(YTM_CONTENT_MAX_WIDTH_PX))
+                .gap_5()
                 .child(
-                    v_flex()
-                        .gap_1()
+                    h_flex()
+                        .items_center()
+                        .justify_between()
                         .child(
-                            div()
-                                .text_2xl()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(ytm.text_primary)
-                                .child("Plugins Manager"),
+                            v_flex()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_size(px(30.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(ytm.text_primary)
+                                        .child("Plugins Manager"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(ytm.text_secondary)
+                                        .child("Hot-toggle plugins without restarting and configure typed plugin settings."),
+                                ),
                         )
                         .child(
                             div()
+                                .px_3()
+                                .py_1()
+                                .rounded_full()
+                                .bg(ytm.hover)
+                                .border_1()
+                                .border_color(ytm.divider)
                                 .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
                                 .text_color(ytm.text_secondary)
-                                .child("Hot-toggle plugins without restarting and configure typed plugin settings."),
+                                .child(format!("{enabled_count} / {total_count} enabled")),
                         ),
                 )
                 .child(
-                    div()
-                        .px_3()
-                        .py_1()
-                        .rounded_full()
-                        .bg(ytm.hover)
-                        .border_1()
-                        .border_color(ytm.divider)
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(ytm.text_secondary)
-                        .child(format!("{enabled_count} / {total_count} enabled")),
+                    v_flex()
+                        .gap_3()
+                        .children(descriptors.into_iter().enumerate().map(|(idx, desc)| {
+                            let is_expanded = expanded_id == Some(desc.meta.id);
+                            render_plugin_card(shell, idx, desc, is_expanded, cx)
+                        })),
                 ),
-        )
-        .child(
-            v_flex()
-                .gap_3()
-                .children(descriptors.into_iter().enumerate().map(|(idx, desc)| {
-                    let is_expanded = expanded_id == Some(desc.meta.id);
-                    render_plugin_card(shell, idx, desc, is_expanded, cx)
-                })),
         )
 }
 

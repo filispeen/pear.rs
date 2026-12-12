@@ -18,7 +18,7 @@ use pear_core::{AlbumId, AppCommand, ArtistId, PlaylistId};
 use crate::app::AppShell;
 use crate::data::LoadState;
 use crate::router::Route;
-use crate::theme::ytm_palette;
+use crate::theme::{YTM_CONTENT_MAX_WIDTH_PX, ytm_palette};
 use crate::ui::track_list;
 
 /// Renders the active page based on the current `NavigationHistory` route.
@@ -83,7 +83,7 @@ fn render_album_page(shell: &AppShell, id: &AlbumId, cx: &mut Context<AppShell>)
                         .flex_1()
                         .min_h_0()
                         .w_full()
-                        .max_w(px(1280.0))
+                        .max_w(px(YTM_CONTENT_MAX_WIDTH_PX))
                         .items_stretch()
                         .gap(px(40.0))
                         // Left centered hero column (340px).
@@ -338,7 +338,7 @@ fn render_playlist_page(
                         .flex_1()
                         .min_h_0()
                         .w_full()
-                        .max_w(px(1280.0))
+                        .max_w(px(YTM_CONTENT_MAX_WIDTH_PX))
                         .items_stretch()
                         .gap(px(40.0))
                         // Left centered hero column (340px).
@@ -605,7 +605,7 @@ fn render_artist_page(shell: &AppShell, id: &ArtistId, cx: &mut Context<AppShell
                 .child(
                     v_flex()
                         .w_full()
-                        .max_w(px(1280.0))
+                        .max_w(px(YTM_CONTENT_MAX_WIDTH_PX))
                         .gap_8()
                         // YouTube Music Artist Hero Header.
                         .child(
@@ -1029,7 +1029,7 @@ fn render_detail_loading(message: &'static str, cx: &Context<AppShell>) -> AnyEl
         .child(
             v_flex()
                 .w_full()
-                .max_w(px(1280.0))
+                .max_w(px(YTM_CONTENT_MAX_WIDTH_PX))
                 .p_6()
                 .rounded_lg()
                 .bg(ytm.surface)
@@ -1062,7 +1062,7 @@ fn render_detail_error(
         .child(
             v_flex()
                 .w_full()
-                .max_w(px(1280.0))
+                .max_w(px(YTM_CONTENT_MAX_WIDTH_PX))
                 .p_6()
                 .gap_3()
                 .rounded_lg()

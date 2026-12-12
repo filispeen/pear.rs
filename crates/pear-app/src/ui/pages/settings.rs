@@ -124,11 +124,11 @@ pub fn render_settings(shell: &AppShell, cx: &mut Context<AppShell>) -> impl Int
         .child(
             v_flex()
                 .w_full()
-                .max_w(px(960.0))
+                .max_w(px(YTM_CONTENT_MAX_WIDTH_PX))
                 .gap_5()
                 .child(
                     div()
-                        .text_2xl()
+                        .text_size(px(30.0))
                         .font_weight(FontWeight::BOLD)
                         .text_color(ytm.text_primary)
                         .child("Settings"),
@@ -136,6 +136,7 @@ pub fn render_settings(shell: &AppShell, cx: &mut Context<AppShell>) -> impl Int
                 .child(
                     v_flex()
                         .w_full()
+                        .max_w(px(960.0))
                         .rounded_xl()
                         .bg(ytm.surface)
                         .border_1()
