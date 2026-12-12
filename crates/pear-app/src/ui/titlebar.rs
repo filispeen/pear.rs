@@ -11,7 +11,7 @@ use pear_core::AuthState;
 
 use crate::app::AppShell;
 use crate::router::Route;
-use crate::theme::ytm_palette;
+use crate::theme::{YTM_CONTENT_MAX_WIDTH_PX, ytm_palette};
 
 const TITLEBAR_HEIGHT_PX: f32 = 64.0;
 const CAPTION_BUTTON_WIDTH_PX: f32 = 44.0;
@@ -164,86 +164,124 @@ pub fn render_titlebar(
                         ),
                 ),
         )
-        // Left drag spacer aligning the search box with the centered main content column.
-        .child(
-            div()
-                .id("tb-drag-left")
-                .flex_1()
-                .min_w(px(24.0))
-                .max_w(px(200.0))
-                .h_full()
-                .window_control_area(WindowControlArea::Drag),
-        )
-        // YouTube Music Bauhaus search box (480px max-width, 40px height, 8px radius).
-        .child(
-            div()
-                .id("tb-command-palette-trigger")
-                .role(Role::Button)
-                .aria_label("Search songs, albums, artists, podcasts")
-                .occlude()
-                .flex()
-                .flex_1()
-                .min_w_0()
-                .max_w(px(480.0))
-                .items_center()
-                .h(px(40.0))
-                .px_4()
-                .rounded_lg()
-                .bg(ytm.search_bg)
-                .border_1()
-                .border_color(ytm.search_border)
-                .text_sm()
-                .text_color(ytm.text_secondary)
-                .cursor_pointer()
-                .hover(move |s| s.bg(ytm.hover_strong).border_color(ytm.text_secondary))
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.open_command_palette(window, cx);
-                }))
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap_3()
-                        .min_w_0()
-                        .child(Icon::new(IconName::Search).size_4())
-                        .child(
-                            div()
-                                .truncate()
-                                .child("Search songs, albums, artists, podcasts"),
-                        ),
-                ),
-        )
-        // Flexible right drag spacer.
-        .child(
-            div()
-                .id("tb-drag-right")
-                .flex_1()
-                .min_w_0()
-                .h_full()
-                .window_control_area(WindowControlArea::Drag),
-        )
-        // Right utility cluster: theme toggle + YTM account avatar / Sign in pill.
+        // Right-of-sidebar region mirroring the centered 1280px page column so the Bauhaus
+        // search box aligns with the left edge of page content at every window width.
         .child(
             h_flex()
-                .flex_shrink_0()
+                .relative()
+                .flex_1()
+                .min_w_0()
+                .h_full()
                 .items_center()
-                .gap_3()
-                .pr_3()
-                .occlude()
+                // Left symmetric drag margin matching page px_8 + centering.
                 .child(
-                    Button::new("tb-toggle-theme")
-                        .ghost()
-                        .small()
-                        .icon(theme_icon)
-                        .tooltip("Switch Light / Dark Theme")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.toggle_theme_mode(cx);
-                        })),
+                    div()
+                        .id("tb-drag-left")
+                        .flex_1()
+                        .min_w(px(32.0))
+                        .h_full()
+                        .window_control_area(WindowControlArea::Drag),
                 )
-                .child(render_account_badge(&auth_state, ytm, cx)),
+                // Centered 1280px content-aligned track containing the 480px Bauhaus search box.
+                .child(
+                    h_flex()
+                        .w(px(YTM_CONTENT_MAX_WIDTH_PX))
+                        .min_w_0()
+                        .h_full()
+                        .items_center()
+                        .child(
+                            div()
+                                .id("tb-command-palette-trigger")
+                                .role(Role::Button)
+                                .aria_label("Search songs, albums, artists, podcasts")
+                                .occlude()
+                                .flex()
+                                .flex_1()
+                                .min_w(px(140.0))
+                                .max_w(px(480.0))
+                                .items_center()
+                                .h(px(40.0))
+                                .px_4()
+                                .rounded_lg()
+                                .bg(ytm.search_bg)
+                                .border_1()
+                                .border_color(ytm.search_border)
+                                .text_sm()
+                                .text_color(ytm.text_secondary)
+                                .cursor_pointer()
+                                .hover(move |s| {
+                                    s.bg(ytm.hover_strong).border_color(ytm.text_secondary)
+                                })
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_command_palette(window, cx);
+                                }))
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_3()
+                                        .min_w_0()
+                                        .child(Icon::new(IconName::Search).size_4())
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .child("Search songs, albums, artists, podcasts"),
+                                        ),
+                                ),
+                        )
+                        // Center drag region reserving space for the right utility/caption overlay.
+                        .child(
+                            div()
+                                .id("tb-drag-center")
+                                .flex_1()
+                                .min_w(px(220.0))
+                                .h_full()
+                                .window_control_area(WindowControlArea::Drag),
+                        ),
+                )
+                // Right symmetric drag margin.
+                .child(
+                    div()
+                        .id("tb-drag-right")
+                        .flex_1()
+                        .min_w(px(32.0))
+                        .h_full()
+                        .window_control_area(WindowControlArea::Drag),
+                )
+                // Right-anchored utility cluster + native caption controls outside any Drag region.
+                .child(
+                    h_flex()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .right_0()
+                        .items_center()
+                        .bg(ytm.canvas)
+                        .occlude()
+                        .child(
+                            h_flex()
+                                .flex_shrink_0()
+                                .items_center()
+                                .gap_3()
+                                .pl_3()
+                                .pr_3()
+                                .occlude()
+                                .child(
+                                    Button::new("tb-toggle-theme")
+                                        .ghost()
+                                        .small()
+                                        .icon(theme_icon)
+                                        .tooltip("Switch Light / Dark Theme")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_theme_mode(cx);
+                                        })),
+                                )
+                                .child(render_account_badge(&auth_state, ytm, cx)),
+                        )
+                        .when(!cfg!(target_os = "macos"), |bar| {
+                            bar.child(render_window_controls(is_maximized, ytm, cx))
+                        }),
+                ),
         )
-        .when(!cfg!(target_os = "macos"), |bar| {
-            bar.child(render_window_controls(is_maximized, ytm, cx))
-        })
         .into_any_element()
 }
 

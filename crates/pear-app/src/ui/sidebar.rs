@@ -60,6 +60,24 @@ fn desktop_footer_items() -> [NavItem; 2] {
 /// Returns `true` when a playlist represents YouTube Music's auto-generated
 /// "Liked Music" collection (`LM` / `VLLM`) so it is not duplicated below the
 /// pinned sidebar entry.
+/// Formats a concise YouTube Music guide playlist subtitle without duplicating track counts.
+fn format_sidebar_playlist_subtitle(playlist: &PlaylistSummary) -> String {
+    match (&playlist.author, playlist.track_count) {
+        (Some(author), Some(n)) => {
+            let lower = author.name.to_ascii_lowercase();
+            if lower.contains("song") || lower.contains("track") {
+                author.name.clone()
+            } else {
+                format!("{} - {n} songs", author.name)
+            }
+        }
+        (Some(author), None) => author.name.clone(),
+        (None, Some(n)) => format!("{n} songs"),
+        (None, None) if playlist.is_local => "Local playlist".to_owned(),
+        (None, None) => "Playlist".to_owned(),
+    }
+}
+
 fn is_liked_music_playlist(playlist: &PlaylistSummary) -> bool {
     let id = playlist.id.as_str();
     id == "LM"
@@ -277,12 +295,7 @@ pub fn render_sidebar(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElemen
                             .children(playlists.into_iter().enumerate().map(|(idx, pl)| {
                                 let route = Route::Playlist(pl.id.clone());
                                 let active = current == route;
-                                let subtitle = match (&pl.author, pl.track_count) {
-                                    (Some(author), _) => author.name.clone(),
-                                    (None, Some(n)) => format!("{n} songs"),
-                                    (None, None) if pl.is_local => "Local playlist".to_owned(),
-                                    (None, None) => "Playlist".to_owned(),
-                                };
+                                let subtitle = format_sidebar_playlist_subtitle(&pl);
                                 v_flex()
                                     .id(("sidebar-pl", idx))
                                     .w_full()
@@ -357,5 +370,22 @@ mod tests {
         assert!(is_liked_music_playlist(&sample_playlist("VLLM", "Liked Songs")));
         assert!(is_liked_music_playlist(&sample_playlist("PL123", "liked music")));
         assert!(!is_liked_music_playlist(&sample_playlist("PL456", "Chill Mix")));
+    }
+
+    #[test]
+    fn sidebar_playlist_subtitle_avoids_duplicate_track_counts() {
+        let mut pl = sample_playlist("PL1", "Mix");
+        pl.author = Some(pear_core::ArtistRef {
+            id: None,
+            name: "FILISPEEN - 42 tracks".to_owned(),
+        });
+        pl.track_count = Some(42);
+        assert_eq!(format_sidebar_playlist_subtitle(&pl), "FILISPEEN - 42 tracks");
+
+        pl.author = Some(pear_core::ArtistRef {
+            id: None,
+            name: "FILISPEEN".to_owned(),
+        });
+        assert_eq!(format_sidebar_playlist_subtitle(&pl), "FILISPEEN - 42 songs");
     }
 }

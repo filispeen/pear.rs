@@ -2,6 +2,9 @@ use gpui_kit::component::{Theme, ThemeMode as UiThemeMode};
 use gpui_kit::{App, Hsla, hsla};
 use pear_core::{ThemeConfig, ThemeMode};
 
+/// Standard centered content column width matching desktop YouTube Music (`--ytmusic-content-width`).
+pub const YTM_CONTENT_MAX_WIDTH_PX: f32 = 1280.0;
+
 /// Default YouTube Music progress bar accent color (`#FF0033`).
 #[must_use]
 pub fn pear_brand_accent() -> Hsla {
