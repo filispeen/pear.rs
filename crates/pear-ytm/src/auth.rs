@@ -513,8 +513,8 @@ pub fn compute_sapisidhash(sapisid: &str, origin: &str, unix_secs: u64) -> Strin
     format!("SAPISIDHASH {unix_secs}_{digest}")
 }
 
-/// Pure-Rust SHA-1 (RFC 3174) for computing `SAPISIDHASH` without extra dependencies.
-fn sha1_hex(data: &[u8]) -> String {
+/// Pure-Rust SHA-1 (RFC 3174) returning the 20-byte digest without extra dependencies.
+pub(crate) fn sha1_digest(data: &[u8]) -> [u8; 20] {
     let mut h0: u32 = 0x6745_2301;
     let mut h1: u32 = 0xEFCD_AB89;
     let mut h2: u32 = 0x98BA_DCFE;
@@ -567,9 +567,19 @@ fn sha1_hex(data: &[u8]) -> String {
         h4 = h4.wrapping_add(e);
     }
 
+    let mut digest = [0u8; 20];
+    for (idx, word) in [h0, h1, h2, h3, h4].into_iter().enumerate() {
+        digest[idx * 4..(idx + 1) * 4].copy_from_slice(&word.to_be_bytes());
+    }
+    digest
+}
+
+/// Pure-Rust SHA-1 (RFC 3174) formatted as lowercase hex for `SAPISIDHASH`.
+fn sha1_hex(data: &[u8]) -> String {
+    let digest = sha1_digest(data);
     let mut out = String::with_capacity(40);
-    for h in [h0, h1, h2, h3, h4] {
-        let _ = write!(out, "{h:08x}");
+    for byte in digest {
+        let _ = write!(out, "{byte:02x}");
     }
     out
 }

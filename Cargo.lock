@@ -6730,9 +6730,11 @@ dependencies = [
  "rustypipe",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "uuid 1.29.3",
 ]
 
 [[package]]

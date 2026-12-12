@@ -31,7 +31,7 @@ gpui-kit = "0.12"
 jiff = { version = "1.0", features = ["serde"] }
 
 # Async runtime and channels
-tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "net", "io-util", "process"] }
 flume = "0.11"
 
 # Serialization and configuration
