@@ -26,7 +26,9 @@ pub use builtins::scrobbler::{
     should_scrobble,
 };
 pub use builtins::skip_disliked::SkipDislikedPlugin;
-pub use builtins::skip_silences::{SkipSilencesPlugin, build_silence_config};
+pub use builtins::skip_silences::{
+    SkipSilencesPlugin, build_silence_config, silence_skip_speed_multiplier,
+};
 pub use builtins::sponsorblock::{SponsorBlockPlugin, parse_sponsorblock_json};
 pub use builtins::synced_lyrics::{
     LyricLine, LyricsSnapshot, LyricsState, SharedLyricsStore, SyncedLyricsPlugin,

@@ -1,8 +1,10 @@
 use std::collections::HashSet;
 use std::fs::OpenOptions;
-use std::io::{Cursor, ErrorKind, Write as _};
+use std::io::{Cursor, ErrorKind, Read, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use lofty::config::WriteOptions;
 use lofty::file::TaggedFileExt;
@@ -17,6 +19,8 @@ use crate::plugin::{DspSlot, PearPlugin, PluginCategory, PluginContext, PluginMe
 use crate::schema::{PluginSettings, SettingField, SettingKind};
 
 const MAX_FILENAME_COMPONENT_CHARS: usize = 80;
+const SABR_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
+const SABR_READ_CHUNK_BYTES: usize = 32 * 1024;
 
 const DOWNLOADER_SCHEMA: &[SettingField] = &[
     SettingField {
@@ -369,25 +373,206 @@ impl PearPlugin for DownloaderPlugin {
     }
 }
 
-async fn download_track_async(
-    track: &Track,
-    quality: AudioQuality,
-    embed_metadata: bool,
-    output_dir: &Path,
-    provider: Arc<dyn pear_ytm::YtmProvider>,
-    http_client: reqwest::Client,
-    cover_cache: Option<pear_storage::CoverCache>,
-) -> Result<PathBuf, String> {
-    let stream = provider
-        .resolve_audio_stream(&track.id, quality)
-        .await
-        .map_err(|err| format!("failed to resolve stream: {err}"))?;
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DownloadTransport {
+    Http { url: String },
+    Sabr(Box<pear_audio::SabrStreamParams>),
+}
 
-    let ext = extension_for_stream(&stream.mime_type, &stream.codec);
-    let user_agent = pear_audio::effective_stream_user_agent(&stream.url, "pear-rs/0.1");
+fn select_download_transport(
+    stream: &pear_ytm::ResolvedAudioStream,
+) -> Result<DownloadTransport, String> {
+    if let Some(sabr) = stream.sabr.as_ref() {
+        return Ok(DownloadTransport::Sabr(sabr.clone()));
+    }
+    let url = stream.url.trim();
+    if url.is_empty() {
+        return Err("resolved audio stream has neither direct URL nor SABR parameters".to_owned());
+    }
+    Ok(DownloadTransport::Http {
+        url: url.to_owned(),
+    })
+}
+
+struct CancelOnDrop(pear_audio::StreamCancelToken);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+struct PartFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl PartFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for PartFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn write_reader_to_unique_file<R: Read>(
+    reader: &mut R,
+    dir: &Path,
+    track: &Track,
+    extension: &str,
+    expected_len: Option<u64>,
+    cancel: &pear_audio::StreamCancelToken,
+) -> Result<PathBuf, String> {
+    let (dest_path, part_path, file) = create_unique_part_file(dir, track, extension)?;
+    // Bind guard before `file` so on unwind `file` closes before `PartFileGuard` removes `.part` (Windows).
+    let mut part_guard = PartFileGuard::new(part_path.clone());
+    let mut file = file;
+    let mut buf = vec![0u8; SABR_READ_CHUNK_BYTES];
+    let mut total_written: u64 = 0;
+
+    loop {
+        if cancel.is_cancelled() {
+            drop(file);
+            return Err("SABR download cancelled".to_owned());
+        }
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if let Err(err) = file.write_all(&buf[..n]) {
+                    drop(file);
+                    return Err(format!("failed to write temporary file: {err}"));
+                }
+                total_written = total_written.saturating_add(n as u64);
+            }
+            Err(err) => {
+                drop(file);
+                return Err(format!("failed to read SABR audio stream: {err}"));
+            }
+        }
+    }
+
+    if cancel.is_cancelled() {
+        drop(file);
+        return Err("SABR download cancelled".to_owned());
+    }
+
+    if total_written == 0 {
+        drop(file);
+        return Err("SABR audio stream produced no audio bytes".to_owned());
+    }
+
+    if let Some(expected) = expected_len
+        && expected > 0
+        && total_written < expected
+    {
+        drop(file);
+        return Err(format!(
+            "SABR audio stream truncated ({total_written} of {expected} bytes)"
+        ));
+    }
+
+    if let Err(err) = file.flush() {
+        drop(file);
+        return Err(format!("failed to flush temporary file: {err}"));
+    }
+    drop(file);
+
+    if cancel.is_cancelled() {
+        return Err("SABR download cancelled".to_owned());
+    }
+
+    if let Err(err) = std::fs::rename(&part_path, &dest_path) {
+        return Err(format!("failed to finalize download file: {err}"));
+    }
+    part_guard.disarm();
+
+    Ok(dest_path)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_sabr_to_file(
+    track: &Track,
+    sabr_params: pear_audio::SabrStreamParams,
+    content_length: Option<u64>,
+    mime_type: String,
+    ext: &str,
+    output_dir: &Path,
+    http_client: reqwest::Client,
+    provider: Arc<dyn pear_ytm::YtmProvider>,
+    quality: AudioQuality,
+) -> Result<PathBuf, String> {
+    let cancel = pear_audio::StreamCancelToken::new(1, Arc::new(AtomicBool::new(false)));
+    let cancel_guard = CancelOnDrop(cancel.clone());
+    let runtime = tokio::runtime::Handle::current();
+    let url_resolver: Arc<dyn pear_audio::StreamUrlResolver> =
+        Arc::new(pear_ytm::YtmStreamUrlResolver::new(provider, quality));
+
+    let mut sabr_stream = pear_audio::SabrAudioStream::open_with_cancel(
+        track.id.clone(),
+        sabr_params,
+        content_length,
+        Some(mime_type),
+        http_client,
+        runtime,
+        pear_audio::StreamConfig::default(),
+        Some(url_resolver),
+        cancel.clone(),
+    )
+    .map_err(|err| format!("failed to open SABR stream: {err}"))?;
+
+    let dir_owned = output_dir.to_path_buf();
+    let track_owned = track.clone();
+    let ext_owned = ext.to_owned();
+    let writer_cancel = cancel.clone();
+
+    let mut writer_handle = tokio::task::spawn_blocking(move || {
+        write_reader_to_unique_file(
+            &mut sabr_stream,
+            &dir_owned,
+            &track_owned,
+            &ext_owned,
+            content_length,
+            &writer_cancel,
+        )
+    });
+
+    match tokio::time::timeout(SABR_DOWNLOAD_TIMEOUT, &mut writer_handle).await {
+        Ok(Ok(res)) => {
+            drop(cancel_guard);
+            res
+        }
+        Ok(Err(err)) => {
+            cancel.cancel();
+            Err(format!("SABR download writer task failed: {err}"))
+        }
+        Err(_) => {
+            cancel.cancel();
+            let _ = tokio::time::timeout(Duration::from_secs(2), writer_handle).await;
+            Err("SABR download timed out".to_owned())
+        }
+    }
+}
+
+async fn download_http_to_file(
+    track: &Track,
+    url: &str,
+    ext: &str,
+    output_dir: &Path,
+    http_client: &reqwest::Client,
+) -> Result<PathBuf, String> {
+    let user_agent = pear_audio::effective_stream_user_agent(url, "pear-rs/0.1");
 
     let mut response = http_client
-        .get(&stream.url)
+        .get(url)
         .header(reqwest::header::USER_AGENT, user_agent)
         .send()
         .await
@@ -442,21 +627,69 @@ async fn download_track_async(
         Ok(dest_path)
     });
 
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|err| format!("failed to read stream chunk: {err}"))?
-    {
-        if chunk_tx.send_async(Some(chunk.to_vec())).await.is_err() {
-            break;
+    let mut stream_err: Option<String> = None;
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                if chunk_tx.send_async(Some(chunk.to_vec())).await.is_err() {
+                    break;
+                }
+            }
+            Ok(None) => {
+                let _ = chunk_tx.send_async(None).await;
+                break;
+            }
+            Err(err) => {
+                stream_err = Some(format!("failed to read stream chunk: {err}"));
+                break;
+            }
         }
     }
-    let _ = chunk_tx.send_async(None).await;
     drop(chunk_tx);
 
-    let dest_path = writer_handle
+    let writer_res = writer_handle
         .await
-        .map_err(|err| format!("download writer task failed: {err}"))??;
+        .map_err(|err| format!("download writer task failed: {err}"))?;
+    if let Some(err) = stream_err {
+        return Err(err);
+    }
+    writer_res
+}
+
+async fn download_track_async(
+    track: &Track,
+    quality: AudioQuality,
+    embed_metadata: bool,
+    output_dir: &Path,
+    provider: Arc<dyn pear_ytm::YtmProvider>,
+    http_client: reqwest::Client,
+    cover_cache: Option<pear_storage::CoverCache>,
+) -> Result<PathBuf, String> {
+    let stream = provider
+        .resolve_audio_stream(&track.id, quality)
+        .await
+        .map_err(|err| format!("failed to resolve stream: {err}"))?;
+
+    let ext = extension_for_stream(&stream.mime_type, &stream.codec);
+    let dest_path = match select_download_transport(&stream)? {
+        DownloadTransport::Sabr(sabr_params) => {
+            download_sabr_to_file(
+                track,
+                *sabr_params,
+                stream.content_length,
+                stream.mime_type.clone(),
+                ext,
+                output_dir,
+                http_client.clone(),
+                Arc::clone(&provider),
+                quality,
+            )
+            .await?
+        }
+        DownloadTransport::Http { url } => {
+            download_http_to_file(track, &url, ext, output_dir, &http_client).await?
+        }
+    };
 
     if embed_metadata {
         let cover_bytes = fetch_cover_bytes(track, &http_client, cover_cache.as_ref()).await;
@@ -594,6 +827,171 @@ mod tests {
 
         drop(file1);
         drop(file2);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn select_download_transport_prefers_sabr_over_http_and_rejects_empty() -> Result<(), String> {
+        let sabr_params = pear_audio::SabrStreamParams {
+            abr_url: "https://example.invalid/sabr".to_owned(),
+            ustreamer_config: "AQID".to_owned(),
+            po_token: None,
+            itag: 251,
+            last_modified: 0,
+            xtags: None,
+            client_name: 1,
+            client_version: "2.0".to_owned(),
+        };
+        let sabr_stream = pear_ytm::ResolvedAudioStream {
+            url: String::new(),
+            mime_type: "audio/webm".to_owned(),
+            codec: "opus".to_owned(),
+            bitrate_bps: 160_000,
+            content_length: Some(1024),
+            duration_ms: Some(10_000),
+            is_opus: true,
+            sabr: Some(Box::new(sabr_params.clone())),
+        };
+        assert_eq!(
+            select_download_transport(&sabr_stream)?,
+            DownloadTransport::Sabr(Box::new(sabr_params))
+        );
+
+        let http_stream = pear_ytm::ResolvedAudioStream {
+            url: "https://example.invalid/audio.m4a".to_owned(),
+            mime_type: "audio/mp4".to_owned(),
+            codec: "mp4a.40.2".to_owned(),
+            bitrate_bps: 128_000,
+            content_length: Some(2048),
+            duration_ms: Some(10_000),
+            is_opus: false,
+            sabr: None,
+        };
+        assert_eq!(
+            select_download_transport(&http_stream)?,
+            DownloadTransport::Http {
+                url: "https://example.invalid/audio.m4a".to_owned(),
+            }
+        );
+
+        let empty_stream = pear_ytm::ResolvedAudioStream {
+            url: "   ".to_owned(),
+            ..http_stream
+        };
+        assert!(select_download_transport(&empty_stream).is_err());
+        Ok(())
+    }
+
+    struct FailingReader {
+        emitted: bool,
+    }
+
+    impl std::io::Read for FailingReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if !self.emitted {
+                self.emitted = true;
+                let data = b"partial-audio-data";
+                let n = data.len().min(buf.len());
+                buf[..n].copy_from_slice(&data[..n]);
+                Ok(n)
+            } else {
+                Err(std::io::Error::other("simulated SABR read failure"))
+            }
+        }
+    }
+
+    #[test]
+    fn write_reader_to_unique_file_removes_part_file_on_error_and_finalizes_on_ok()
+    -> Result<(), String> {
+        let dir = std::env::temp_dir().join(format!(
+            "pear-rs-dl-sabr-writer-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let track = sample_track();
+
+        let cancel = pear_audio::StreamCancelToken::new(1, Arc::new(AtomicBool::new(false)));
+
+        let mut failing = FailingReader { emitted: false };
+        let err = write_reader_to_unique_file(&mut failing, &dir, &track, "webm", None, &cancel);
+        assert!(err.is_err());
+        let remaining: Vec<_> = std::fs::read_dir(&dir)
+            .map_err(|e| e.to_string())?
+            .filter_map(Result::ok)
+            .collect();
+        assert!(
+            remaining.is_empty(),
+            "partial temp file must be removed on read error"
+        );
+
+        // Empty stream must fail and clean up .part file.
+        let mut empty_reader = Cursor::new(Vec::<u8>::new());
+        assert!(
+            write_reader_to_unique_file(&mut empty_reader, &dir, &track, "webm", None, &cancel)
+                .is_err()
+        );
+        let remaining_after_empty: Vec<_> = std::fs::read_dir(&dir)
+            .map_err(|e| e.to_string())?
+            .filter_map(Result::ok)
+            .collect();
+        assert!(remaining_after_empty.is_empty());
+
+        // Truncated stream (shorter than expected_len) must fail and clean up .part file.
+        let mut truncated_reader = Cursor::new(b"short".to_vec());
+        assert!(
+            write_reader_to_unique_file(
+                &mut truncated_reader,
+                &dir,
+                &track,
+                "webm",
+                Some(1024),
+                &cancel,
+            )
+            .is_err()
+        );
+        let remaining_after_trunc: Vec<_> = std::fs::read_dir(&dir)
+            .map_err(|e| e.to_string())?
+            .filter_map(Result::ok)
+            .collect();
+        assert!(remaining_after_trunc.is_empty());
+
+        // Cancelled token must abort before finalizing and clean up .part file.
+        let cancelled = pear_audio::StreamCancelToken::new(2, Arc::new(AtomicBool::new(false)));
+        cancelled.cancel();
+        let mut cancel_reader = Cursor::new(b"complete-sabr-payload".to_vec());
+        assert!(
+            write_reader_to_unique_file(
+                &mut cancel_reader,
+                &dir,
+                &track,
+                "webm",
+                None,
+                &cancelled,
+            )
+            .is_err()
+        );
+        let remaining_after_cancel: Vec<_> = std::fs::read_dir(&dir)
+            .map_err(|e| e.to_string())?
+            .filter_map(Result::ok)
+            .collect();
+        assert!(remaining_after_cancel.is_empty());
+
+        let payload = b"complete-sabr-payload";
+        let mut ok_reader = Cursor::new(payload.to_vec());
+        let dest = write_reader_to_unique_file(
+            &mut ok_reader,
+            &dir,
+            &track,
+            "webm",
+            Some(payload.len() as u64),
+            &cancel,
+        )?;
+        assert!(dest.exists());
+        assert_eq!(dest.extension().and_then(|e| e.to_str()), Some("webm"));
+        let content = std::fs::read(&dest).map_err(|e| e.to_string())?;
+        assert_eq!(content, payload);
+
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }

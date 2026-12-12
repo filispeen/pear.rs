@@ -18,6 +18,7 @@ use pear_core::{
 use pear_plugins::{
     PluginContext, PluginManager, SharedLyricsStore, builtin_secret_setting_keys,
     new_shared_lyrics_store, plugin_secret_key, register_builtin_plugins,
+    silence_skip_speed_multiplier,
 };
 use pear_storage::{AppPaths, ConfigStore, CoverCache, SecretVault, StorageDb};
 use pear_ytm::{
@@ -34,6 +35,7 @@ use tracing::{debug, info, warn};
 const COVER_CACHE_MAX_BYTES: u64 = 128 * 1024 * 1024;
 const COVER_CACHE_MAX_DIMENSION: u32 = 512;
 const INITIAL_FEED_TRACK_LIMIT: usize = 25;
+const METADATA_CACHE_MAX_AGE_SECS: i64 = 7 * 24 * 60 * 60;
 
 /// Boxed future returned by [`ExternalAuthDriver::start_browser_sign_in`].
 pub type BrowserSignInFuture =
@@ -442,6 +444,9 @@ enum PersistOp {
         track: Box<Track>,
         status: LikeStatus,
     },
+    PruneMetadataCache {
+        max_age_secs: i64,
+    },
 }
 
 struct AppController {
@@ -461,6 +466,7 @@ struct AppController {
     snapshot: PlayerSnapshot,
     active_loaded_track: Option<TrackId>,
     pending_load_track: Option<TrackId>,
+    silence_skip_active: bool,
     load_generation: u64,
     crossfade_generation: u64,
     radio_generation: u64,
@@ -517,6 +523,17 @@ impl AppController {
                     PersistOp::SetTrackRating { track, status } => {
                         if let Err(err) = persist_db.set_track_rating(&track, status) {
                             warn!(%err, track_id = %track.id, "failed to persist track rating");
+                        }
+                    }
+                    PersistOp::PruneMetadataCache { max_age_secs } => {
+                        match persist_db.prune_metadata_cache(max_age_secs) {
+                            Ok(removed) if removed > 0 => {
+                                debug!(removed, max_age_secs, "pruned stale metadata cache entries");
+                            }
+                            Ok(_) => {}
+                            Err(err) => {
+                                warn!(%err, "failed to prune metadata cache");
+                            }
                         }
                     }
                 }
@@ -643,6 +660,7 @@ impl AppController {
             snapshot,
             active_loaded_track: None,
             pending_load_track: None,
+            silence_skip_active: false,
             load_generation: 0,
             crossfade_generation: 0,
             radio_generation: 0,
@@ -740,7 +758,45 @@ impl AppController {
         self.publish_queue_and_state();
         self.bus
             .publish_event(AppEvent::PluginsStateChanged(self.plugin_manager.export_config()));
+        self.enqueue_prune_metadata_cache(METADATA_CACHE_MAX_AGE_SECS);
         self.enqueue_auth_op(AuthOp::Initialize);
+    }
+
+    fn enqueue_prune_metadata_cache(&self, max_age_secs: i64) {
+        if let Some(tx) = &self.persist_tx {
+            let _ = tx.send(PersistOp::PruneMetadataCache { max_age_secs });
+        }
+    }
+
+    fn effective_playback_speed(&self) -> f32 {
+        let base = self.snapshot.playback_speed.clamp(0.25, 4.0);
+        if self.silence_skip_active && self.plugin_manager.is_enabled("skip-silences") {
+            let multiplier = self
+                .plugin_manager
+                .settings("skip-silences")
+                .map_or(2.5, silence_skip_speed_multiplier);
+            (base * multiplier).clamp(0.25, 4.0)
+        } else {
+            base
+        }
+    }
+
+    fn apply_effective_playback_speed(&mut self) {
+        if !self.plugin_manager.is_enabled("skip-silences") {
+            self.silence_skip_active = false;
+        }
+        let speed = self.effective_playback_speed();
+        let _ = self.deps.audio.set_playback_speed(speed);
+    }
+
+    fn reset_silence_skip(&mut self) {
+        if self.silence_skip_active {
+            self.silence_skip_active = false;
+            let _ = self
+                .deps
+                .audio
+                .set_playback_speed(self.snapshot.playback_speed.clamp(0.25, 4.0));
+        }
     }
 
     fn enqueue_auth_op(&self, op: AuthOp) {
@@ -1491,6 +1547,7 @@ impl AppController {
     }
 
     fn start_loading_current_track(&mut self) {
+        self.reset_silence_skip();
         self.invalidate_crossfade();
         self.load_generation = self.load_generation.wrapping_add(1);
         self.autoplay_generation = self.autoplay_generation.wrapping_add(1);
@@ -1596,6 +1653,7 @@ impl AppController {
                 }
             }
             AppCommand::Stop => {
+                self.reset_silence_skip();
                 self.invalidate_crossfade();
                 self.invalidate_pending_radio_and_autoplay();
                 self.load_generation = self.load_generation.wrapping_add(1);
@@ -1621,6 +1679,7 @@ impl AppController {
                 self.invalidate_pending_radio_and_autoplay();
                 self.sync_live_position();
                 if self.snapshot.position_ms > 3_000 && self.active_loaded_track.is_some() {
+                    self.reset_silence_skip();
                     if let Err(err) = self.deps.audio.seek(0) {
                         self.report_error(err.to_string());
                     } else {
@@ -1633,6 +1692,7 @@ impl AppController {
                 }
             }
             AppCommand::SeekTo { position_ms } => {
+                self.reset_silence_skip();
                 self.invalidate_crossfade();
                 let target = if self.snapshot.duration_ms > 0 {
                     position_ms.min(self.snapshot.duration_ms)
@@ -1676,7 +1736,7 @@ impl AppController {
                     self.sync_live_position();
                     self.snapshot.playback_speed = valid;
                     self.config.audio.playback_speed = valid;
-                    let _ = self.deps.audio.set_playback_speed(valid);
+                    self.apply_effective_playback_speed();
                     self.persist_config_async();
                     self.publish_state();
                 }
@@ -1891,6 +1951,9 @@ impl AppController {
                     .set_enabled(&plugin_id, enabled, &self.plugin_ctx)
                 {
                     Ok(_) => {
+                        if plugin_id == "skip-silences" && !enabled {
+                            self.reset_silence_skip();
+                        }
                         self.config.plugins = self.plugin_manager.export_config();
                         self.persist_config_async();
                         self.bus
@@ -1914,6 +1977,9 @@ impl AppController {
                     .update_setting(&plugin_id, &key, value, &self.plugin_ctx)
                 {
                     Ok(_) => {
+                        if plugin_id == "skip-silences" && self.silence_skip_active {
+                            self.apply_effective_playback_speed();
+                        }
                         self.config.plugins = self.plugin_manager.export_config();
                         self.persist_config_async();
                         self.bus.publish_event(AppEvent::PluginsStateChanged(
@@ -2051,10 +2117,7 @@ impl AppController {
                     .set_quality(self.config.audio.audio_quality);
                 let _ = self.deps.audio.set_volume(self.config.audio.volume);
                 let _ = self.deps.audio.set_muted(self.config.audio.muted);
-                let _ = self
-                    .deps
-                    .audio
-                    .set_playback_speed(self.config.audio.playback_speed);
+                self.apply_effective_playback_speed();
                 if device_changed {
                     match self
                         .deps
@@ -2433,6 +2496,9 @@ impl AppController {
                 if matches!(status, PlaybackStatus::Playing | PlaybackStatus::Error) {
                     self.pending_load_track = None;
                 }
+                if !matches!(status, PlaybackStatus::Playing) {
+                    self.reset_silence_skip();
+                }
                 self.snapshot.status = status;
                 self.snapshot.position_ms = position_ms;
                 if duration_ms > 0 {
@@ -2456,6 +2522,7 @@ impl AppController {
                 }
             }
             AudioEngineEvent::TrackEnded => {
+                self.reset_silence_skip();
                 let finished = self.snapshot.current_track.clone();
                 if let Some(track) = finished.clone() {
                     let played_ms = self.snapshot.duration_ms.max(self.snapshot.position_ms);
@@ -2581,6 +2648,7 @@ impl AppController {
                 track_id,
                 duration_ms,
             } => {
+                self.reset_silence_skip();
                 debug!(?track_id, duration_ms, "crossfade completed");
                 if let (Some(completed_id), Some(next)) =
                     (track_id.as_ref(), self.queue.peek_next())
@@ -2618,7 +2686,26 @@ impl AppController {
                 }
             }
             AudioEngineEvent::SilenceChanged(is_silent) => {
-                debug!(is_silent, "silence detector state changed");
+                let should_skip = is_silent
+                    && self.plugin_manager.is_enabled("skip-silences")
+                    && matches!(self.snapshot.status, PlaybackStatus::Playing);
+                if should_skip {
+                    if !self.silence_skip_active {
+                        self.silence_skip_active = true;
+                        self.apply_effective_playback_speed();
+                        debug!(
+                            effective_speed = self.effective_playback_speed(),
+                            base_speed = self.snapshot.playback_speed,
+                            "skip-silences accelerated playback during silence"
+                        );
+                    }
+                } else if self.silence_skip_active {
+                    self.reset_silence_skip();
+                    debug!(
+                        base_speed = self.snapshot.playback_speed,
+                        "skip-silences restored base playback speed"
+                    );
+                }
             }
             AudioEngineEvent::OutputDeviceChanged { device_id, format } => {
                 info!(?device_id, ?format, "audio output device changed");
@@ -2627,6 +2714,7 @@ impl AppController {
     }
 
     fn report_error(&mut self, message: String) {
+        self.reset_silence_skip();
         warn!(error = %message, "playback error");
         self.snapshot.status = PlaybackStatus::Error;
         self.snapshot.error_message = Some(message.clone());
@@ -5574,6 +5662,135 @@ mod tests {
         let (done_tx, done_rx) = flume::bounded(1);
         bus.send_command(AppCommand::Shutdown(done_tx))?;
         let _ = tokio::time::timeout(Duration::from_secs(2), done_rx.recv_async()).await;
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn skip_silences_accelerates_and_restores_across_edge_cases() -> anyhow::Result<()> {
+        let handle = Handle::current();
+        let (bus, _cmd_rx) = EventBus::new();
+        let (deps, root) = make_test_deps(&handle, &bus)?;
+        let (internal_tx, _internal_rx) = flume::unbounded();
+        let mut ctrl = AppController::new(handle, bus, AppConfig::default(), deps, internal_tx);
+
+        ctrl.handle_command(AppCommand::SetPluginEnabled {
+            plugin_id: "skip-silences".to_owned(),
+            enabled: true,
+        });
+        ctrl.handle_command(AppCommand::UpdatePluginSetting {
+            plugin_id: "skip-silences".to_owned(),
+            key: "speed_multiplier".to_owned(),
+            value: serde_json::json!(2.0),
+        });
+        ctrl.snapshot.status = PlaybackStatus::Playing;
+        ctrl.snapshot.playback_speed = 1.25;
+
+        // Silence starts -> effective speed scales base speed (1.25 * 2.0 = 2.5).
+        ctrl.handle_audio_event(AudioEngineEvent::SilenceChanged(true));
+        assert!(ctrl.silence_skip_active);
+        assert!((ctrl.effective_playback_speed() - 2.5).abs() < 1e-5);
+        assert!((ctrl.snapshot.playback_speed - 1.25).abs() < 1e-5);
+
+        // Updating speed_multiplier during active silence immediately rescales.
+        ctrl.handle_command(AppCommand::UpdatePluginSetting {
+            plugin_id: "skip-silences".to_owned(),
+            key: "speed_multiplier".to_owned(),
+            value: serde_json::json!(2.5),
+        });
+        assert!(ctrl.silence_skip_active);
+        assert!((ctrl.effective_playback_speed() - 3.125).abs() < 1e-5);
+
+        // User changes base speed while skipping silence -> rescales and restores to new base.
+        ctrl.handle_command(AppCommand::SetPlaybackSpeed(1.5));
+        assert!(ctrl.silence_skip_active);
+        assert!((ctrl.effective_playback_speed() - 3.75).abs() < 1e-5);
+
+        ctrl.handle_audio_event(AudioEngineEvent::SilenceChanged(false));
+        assert!(!ctrl.silence_skip_active);
+        assert!((ctrl.effective_playback_speed() - 1.5).abs() < 1e-5);
+
+        // Stop during active silence clears accelerated state.
+        ctrl.handle_audio_event(AudioEngineEvent::SilenceChanged(true));
+        assert!(ctrl.silence_skip_active);
+        ctrl.handle_command(AppCommand::Stop);
+        assert!(!ctrl.silence_skip_active);
+        assert!((ctrl.effective_playback_speed() - 1.5).abs() < 1e-5);
+
+        // SeekTo during active silence clears accelerated state.
+        ctrl.snapshot.status = PlaybackStatus::Playing;
+        ctrl.handle_audio_event(AudioEngineEvent::SilenceChanged(true));
+        assert!(ctrl.silence_skip_active);
+        ctrl.handle_command(AppCommand::SeekTo { position_ms: 5_000 });
+        assert!(!ctrl.silence_skip_active);
+
+        // TrackChanged / TrackEnded clears accelerated state.
+        ctrl.handle_audio_event(AudioEngineEvent::SilenceChanged(true));
+        assert!(ctrl.silence_skip_active);
+        ctrl.handle_audio_event(AudioEngineEvent::TrackEnded);
+        assert!(!ctrl.silence_skip_active);
+
+        // AudioEngineEvent::Error during active silence clears accelerated state.
+        ctrl.snapshot.status = PlaybackStatus::Playing;
+        ctrl.handle_audio_event(AudioEngineEvent::SilenceChanged(true));
+        assert!(ctrl.silence_skip_active);
+        ctrl.handle_audio_event(AudioEngineEvent::Error("simulated decode error".to_owned()));
+        assert!(!ctrl.silence_skip_active);
+        assert!((ctrl.effective_playback_speed() - 1.5).abs() < 1e-5);
+
+        // Disabling skip-silences plugin on the fly clears accelerated state.
+        ctrl.snapshot.status = PlaybackStatus::Playing;
+        ctrl.handle_audio_event(AudioEngineEvent::SilenceChanged(true));
+        assert!(ctrl.silence_skip_active);
+        ctrl.handle_command(AppCommand::SetPluginEnabled {
+            plugin_id: "skip-silences".to_owned(),
+            enabled: false,
+        });
+        assert!(!ctrl.silence_skip_active);
+        assert!((ctrl.effective_playback_speed() - 1.5).abs() < 1e-5);
+
+        ctrl.persist_tx.take();
+        ctrl.secret_tx.take();
+        ctrl.auth_tx.take();
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn persist_worker_prunes_metadata_cache_on_empty_and_populated_db() -> anyhow::Result<()> {
+        let handle = Handle::current();
+        let (bus, _cmd_rx) = EventBus::new();
+        let (deps, root) = make_test_deps(&handle, &bus)?;
+        let db = deps.db.clone();
+        let (internal_tx, _internal_rx) = flume::unbounded();
+        let mut ctrl = AppController::new(handle, bus, AppConfig::default(), deps, internal_tx);
+
+        // Empty DB prune succeeds cleanly.
+        ctrl.enqueue_prune_metadata_cache(METADATA_CACHE_MAX_AGE_SECS);
+
+        // Populate a track, verify retention under 7-day TTL, then prune it with max_age_secs = 0.
+        let track = Track::new(TrackId::new("prune-1"), "Cached Track");
+        db.upsert_track(&track)?;
+        ctrl.enqueue_prune_metadata_cache(METADATA_CACHE_MAX_AGE_SECS);
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert!(
+            db.get_track(&TrackId::new("prune-1"))?.is_some(),
+            "fresh track cache entry must be retained under 7-day TTL"
+        );
+        ctrl.enqueue_prune_metadata_cache(0);
+
+        // Close worker channel and await persist_handle to ensure all ops finished without error.
+        ctrl.persist_tx.take();
+        if let Some(h) = ctrl.persist_handle.take() {
+            h.await?;
+        }
+        assert!(
+            db.get_track(&TrackId::new("prune-1"))?.is_none(),
+            "stale track cache entry must be pruned when max_age_secs = 0"
+        );
+
+        ctrl.secret_tx.take();
+        ctrl.auth_tx.take();
         let _ = std::fs::remove_dir_all(&root);
         Ok(())
     }

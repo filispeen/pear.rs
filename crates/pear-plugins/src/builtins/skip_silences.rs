@@ -28,6 +28,18 @@ pub const SKIP_SILENCES_SCHEMA: &[SettingField] = &[
             unit: "ms",
         },
     },
+    SettingField {
+        key: "speed_multiplier",
+        label: "Silence Skip Speed",
+        description: "Playback speed multiplier applied while skipping silent passages.",
+        kind: SettingKind::Float {
+            default: 2.5,
+            min: 1.5,
+            max: 4.0,
+            step: 0.25,
+            unit: "x",
+        },
+    },
 ];
 
 /// Builds a [`SilenceConfig`] from validated plugin settings.
@@ -39,6 +51,17 @@ pub fn build_silence_config(enabled: bool, settings: &PluginSettings) -> Silence
         enabled,
         threshold_db,
         min_duration_ms: u32::try_from(min_ms).unwrap_or(400),
+    }
+}
+
+/// Returns the validated playback speed multiplier applied during detected silence.
+#[must_use]
+pub fn silence_skip_speed_multiplier(settings: &PluginSettings) -> f32 {
+    let raw = settings.get_f64("speed_multiplier", 2.5) as f32;
+    if raw.is_finite() {
+        raw.clamp(1.5, 4.0)
+    } else {
+        2.5
     }
 }
 
@@ -133,5 +156,20 @@ mod tests {
             Some(DspCommand::SetSilenceDetector(cfg)) => assert!(!cfg.enabled),
             other => panic!("expected disabled SetSilenceDetector, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn silence_skip_speed_multiplier_clamps_and_defaults() {
+        let mut settings = PluginSettings::from_schema(SKIP_SILENCES_SCHEMA);
+        assert!((silence_skip_speed_multiplier(&settings) - 2.5).abs() < 1e-5);
+
+        settings.set_raw("speed_multiplier", json!(0.5));
+        assert!((silence_skip_speed_multiplier(&settings) - 1.5).abs() < 1e-5);
+
+        settings.set_raw("speed_multiplier", json!(9.0));
+        assert!((silence_skip_speed_multiplier(&settings) - 4.0).abs() < 1e-5);
+
+        settings.set_raw("speed_multiplier", json!(3.25));
+        assert!((silence_skip_speed_multiplier(&settings) - 3.25).abs() < 1e-5);
     }
 }

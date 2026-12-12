@@ -10,6 +10,7 @@ use reqwest::{Client, StatusCode, header};
 use serde::{Deserialize, Serialize};
 use symphonia::core::io::MediaSource;
 use tokio::runtime::Handle;
+use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tracing::{debug, trace, warn};
 
@@ -80,6 +81,8 @@ struct SabrBufferState {
     download_complete: bool,
     fatal_error: Option<SabrFatalError>,
     last_expired_status: Option<u16>,
+    seek_target: Option<u64>,
+    seek_epoch: u64,
 }
 
 impl SabrBufferState {
@@ -93,7 +96,17 @@ impl SabrBufferState {
             download_complete: false,
             fatal_error: None,
             last_expired_status: None,
+            seek_target: None,
+            seek_epoch: 0,
         }
+    }
+
+    fn contains_offset(&self, offset: u64) -> bool {
+        if let Some((&chunk_start, chunk_data)) = self.chunks.range(..=offset).next_back() {
+            let chunk_end = chunk_start.saturating_add(chunk_data.len() as u64);
+            return offset < chunk_end;
+        }
+        false
     }
 
     /// Inserts a byte slice at `start`, trimming or subsuming overlapping chunks
@@ -147,6 +160,9 @@ impl SabrBufferState {
             self.chunks.insert(start, data);
             self.cached_bytes = self.cached_bytes.saturating_add(len);
             self.received_end = self.received_end.max(end);
+            if self.seek_target.is_some_and(|target| self.contains_offset(target)) {
+                self.seek_target = None;
+            }
         }
     }
 }
@@ -175,6 +191,7 @@ fn is_contiguous_from_zero(chunks: &BTreeMap<u64, Bytes>, target_len: u64) -> bo
 pub(crate) struct SabrSharedState {
     inner: Mutex<SabrBufferState>,
     ready_cv: Condvar,
+    seek_notify: Notify,
 }
 
 impl SabrSharedState {
@@ -182,6 +199,7 @@ impl SabrSharedState {
         Self {
             inner: Mutex::new(SabrBufferState::new(declared_len, mime_type)),
             ready_cv: Condvar::new(),
+            seek_notify: Notify::new(),
         }
     }
 
@@ -353,6 +371,9 @@ impl Read for SabrAudioStream {
 
 impl Seek for SabrAudioStream {
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        if self.cancel.is_cancelled() {
+            return Err(io::Error::other(AudioError::Cancelled));
+        }
         let next = match pos {
             SeekFrom::Start(offset) => offset,
             SeekFrom::Current(delta) => self.pos.checked_add_signed(delta).ok_or_else(|| {
@@ -371,13 +392,32 @@ impl Seek for SabrAudioStream {
             }
         };
         self.pos = next;
+        let should_notify = {
+            let mut state = self.shared.lock();
+            if state.contains_offset(next) {
+                state.seek_target = None;
+                false
+            } else if !state.download_complete
+                && state.declared_len.is_none_or(|total| next < total)
+            {
+                state.seek_target = Some(next);
+                state.seek_epoch = state.seek_epoch.wrapping_add(1);
+                true
+            } else {
+                state.seek_target = None;
+                false
+            }
+        };
+        if should_notify {
+            self.shared.seek_notify.notify_one();
+        }
         Ok(next)
     }
 }
 
 impl MediaSource for SabrAudioStream {
     fn is_seekable(&self) -> bool {
-        false
+        self.shared.total_len().is_some()
     }
 
     fn byte_len(&self) -> Option<u64> {
@@ -621,9 +661,33 @@ async fn run_sabr_fetch_loop(
         total_requests = total_requests.saturating_add(1);
 
         let buffered_range = compute_contiguous_buffered_range(&buffered_segments);
-        let player_time_ms = buffered_range
+        let mut player_time_ms = buffered_range
             .as_ref()
             .map_or(0, BufferedRangeProto::end_time_ms);
+        let mut effective_buffered_range = buffered_range.as_ref();
+        let seen_seek_epoch = {
+            let mut state = shared.lock();
+            if let Some(target) = state.seek_target {
+                if state.contains_offset(target) {
+                    state.seek_target = None;
+                } else if let (Some(total), Some(total_ms)) = (state.declared_len, end_time_ms)
+                    && total > 0
+                    && total_ms > 0
+                {
+                    let clamped_target = target.min(total);
+                    let estimated_ms = ((u128::from(clamped_target)
+                        .saturating_mul(u128::from(total_ms)))
+                        / u128::from(total))
+                        .min(u128::from(total_ms)) as u64;
+                    if target >= state.received_end && estimated_ms > player_time_ms {
+                        player_time_ms = estimated_ms;
+                        // Omit contiguous-from-1 buffered_range when jumping ahead so SABR serves the sought region.
+                        effective_buffered_range = None;
+                    }
+                }
+            }
+            state.seek_epoch
+        };
         let request_body = encode_abr_request(
             &params,
             &ustreamer_config,
@@ -631,7 +695,7 @@ async fn run_sabr_fetch_loop(
             &playback_cookie,
             &sabr_contexts,
             &active_sabr_context_types,
-            buffered_range.as_ref(),
+            effective_buffered_range,
             init_received,
             player_time_ms,
         );
@@ -1238,10 +1302,30 @@ async fn run_sabr_fetch_loop(
                 backoff_ms = sleep_ms,
                 "sleeping per SABR NEXT_REQUEST_POLICY backoff"
             );
-            if run_cancellable(&cancel, tokio::time::sleep(Duration::from_millis(sleep_ms)))
-                .await
-                .is_none()
-            {
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(sleep_ms);
+            let sleep_or_seek = async {
+                loop {
+                    {
+                        let state = shared.lock();
+                        if state.seek_target.is_some() && state.seek_epoch != seen_seek_epoch {
+                            debug!(track_id = %track_id, "woke SABR backoff early for pending seek");
+                            break;
+                        }
+                    }
+                    let now = tokio::time::Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    let seek_wake = shared.seek_notify.notified();
+                    tokio::select! {
+                        () = tokio::time::sleep_until(deadline) => break,
+                        () = seek_wake => {
+                            // Re-check loop condition to ignore stale permits when seek_target is None.
+                        }
+                    }
+                }
+            };
+            if run_cancellable(&cancel, sleep_or_seek).await.is_none() {
                 break;
             }
         }
@@ -2644,7 +2728,7 @@ mod tests {
             cancel,
         )?;
         let handle = stream.buffer_handle();
-        assert!(!stream.is_seekable());
+        assert!(stream.is_seekable());
         assert_eq!(handle.mime_type().as_deref(), Some("audio/webm"));
 
         let mut all = Vec::new();
@@ -3809,5 +3893,261 @@ mod tests {
         let hdr = decode_media_header(&truncated_hdr);
         assert_eq!(hdr.time_range, None);
         assert_eq!(hdr.itag, 0);
+    }
+
+    #[test]
+    fn sabr_stream_is_seekable_reflects_known_length_and_handles_end_seek() -> AudioResult<()> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(AudioError::Io)?;
+        let client = Client::builder()
+            .no_proxy()
+            .build()
+            .map_err(|e| AudioError::Network(e.to_string()))?;
+
+        // Unknown length: not seekable, SeekFrom::End returns Unsupported.
+        let cancel = StreamCancelToken::new(1, Arc::new(AtomicBool::new(false)));
+        let params = SabrStreamParams {
+            abr_url: "http://127.0.0.1:1/videoplayback?sabr=1".to_owned(),
+            ustreamer_config: "AQID".to_owned(),
+            po_token: None,
+            itag: 251,
+            last_modified: 0,
+            xtags: None,
+            client_name: 1,
+            client_version: "2.20261001.00.00".to_owned(),
+        };
+        let mut stream = SabrAudioStream::open_with_cancel(
+            TrackId::new("sabr-unknown-len"),
+            params,
+            None,
+            Some("audio/webm".to_owned()),
+            client,
+            rt.handle().clone(),
+            StreamConfig::default(),
+            None,
+            cancel.clone(),
+        )?;
+        assert!(!stream.is_seekable());
+        let end_err = stream.seek(SeekFrom::End(-4));
+        assert!(
+            matches!(end_err, Err(ref e) if e.kind() == io::ErrorKind::Unsupported),
+            "expected Unsupported for SeekFrom::End when length is unknown"
+        );
+        cancel.cancel();
+        let cancelled_err = stream.seek(SeekFrom::Start(0));
+        assert!(cancelled_err.is_err(), "seek on cancelled stream must fail");
+        Ok(())
+    }
+
+    #[test]
+    fn sabr_stream_seek_forward_outside_cache_and_backward_within_cache() -> AudioResult<()> {
+        let part1: Vec<u8> = (0u8..128).collect();
+        let part2: Vec<u8> = (128u8..=255).collect();
+        let mut expected = Vec::with_capacity(256);
+        expected.extend_from_slice(&part1);
+        expected.extend_from_slice(&part2);
+        let total_len = expected.len() as u64;
+
+        let build_ump = |header_id: u32,
+                         start_range: u64,
+                         is_init: bool,
+                         seq: u64,
+                         payload: &[u8],
+                         include_fim_and_backoff: bool| {
+            let mut ump = Vec::new();
+            if include_fim_and_backoff {
+                let mut fmt_id = Vec::new();
+                pb_write_varint_field(&mut fmt_id, 1, 251);
+                let mut fim = Vec::new();
+                pb_write_bytes_field(&mut fim, 2, &fmt_id);
+                pb_write_varint_field(&mut fim, 3, 10_000); // end_time_ms = 10_000
+                pb_write_varint_field(&mut fim, 4, 1);
+                write_ump_part(&mut ump, UMP_PART_FORMAT_INIT_METADATA, &fim);
+
+                let mut policy = Vec::new();
+                pb_write_varint_field(&mut policy, 4, 2_000); // 2s backoff, woken early by seek
+                write_ump_part(&mut ump, UMP_PART_NEXT_REQUEST_POLICY, &policy);
+            }
+            let mut mh = Vec::new();
+            pb_write_varint_field(&mut mh, 1, u64::from(header_id));
+            pb_write_varint_field(&mut mh, 3, 251);
+            pb_write_varint_field(&mut mh, 6, start_range);
+            if is_init {
+                pb_write_varint_field(&mut mh, 8, 1);
+            }
+            pb_write_varint_field(&mut mh, 9, seq);
+            pb_write_varint_field(&mut mh, 12, 5_000);
+            pb_write_varint_field(&mut mh, 14, total_len);
+            write_ump_part(&mut ump, UMP_PART_MEDIA_HEADER, &mh);
+
+            let mut media = Vec::new();
+            write_ump_varint(&mut media, header_id);
+            media.extend_from_slice(payload);
+            write_ump_part(&mut ump, UMP_PART_MEDIA, &media);
+
+            let mut mend = Vec::new();
+            write_ump_varint(&mut mend, header_id);
+            write_ump_part(&mut ump, UMP_PART_MEDIA_END, &mend);
+            ump
+        };
+        let ump1 = build_ump(1, 0, true, 0, &part1, true);
+        let ump2 = build_ump(2, 128, false, 1, &part2, false);
+
+        let listener = TcpListener::bind("127.0.0.1:0").map_err(AudioError::Io)?;
+        let addr = listener.local_addr().map_err(AudioError::Io)?;
+        listener.set_nonblocking(true).map_err(AudioError::Io)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+
+        let srv = std::thread::spawn(move || {
+            let mut req_idx = 0usize;
+            while !stop_srv.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut sock, _)) => {
+                        let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = [0u8; 4096];
+                        let _ = sock.read(&mut buf);
+                        let body = if req_idx == 0 { &ump1 } else { &ump2 };
+                        req_idx += 1;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.yt-ump\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes());
+                        let _ = sock.write_all(body);
+                    }
+                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .map_err(AudioError::Io)?;
+        let client = Client::builder()
+            .no_proxy()
+            .build()
+            .map_err(|e| AudioError::Network(e.to_string()))?;
+
+        let params = SabrStreamParams {
+            abr_url: format!("http://{addr}/videoplayback?sabr=1"),
+            ustreamer_config: "AQID".to_owned(),
+            po_token: None,
+            itag: 251,
+            last_modified: 0,
+            xtags: None,
+            client_name: 1,
+            client_version: "2.20261001.00.00".to_owned(),
+        };
+        let cancel = StreamCancelToken::new(1, Arc::new(AtomicBool::new(false)));
+        let mut stream = SabrAudioStream::open_with_cancel(
+            TrackId::new("sabr-seek-test"),
+            params,
+            Some(total_len),
+            Some("audio/webm".to_owned()),
+            client,
+            rt.handle().clone(),
+            StreamConfig::default(),
+            None,
+            cancel,
+        )?;
+        assert!(stream.is_seekable());
+
+        // Seek forward into uncached second chunk and read once it arrives.
+        let pos = stream.seek(SeekFrom::Start(200))?;
+        assert_eq!(pos, 200);
+        let mut ahead = [0u8; 16];
+        stream.read_exact(&mut ahead)?;
+        assert_eq!(&ahead[..], &expected[200..216]);
+
+        // Seek backward into cached first chunk.
+        let back = stream.seek(SeekFrom::Start(16))?;
+        assert_eq!(back, 16);
+        let mut earlier = [0u8; 16];
+        stream.read_exact(&mut earlier)?;
+        assert_eq!(&earlier[..], &expected[16..32]);
+
+        stop.store(true, Ordering::Release);
+        let _ = srv.join();
+        Ok(())
+    }
+
+    #[test]
+    fn sabr_stream_cancel_unblocks_waiting_seek_read() -> AudioResult<()> {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(AudioError::Io)?;
+        let addr = listener.local_addr().map_err(AudioError::Io)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let srv = std::thread::spawn(move || {
+            let _ = listener.set_nonblocking(true);
+            while !stop_srv.load(std::sync::atomic::Ordering::Acquire) {
+                if let Ok((sock, _)) = listener.accept() {
+                    // Hold connection open without responding until stopped.
+                    while !stop_srv.load(std::sync::atomic::Ordering::Acquire) {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    drop(sock);
+                } else {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        });
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .map_err(AudioError::Io)?;
+        let client = Client::builder()
+            .no_proxy()
+            .build()
+            .map_err(|e| AudioError::Network(e.to_string()))?;
+
+        let params = SabrStreamParams {
+            abr_url: format!("http://{addr}/videoplayback?sabr=1"),
+            ustreamer_config: "AQID".to_owned(),
+            po_token: None,
+            itag: 251,
+            last_modified: 0,
+            xtags: None,
+            client_name: 1,
+            client_version: "2.20261001.00.00".to_owned(),
+        };
+        let cancel = StreamCancelToken::new(1, Arc::new(AtomicBool::new(false)));
+        let mut stream = SabrAudioStream::open_with_cancel(
+            TrackId::new("sabr-seek-cancel"),
+            params,
+            Some(1024),
+            Some("audio/webm".to_owned()),
+            client,
+            rt.handle().clone(),
+            StreamConfig::default(),
+            None,
+            cancel.clone(),
+        )?;
+
+        let pos = stream.seek(SeekFrom::Start(512))?;
+        assert_eq!(pos, 512);
+
+        let cancel_trigger = cancel.clone();
+        let canceller = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(40));
+            cancel_trigger.cancel();
+        });
+
+        let mut buf = [0u8; 16];
+        let err = stream.read(&mut buf);
+        assert!(err.is_err(), "cancelled read after seek must return error");
+        let _ = canceller.join();
+        stop.store(true, std::sync::atomic::Ordering::Release);
+        let _ = srv.join();
+        Ok(())
     }
 }
