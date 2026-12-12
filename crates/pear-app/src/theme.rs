@@ -8,6 +8,98 @@ pub fn pear_brand_accent() -> Hsla {
     hsla(348.0 / 360.0, 1.0, 0.50, 1.0)
 }
 
+/// Semantic surface and ink palette matching the YouTube Music desktop web client.
+#[derive(Debug, Clone, Copy)]
+pub struct YtmPalette {
+    pub is_dark: bool,
+    /// Primary page canvas (`#030303` in dark mode).
+    pub canvas: Hsla,
+    /// Left navigation guide surface (`#030303` in dark mode).
+    pub sidebar: Hsla,
+    /// Bottom player bar surface (`#212121` in dark mode).
+    pub player_bar: Hsla,
+    /// Secondary card/panel surface (`#121212` in dark mode).
+    pub surface: Hsla,
+    /// Elevated control/input surface (`#212121` in dark mode).
+    pub surface_elevated: Hsla,
+    /// Subtle hover overlay (`rgba(255,255,255,0.10)` in dark mode).
+    pub hover: Hsla,
+    /// Active/selected item fill (`rgba(255,255,255,0.15)` in dark mode).
+    pub active: Hsla,
+    /// Hairline divider (`rgba(255,255,255,0.12)` in dark mode).
+    pub divider: Hsla,
+    /// Search bar background (`#212121` in dark mode).
+    pub search_bg: Hsla,
+    /// Search bar border (`rgba(255,255,255,0.18)` in dark mode).
+    pub search_border: Hsla,
+    /// Unselected filter chip background.
+    pub chip_bg: Hsla,
+    /// Unselected filter chip hover background.
+    pub chip_hover: Hsla,
+    /// High-contrast pill background (white in dark mode, near-black in light mode).
+    pub pill_bg: Hsla,
+    /// High-contrast pill foreground (near-black in dark mode, white in light mode).
+    pub pill_fg: Hsla,
+    /// Primary ink.
+    pub text_primary: Hsla,
+    /// Secondary ink (artists, subtitles).
+    pub text_secondary: Hsla,
+    /// Muted ink (timestamps, tertiary metadata).
+    pub text_muted: Hsla,
+    /// YouTube Music brand red (`#FF0033`).
+    pub brand_red: Hsla,
+}
+
+/// Returns the YouTube Music surface palette derived from the active GPUI theme mode.
+#[must_use]
+pub fn ytm_palette(theme: &Theme) -> YtmPalette {
+    if theme.mode.is_dark() {
+        YtmPalette {
+            is_dark: true,
+            canvas: hsla(0.0, 0.0, 0.012, 1.0),
+            sidebar: hsla(0.0, 0.0, 0.012, 1.0),
+            player_bar: hsla(0.0, 0.0, 0.129, 1.0),
+            surface: hsla(0.0, 0.0, 0.071, 1.0),
+            surface_elevated: hsla(0.0, 0.0, 0.129, 1.0),
+            hover: hsla(0.0, 0.0, 1.0, 0.10),
+            active: hsla(0.0, 0.0, 1.0, 0.16),
+            divider: hsla(0.0, 0.0, 1.0, 0.12),
+            search_bg: hsla(0.0, 0.0, 0.129, 1.0),
+            search_border: hsla(0.0, 0.0, 1.0, 0.16),
+            chip_bg: hsla(0.0, 0.0, 1.0, 0.10),
+            chip_hover: hsla(0.0, 0.0, 1.0, 0.18),
+            pill_bg: hsla(0.0, 0.0, 1.0, 1.0),
+            pill_fg: hsla(0.0, 0.0, 0.012, 1.0),
+            text_primary: hsla(0.0, 0.0, 1.0, 0.96),
+            text_secondary: hsla(0.0, 0.0, 1.0, 0.70),
+            text_muted: hsla(0.0, 0.0, 1.0, 0.50),
+            brand_red: pear_brand_accent(),
+        }
+    } else {
+        YtmPalette {
+            is_dark: false,
+            canvas: hsla(0.0, 0.0, 1.0, 1.0),
+            sidebar: hsla(0.0, 0.0, 0.976, 1.0),
+            player_bar: hsla(0.0, 0.0, 1.0, 1.0),
+            surface: hsla(0.0, 0.0, 0.961, 1.0),
+            surface_elevated: hsla(0.0, 0.0, 0.933, 1.0),
+            hover: hsla(0.0, 0.0, 0.0, 0.06),
+            active: hsla(0.0, 0.0, 0.0, 0.11),
+            divider: hsla(0.0, 0.0, 0.0, 0.10),
+            search_bg: hsla(0.0, 0.0, 0.949, 1.0),
+            search_border: hsla(0.0, 0.0, 0.0, 0.14),
+            chip_bg: hsla(0.0, 0.0, 0.0, 0.06),
+            chip_hover: hsla(0.0, 0.0, 0.0, 0.12),
+            pill_bg: hsla(0.0, 0.0, 0.059, 1.0),
+            pill_fg: hsla(0.0, 0.0, 1.0, 1.0),
+            text_primary: hsla(0.0, 0.0, 0.059, 1.0),
+            text_secondary: hsla(0.0, 0.0, 0.376, 1.0),
+            text_muted: hsla(0.0, 0.0, 0.540, 1.0),
+            brand_red: pear_brand_accent(),
+        }
+    }
+}
+
 /// Converts an extracted cover-art RGB color into a legible, saturated UI accent.
 ///
 /// Near-grayscale covers fall back to [`pear_brand_accent`] so interactive controls
@@ -48,6 +140,20 @@ pub fn rgb_to_accent_hsla(rgb: [u8; 3]) -> Hsla {
     hsla(h, s.clamp(0.42, 0.92), l.clamp(0.44, 0.60), 1.0)
 }
 
+/// Synchronizes core GPUI theme surface colors to the YouTube Music palette.
+pub fn apply_ytm_surface_tokens(cx: &mut App) {
+    Theme::update(cx, |theme| {
+        let p = ytm_palette(theme);
+        theme.colors.background = p.canvas;
+        theme.colors.sidebar = p.sidebar;
+        theme.colors.secondary = p.surface_elevated;
+        theme.colors.muted = p.surface;
+        theme.colors.border = p.divider;
+        theme.colors.foreground = p.text_primary;
+        theme.colors.muted_foreground = p.text_secondary;
+    });
+}
+
 /// Applies the initial theme mode and configured accent color.
 ///
 /// Must be called right after `gpui_kit::init(cx)` before creating windows.
@@ -65,15 +171,12 @@ pub fn configure_initial_theme(theme_cfg: &ThemeConfig, cx: &mut App) {
 
 /// Switches the global theme mode via `Theme::change` (updating `colors`, `tokens`, and `Base`).
 pub fn apply_theme_mode(mode: ThemeMode, cx: &mut App) {
-    let target = match mode {
-        ThemeMode::Dark => UiThemeMode::Dark,
-        ThemeMode::Light => UiThemeMode::Light,
-        ThemeMode::System => {
-            Theme::sync_system_appearance(None, cx);
-            return;
-        }
-    };
-    Theme::change(target, None, cx);
+    match mode {
+        ThemeMode::Dark => Theme::change(UiThemeMode::Dark, None, cx),
+        ThemeMode::Light => Theme::change(UiThemeMode::Light, None, cx),
+        ThemeMode::System => Theme::sync_system_appearance(None, cx),
+    }
+    apply_ytm_surface_tokens(cx);
 }
 
 /// Updates the theme accent palette (supports dynamic accent from track cover art).
