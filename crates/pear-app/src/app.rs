@@ -65,9 +65,9 @@ impl RightPanelTab {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Queue => "Queue",
-            Self::Lyrics => "Lyrics",
-            Self::Related => "Related",
+            Self::Queue => "UP NEXT",
+            Self::Lyrics => "LYRICS",
+            Self::Related => "RELATED",
         }
     }
 }

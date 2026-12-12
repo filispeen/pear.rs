@@ -284,6 +284,153 @@ pub fn render_seek_bar<T: SeekBarHost>(host: &T, cx: &mut Context<T>) -> impl In
         })
 }
 
+
+/// Edge-to-edge YouTube Music style progress bar placed along the top border of the player bar.
+pub fn render_ytm_top_seek_bar<T: SeekBarHost>(host: &T, cx: &mut Context<T>) -> impl IntoElement {
+    let snap = host.player_store().read(cx).snapshot.clone();
+    let has_track = snap.current_track.is_some();
+    let duration_ms = snap.duration_ms;
+    let display_pos_ms = host.seek_scrub_ms().unwrap_or(snap.position_ms);
+    let progress = if duration_ms == 0 {
+        0.0
+    } else {
+        ((display_pos_ms as f64) / (duration_ms as f64)).clamp(0.0, 1.0) as f32
+    };
+    let is_scrubbing = host.seek_scrub_ms().is_some();
+    let bounds_cell = host.seek_bar_bounds().clone();
+
+    let track_bg = if cx.theme().mode.is_dark() {
+        hsla(0.0, 0.0, 1.0, 0.14)
+    } else {
+        hsla(0.0, 0.0, 0.0, 0.12)
+    };
+    let buffered_color = if cx.theme().mode.is_dark() {
+        hsla(0.0, 0.0, 1.0, 0.30)
+    } else {
+        hsla(0.0, 0.0, 0.0, 0.24)
+    };
+    let buffered_segments: Vec<(f32, f32)> = snap
+        .buffered
+        .iter()
+        .filter_map(|range| interval_to_ratios(range.start_ms, range.end_ms, duration_ms))
+        .collect();
+
+    let sponsor_markers: Vec<(f32, f32, Hsla)> = snap
+        .sponsor_segments
+        .iter()
+        .filter_map(|seg| {
+            let (left, width) = interval_to_ratios(seg.start_ms, seg.end_ms, duration_ms)?;
+            Some((left, width, sponsor_category_color(seg.category)))
+        })
+        .collect();
+
+    let interactive = has_track && duration_ms > 0;
+    let bar_height = if is_scrubbing { 4.0 } else { 3.0 };
+
+    div()
+        .on_mouse_up_out(
+            MouseButton::Left,
+            cx.listener(|this, event: &MouseUpEvent, _window, cx| {
+                finish_seek_scrub(this, event, cx);
+            }),
+        )
+        .id("pb-seek-bar")
+        .role(Role::Slider)
+        .aria_label("Playback progress")
+        .relative()
+        .w_full()
+        .h(px(10.0))
+        .flex()
+        .items_center()
+        .when(interactive, |el| el.cursor_pointer())
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, event: &MouseDownEvent, _window, cx| {
+                let (has_track, dur) = {
+                    let snap = &this.player_store().read(cx).snapshot;
+                    (snap.current_track.is_some(), snap.duration_ms)
+                };
+                if !has_track || dur == 0 {
+                    return;
+                }
+                let bounds = this.seek_bar_bounds().get();
+                if let Some(ratio) = pointer_x_to_ratio(event.position.x, bounds) {
+                    let target_ms = ratio_to_position_ms(ratio, dur);
+                    this.set_seek_scrub_ms(Some(target_ms));
+                    cx.notify();
+                }
+            }),
+        )
+        .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _window, cx| {
+            handle_seek_scrub_move(this, event, cx);
+        }))
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(|this, event: &MouseUpEvent, _window, cx| {
+                finish_seek_scrub(this, event, cx);
+            }),
+        )
+        .child(
+            div().absolute().inset_0().child(
+                canvas(
+                    move |bounds: Bounds<Pixels>, _window: &mut Window, _cx: &mut App| {
+                        bounds_cell.set(bounds);
+                    },
+                    |_, _, _, _| {},
+                )
+                .size_full(),
+            ),
+        )
+        .child(
+            div()
+                .relative()
+                .w_full()
+                .h(px(bar_height))
+                .bg(track_bg)
+                .overflow_hidden()
+                .children(buffered_segments.into_iter().map(move |(left, width)| {
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left(relative(left))
+                        .w(relative(width))
+                        .bg(buffered_color)
+                }))
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left_0()
+                        .w(relative(progress))
+                        .bg(cx.theme().primary),
+                )
+                .children(sponsor_markers.into_iter().map(|(left, width, color)| {
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left(relative(left))
+                        .w(relative(width))
+                        .bg(color)
+                })),
+        )
+        .when(interactive, |el| {
+            let thumb_size = if is_scrubbing { 12.0 } else { 10.0 };
+            let half = thumb_size / 2.0;
+            el.child(
+                div()
+                    .absolute()
+                    .left(relative(progress))
+                    .ml(px(-half))
+                    .size(px(thumb_size))
+                    .rounded_full()
+                    .bg(cx.theme().primary),
+            )
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

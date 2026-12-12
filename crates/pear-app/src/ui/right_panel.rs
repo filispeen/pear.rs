@@ -2,8 +2,9 @@ use std::ops::Range;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, h_flex, v_flex,
+    ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex,
 };
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Context, Entity, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Render,
     StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, Window, div, px,
@@ -17,6 +18,7 @@ use crate::app::{AppShell, RightPanelTab};
 use crate::data::LoadState;
 use crate::router::Route;
 use crate::stores::{CatalogStore, PlayerStore};
+use crate::theme::ytm_palette;
 use crate::ui::track_list;
 
 /// Standalone right drawer entity (Queue, Synced Lyrics, Related) observing [`PlayerStore`] and
@@ -106,50 +108,62 @@ impl RightPanelView {
 impl Render for RightPanelView {
     #[inline(never)]
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let ytm = ytm_palette(cx.theme());
         let active_tab = self.active_tab;
 
         v_flex()
-            .w(px(340.0))
+            .w(px(360.0))
             .h_full()
             .flex_shrink_0()
-            .bg(cx.theme().sidebar)
+            .bg(ytm.canvas)
             .border_l_1()
-            .border_color(cx.theme().border)
+            .border_color(ytm.divider)
             .child(
                 h_flex()
+                    .h(px(44.0))
                     .items_center()
                     .justify_between()
-                    .px_3()
-                    .py_2()
+                    .px_2()
                     .border_b_1()
-                    .border_color(cx.theme().border)
+                    .border_color(ytm.divider)
                     .child(
-                        h_flex().gap_1().children(
+                        h_flex().flex_1().h_full().children(
                             [
-                                RightPanelTab::Queue,
-                                RightPanelTab::Lyrics,
-                                RightPanelTab::Related,
+                                (RightPanelTab::Queue, "rp-tab-queue"),
+                                (RightPanelTab::Lyrics, "rp-tab-lyrics"),
+                                (RightPanelTab::Related, "rp-tab-related"),
                             ]
                             .into_iter()
-                            .map(|tab| {
+                            .map(|(tab, id)| {
+                                let label = tab.label();
                                 let selected = active_tab == tab;
-                                Button::new(match tab {
-                                    RightPanelTab::Queue => "rp-tab-queue",
-                                    RightPanelTab::Lyrics => "rp-tab-lyrics",
-                                    RightPanelTab::Related => "rp-tab-related",
-                                })
-                                .ghost()
-                                .xsmall()
-                                .label(tab.label())
-                                .selected(selected)
-                                .toggled(selected)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.active_tab = tab;
-                                    let _ = this.shell.update(cx, |shell, cx| {
-                                        shell.sync_right_panel_tab_from_panel(tab, cx);
-                                    });
-                                    cx.notify();
-                                }))
+                                div()
+                                    .id(id)
+                                    .flex_1()
+                                    .h_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(if selected {
+                                        ytm.text_primary
+                                    } else {
+                                        ytm.text_secondary
+                                    })
+                                    .cursor_pointer()
+                                    .when(selected, |el| {
+                                        el.border_b_2().border_color(ytm.text_primary)
+                                    })
+                                    .hover(move |s| s.text_color(ytm.text_primary))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.active_tab = tab;
+                                        let _ = this.shell.update(cx, |shell, cx| {
+                                            shell.sync_right_panel_tab_from_panel(tab, cx);
+                                        });
+                                        cx.notify();
+                                    }))
+                                    .child(label)
                             }),
                         ),
                     )
