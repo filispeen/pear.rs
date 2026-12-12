@@ -326,13 +326,31 @@ fn render_playlist_page(
                 track_list::render_card_cover_art(cover.as_deref(), 240.0, false, cx)
             };
 
+            let is_dark = cx.theme().mode.is_dark();
             v_flex()
+                .relative()
                 .flex_1()
                 .min_h_0()
                 .w_full()
                 .items_center()
                 .px_8()
                 .py_6()
+                .when(is_liked && is_dark, |page| {
+                    const BANDS: [f32; 8] = [0.18, 0.15, 0.12, 0.09, 0.065, 0.042, 0.022, 0.008];
+                    page.child(
+                        v_flex()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .right_0()
+                            .children(BANDS.into_iter().map(|alpha| {
+                                div()
+                                    .w_full()
+                                    .h(px(30.0))
+                                    .bg(hsla(0.76, 0.56, 0.30, alpha))
+                            })),
+                    )
+                })
                 .child(
                     h_flex()
                         .flex_1()
@@ -1104,5 +1122,84 @@ fn render_detail_error(
                     ),
                 ),
         )
+        .into_any_element()
+}
+
+/// Full-window YouTube Music Watch / Now Playing view shown over the main content area
+/// when clicking the bottom player bar, pairing large centered cover art with the right panel.
+pub fn render_watch_page(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElement {
+    let ytm = ytm_palette(cx.theme());
+    let (title, subtitle, cover_path) = {
+        let player = shell.player_store.read(cx);
+        let track = player.snapshot.current_track.as_ref();
+        let title = track.map_or_else(|| "Nothing Playing".to_owned(), |t| t.title.clone());
+        let subtitle = track.map_or_else(
+            || "Select a song to start listening".to_owned(),
+            |t| {
+                let artists = t.artists_display();
+                match t.album.as_ref().filter(|a| !a.title.is_empty()) {
+                    Some(album) => format!("{artists} - {}", album.title),
+                    None => artists,
+                }
+            },
+        );
+        let cover = track
+            .and_then(|t| t.best_thumbnail(512))
+            .and_then(|thumb| player.cover_path(&thumb.url))
+            .map(std::path::Path::to_path_buf);
+        (title, subtitle, cover)
+    };
+
+    h_flex()
+        .id("watch-page")
+        .flex_1()
+        .h_full()
+        .min_w_0()
+        .min_h_0()
+        .items_stretch()
+        .bg(ytm.canvas)
+        .child(
+            v_flex()
+                .flex_1()
+                .h_full()
+                .min_w_0()
+                .items_center()
+                .justify_center()
+                .p_8()
+                .gap_5()
+                .child(track_list::render_card_cover_art(
+                    cover_path.as_deref(),
+                    420.0,
+                    false,
+                    cx,
+                ))
+                .child(
+                    v_flex()
+                        .w_full()
+                        .max_w(px(460.0))
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            div()
+                                .w_full()
+                                .text_center()
+                                .text_xl()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(ytm.text_primary)
+                                .truncate()
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .text_center()
+                                .text_sm()
+                                .text_color(ytm.text_secondary)
+                                .truncate()
+                                .child(subtitle),
+                        ),
+                ),
+        )
+        .child(shell.right_panel_view.clone())
         .into_any_element()
 }

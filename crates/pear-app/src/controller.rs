@@ -947,7 +947,9 @@ impl AppController {
                 Ok(snapshot) => {
                     let liked_for_db = snapshot.liked_tracks.clone();
                     if let Err(err) = tokio::task::spawn_blocking(move || {
-                        for track in &liked_for_db {
+                        // Insert oldest-to-newest so `ORDER BY updated_at_ms DESC, rowid DESC`
+                        // returns YouTube Music's newest-to-oldest Liked Music order.
+                        for track in liked_for_db.iter().rev() {
                             if let Err(db_err) = db.set_track_rating(track, LikeStatus::Like) {
                                 warn!(track_id = %track.id, %db_err, "failed to persist synced liked track");
                             }

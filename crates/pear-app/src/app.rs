@@ -144,6 +144,7 @@ pub struct AppShell {
     pub config: AppConfig,
     pub compact_sidebar: bool,
     pub mini_player_mode: bool,
+    pub watch_page_open: bool,
     pub right_panel_open: bool,
     pub right_panel_tab: RightPanelTab,
     pub library_tab: LibraryTab,
@@ -493,6 +494,7 @@ impl AppShell {
             config,
             compact_sidebar,
             mini_player_mode: false,
+            watch_page_open: false,
             right_panel_open: false,
             right_panel_tab: RightPanelTab::Queue,
             library_tab: LibraryTab::Playlists,
@@ -594,8 +596,15 @@ impl AppShell {
     }
 
     pub fn navigate(&mut self, route: Route, cx: &mut Context<Self>) {
+        let was_watch = self.watch_page_open;
+        self.watch_page_open = false;
+        if was_watch {
+            self.player_bar_view.update(cx, |_, cx| cx.notify());
+        }
         if self.history.navigate(route) {
             self.on_route_activated(cx);
+            cx.notify();
+        } else if was_watch {
             cx.notify();
         }
     }
@@ -957,6 +966,12 @@ impl AppShell {
         self.toggle_mini_player_mode_inner(false, cx);
     }
 
+    /// Toggles the full-window YouTube Music Watch / Now Playing view from the bottom player bar.
+    pub fn toggle_watch_page_from_bar(&mut self, cx: &mut Context<Self>) {
+        self.watch_page_open = !self.watch_page_open;
+        cx.notify();
+    }
+
     fn toggle_mini_player_mode_inner(&mut self, notify_bar: bool, cx: &mut Context<Self>) {
         self.mini_player_mode = !self.mini_player_mode;
         if notify_bar {
@@ -1203,8 +1218,9 @@ impl AppShell {
     }
 
     pub fn close_right_panel(&mut self, cx: &mut Context<Self>) {
-        if self.right_panel_open {
+        if self.right_panel_open || self.watch_page_open {
             self.right_panel_open = false;
+            self.watch_page_open = false;
             self.player_bar_view.update(cx, |_, cx| cx.notify());
             cx.notify();
         }
@@ -1436,17 +1452,22 @@ impl Render for AppShell {
                         .min_h_0()
                         .overflow_hidden()
                         .child(ui::sidebar::render_sidebar(self, cx))
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .h_full()
-                                .min_w_0()
-                                .min_h_0()
-                                .overflow_hidden()
-                                .child(ui::pages::render_active_page(self, cx)),
-                        )
-                        .when(self.right_panel_open, |row| {
-                            row.child(self.right_panel_view.clone())
+                        .when(self.watch_page_open, |row| {
+                            row.child(ui::pages::render_watch_page(self, cx))
+                        })
+                        .when(!self.watch_page_open, |row| {
+                            row.child(
+                                v_flex()
+                                    .flex_1()
+                                    .h_full()
+                                    .min_w_0()
+                                    .min_h_0()
+                                    .overflow_hidden()
+                                    .child(ui::pages::render_active_page(self, cx)),
+                            )
+                            .when(self.right_panel_open, |row| {
+                                row.child(self.right_panel_view.clone())
+                            })
                         }),
                 )
                 .child(self.player_bar_view.clone())

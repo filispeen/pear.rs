@@ -4,7 +4,7 @@ use gpui_kit::{
     AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
     Role, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, div, px,
 };
-use pear_core::PlaylistSummary;
+use pear_core::{PlaylistId, PlaylistSummary};
 
 use crate::app::{AppShell, LibraryTab};
 use crate::router::Route;
@@ -213,8 +213,10 @@ pub fn render_sidebar(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElemen
                 }))
                 // Expanded guide: divider, + New playlist pill, Liked Music & playlists list.
                 .when(!compact, |col| {
-                    let liked_active =
-                        current == Route::Library && shell.library_tab == LibraryTab::Liked;
+                    let liked_active = matches!(
+                        &current,
+                        Route::Playlist(id) if id.as_str() == "LM" || id.as_str() == "VLLM"
+                    ) || (current == Route::Library && shell.library_tab == LibraryTab::Liked);
                     col.child(
                         div()
                             .h(px(1.0))
@@ -269,8 +271,7 @@ pub fn render_sidebar(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElemen
                                     .when(liked_active, |el| el.bg(ytm.active))
                                     .hover(move |s| s.bg(ytm.hover_strong))
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.library_tab = LibraryTab::Liked;
-                                        this.navigate(Route::Library, cx);
+                                        this.navigate(Route::Playlist(PlaylistId::from("LM")), cx);
                                     }))
                                     .child(
                                         div()

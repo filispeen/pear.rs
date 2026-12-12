@@ -347,10 +347,10 @@ pub fn render_ytm_top_seek_bar<T: SeekBarHost>(host: &T, cx: &mut Context<T>) ->
         .aria_label("Playback progress")
         .relative()
         .w_full()
-        .h(px(8.0))
+        .h(px(12.0))
         .flex_shrink_0()
         .flex()
-        .items_start()
+        .items_center()
         .when(interactive, |el| el.cursor_pointer())
         .on_mouse_down(
             MouseButton::Left,
@@ -432,7 +432,6 @@ pub fn render_ytm_top_seek_bar<T: SeekBarHost>(host: &T, cx: &mut Context<T>) ->
             el.child(
                 div()
                     .absolute()
-                    .top_0()
                     .left(relative(progress))
                     .ml(px(-half))
                     .size(px(thumb_size))

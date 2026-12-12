@@ -9,14 +9,15 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Bounds, Context, Entity, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
-    Pixels, Render, Role, StatefulInteractiveElement as _, Styled as _, Subscription,
-    TestSupportExt as _, WeakEntity, Window, div, px,
+    App, Bounds, Context, Entity, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Render, Role,
+    StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, WeakEntity,
+    Window, canvas, div, px, relative,
 };
 use pear_core::{
     AppCommand, EventBus, LikeStatus, PlaybackStatus, RepeatMode, TrackId, format_duration,
 };
-use pear_plugins::{format_playback_speed, next_playback_speed, step_volume};
+use pear_plugins::{format_playback_speed, next_playback_speed};
 use serde_json::json;
 use tracing::error;
 
@@ -34,6 +35,8 @@ pub struct PlayerBarView {
     shell: WeakEntity<AppShell>,
     seek_bar_bounds: Rc<Cell<Bounds<Pixels>>>,
     seek_scrub_ms: Option<u64>,
+    volume_bar_bounds: Rc<Cell<Bounds<Pixels>>>,
+    volume_scrub: Option<f32>,
     last_track_id: Option<TrackId>,
     #[cfg(test)]
     pub notify_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -69,6 +72,8 @@ impl PlayerBarView {
             shell,
             seek_bar_bounds: Rc::new(Cell::new(Bounds::default())),
             seek_scrub_ms: None,
+            volume_bar_bounds: Rc::new(Cell::new(Bounds::default())),
+            volume_scrub: None,
             last_track_id: None,
             #[cfg(test)]
             notify_count: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -128,47 +133,39 @@ impl Render for PlayerBarView {
         let (
             downloader_enabled,
             visualizer_enabled,
-            vol_step,
             speed_enabled,
             configured_speed,
             right_panel_open,
             right_panel_tab,
             mini_player_mode,
+            watch_page_open,
         ) = self
             .shell
             .upgrade()
             .map(|shell_entity| {
                 let shell = shell_entity.read(cx);
-                let precise_enabled = shell.is_plugin_enabled("precise-volume");
-                let vol_step = if precise_enabled {
-                    shell
-                        .plugin_settings("precise-volume")
-                        .map_or(2, |s| s.get_i64("step_percent", 2))
-                } else {
-                    10
-                };
                 let configured_speed = shell
                     .plugin_settings("playback-speed")
                     .map(|s| s.get_f64("speed", 1.0) as f32);
                 (
                     shell.is_plugin_enabled("downloader"),
                     shell.is_plugin_enabled("audio-visualizer"),
-                    vol_step,
                     shell.is_plugin_enabled("playback-speed"),
                     configured_speed,
                     shell.right_panel_open,
                     shell.right_panel_tab,
                     shell.mini_player_mode,
+                    shell.watch_page_open,
                 )
             })
             .unwrap_or((
                 false,
                 false,
-                10,
                 false,
                 None,
                 false,
                 RightPanelTab::Queue,
+                false,
                 false,
             ));
 
@@ -215,14 +212,14 @@ impl Render for PlayerBarView {
             RepeatMode::One => "Repeat: One",
         };
 
-        let effective_vol = snap.effective_volume();
+        let effective_vol = self.volume_scrub.unwrap_or_else(|| snap.effective_volume()).clamp(0.0, 1.0);
         let vol_percent = (effective_vol * 100.0).round() as u8;
-        let current_vol = snap.volume;
+        let volume_bounds_cell = self.volume_bar_bounds.clone();
         let position_ms = snap.position_ms;
         let show_viz = visualizer_enabled && !visualizer_bars.is_empty();
         let current_speed = configured_speed.unwrap_or(snap.playback_speed);
 
-        // Exact 72px YouTube Music bottom player bar (8px flush top seek bar + 64px controls).
+        // Exact 72px YouTube Music bottom player bar (12px centered seek bar + 60px controls).
         v_flex()
             .id("player-bar")
             .test_support()
@@ -235,12 +232,19 @@ impl Render for PlayerBarView {
             .child(seek_bar::render_ytm_top_seek_bar(self, cx))
             .child(
                 h_flex()
-                    .h(px(64.0))
+                    .id("pb-controls-row")
+                    .h(px(60.0))
                     .w_full()
                     .items_center()
                     .justify_between()
                     .gap_4()
                     .px_4()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let _ = this.shell.update(cx, |shell, cx| {
+                            shell.toggle_watch_page_from_bar(cx);
+                        });
+                        cx.notify();
+                    }))
                     // Start zone (YTM): Prev, prominent 40x40 Play/Pause, Next, elapsed / total.
                     .child({
                         let mut left = h_flex()
@@ -254,7 +258,8 @@ impl Render for PlayerBarView {
                                     .icon(IconName::ArrowLeft)
                                     .disabled(!snap.can_go_previous() && position_ms <= 3_000)
                                     .tooltip("Previous Track")
-                                    .on_click(cx.listener(|this, _, _, _| {
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
                                         this.dispatch(AppCommand::PreviousTrack);
                                     })),
                             )
@@ -276,7 +281,8 @@ impl Render for PlayerBarView {
                                     .when(has_track, |el| {
                                         el.cursor_pointer()
                                             .hover(move |s| s.bg(ytm.hover))
-                                            .on_click(cx.listener(|this, _, _, _| {
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
                                                 this.dispatch(AppCommand::TogglePlayPause);
                                             }))
                                     })
@@ -289,7 +295,8 @@ impl Render for PlayerBarView {
                                     .icon(IconName::ArrowRight)
                                     .disabled(!snap.can_go_next())
                                     .tooltip("Next Track")
-                                    .on_click(cx.listener(|this, _, _, _| {
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
                                         this.dispatch(AppCommand::NextTrack);
                                     })),
                             )
@@ -334,6 +341,7 @@ impl Render for PlayerBarView {
                             .items_center()
                             .justify_center()
                             .gap_3()
+                            .cursor_pointer()
                             .child(track_list::render_cover_art(cover_path.as_deref(), 40.0, cx))
                             .child(
                                 v_flex()
@@ -366,7 +374,8 @@ impl Render for PlayerBarView {
                                     .selected(disliked)
                                     .toggled(disliked)
                                     .tooltip("Dislike")
-                                    .on_click(cx.listener(move |this, _, _, _| {
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
                                         if let Some(id) = id_opt.clone() {
                                             let next = if disliked {
                                                 LikeStatus::Indifferent
@@ -391,7 +400,8 @@ impl Render for PlayerBarView {
                                     .selected(liked)
                                     .toggled(liked)
                                     .tooltip("Like")
-                                    .on_click(cx.listener(move |this, _, _, _| {
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
                                         if let Some(id) = id_opt.clone() {
                                             let next = if liked {
                                                 LikeStatus::Indifferent
@@ -415,7 +425,8 @@ impl Render for PlayerBarView {
                                     .label("Save")
                                     .disabled(!has_track)
                                     .tooltip("Download Track")
-                                    .on_click(cx.listener(move |this, _, _, _| {
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
                                         if let Some(track) = track_opt.clone() {
                                             this.dispatch(AppCommand::RequestDownload(track));
                                         }
@@ -443,7 +454,8 @@ impl Render for PlayerBarView {
                                     .selected((current_speed - 1.0).abs() > 0.01)
                                     .toggled((current_speed - 1.0).abs() > 0.01)
                                     .tooltip("Cycle Playback Speed")
-                                    .on_click(cx.listener(move |this, _, _, _| {
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
                                         this.dispatch(AppCommand::UpdatePluginSetting {
                                             plugin_id: "playback-speed".to_owned(),
                                             key: "speed".to_owned(),
@@ -457,45 +469,146 @@ impl Render for PlayerBarView {
                             .child(
                                 h_flex()
                                     .items_center()
-                                    .rounded_full()
-                                    .bg(ytm.hover)
-                                    .px_1()
+                                    .gap_2()
+                                    .pr_1()
                                     .child(
-                                        Button::new("pb-vol-down")
-                                            .ghost()
-                                            .xsmall()
-                                            .icon(IconName::Minus)
-                                            .tooltip(format!("Volume -{vol_step}%"))
-                                            .on_click(cx.listener(move |this, _, _, _| {
-                                                let next = step_volume(current_vol, -1, vol_step);
-                                                this.dispatch(AppCommand::SetVolume(next));
-                                            })),
+                                        div()
+                                            .id("pb-vol-slider")
+                                            .role(Role::Slider)
+                                            .aria_label("Volume")
+                                            .relative()
+                                            .w(px(96.0))
+                                            .h(px(28.0))
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|_, _, _, cx| {
+                                                cx.stop_propagation();
+                                            }))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                                                    cx.stop_propagation();
+                                                    let bounds = this.volume_bar_bounds.get();
+                                                    if let Some(ratio) =
+                                                        volume_pointer_ratio(event.position.x, bounds)
+                                                    {
+                                                        this.volume_scrub = Some(ratio);
+                                                        this.dispatch(AppCommand::SetVolume(ratio));
+                                                        cx.notify();
+                                                    }
+                                                }),
+                                            )
+                                            .on_mouse_move(cx.listener(
+                                                |this, event: &MouseMoveEvent, _, cx| {
+                                                    if this.volume_scrub.is_none() {
+                                                        return;
+                                                    }
+                                                    if event.pressed_button != Some(MouseButton::Left)
+                                                    {
+                                                        this.volume_scrub = None;
+                                                        cx.notify();
+                                                        return;
+                                                    }
+                                                    let bounds = this.volume_bar_bounds.get();
+                                                    if let Some(ratio) =
+                                                        volume_pointer_ratio(event.position.x, bounds)
+                                                    {
+                                                        this.volume_scrub = Some(ratio);
+                                                        this.dispatch(AppCommand::SetVolume(ratio));
+                                                        cx.notify();
+                                                    }
+                                                },
+                                            ))
+                                            .on_mouse_up(
+                                                MouseButton::Left,
+                                                cx.listener(|this, event: &MouseUpEvent, _, cx| {
+                                                    if this.volume_scrub.is_none() {
+                                                        return;
+                                                    }
+                                                    this.volume_scrub = None;
+                                                    let bounds = this.volume_bar_bounds.get();
+                                                    if let Some(ratio) =
+                                                        volume_pointer_ratio(event.position.x, bounds)
+                                                    {
+                                                        this.dispatch(AppCommand::SetVolume(ratio));
+                                                    }
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .on_mouse_up_out(
+                                                MouseButton::Left,
+                                                cx.listener(|this, event: &MouseUpEvent, _, cx| {
+                                                    if this.volume_scrub.is_none() {
+                                                        return;
+                                                    }
+                                                    this.volume_scrub = None;
+                                                    let bounds = this.volume_bar_bounds.get();
+                                                    if let Some(ratio) =
+                                                        volume_pointer_ratio(event.position.x, bounds)
+                                                    {
+                                                        this.dispatch(AppCommand::SetVolume(ratio));
+                                                    }
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child(
+                                                div().absolute().inset_0().child(
+                                                    canvas(
+                                                        move |bounds: Bounds<Pixels>,
+                                                              _window: &mut Window,
+                                                              _cx: &mut App| {
+                                                            volume_bounds_cell.set(bounds);
+                                                        },
+                                                        |_, _, _, _| {},
+                                                    )
+                                                    .size_full(),
+                                                ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .relative()
+                                                    .w_full()
+                                                    .h(px(2.0))
+                                                    .rounded_full()
+                                                    .bg(ytm.hover_strong)
+                                                    .child(
+                                                        div()
+                                                            .absolute()
+                                                            .top_0()
+                                                            .bottom_0()
+                                                            .left_0()
+                                                            .w(relative(effective_vol))
+                                                            .rounded_full()
+                                                            .bg(ytm.text_primary),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .absolute()
+                                                    .left(relative(effective_vol))
+                                                    .ml(px(-6.0))
+                                                    .size(px(12.0))
+                                                    .rounded_full()
+                                                    .bg(ytm.text_primary),
+                                            ),
                                     )
                                     .child(
                                         Button::new("pb-mute")
                                             .ghost()
                                             .xsmall()
                                             .label(if snap.muted {
-                                                "Mute".to_owned()
+                                                "Muted".to_owned()
                                             } else {
                                                 format!("{vol_percent}%")
                                             })
                                             .selected(snap.muted)
                                             .toggled(snap.muted)
                                             .tooltip("Toggle Mute")
-                                            .on_click(cx.listener(|this, _, _, _| {
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
                                                 this.dispatch(AppCommand::ToggleMute);
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("pb-vol-up")
-                                            .ghost()
-                                            .xsmall()
-                                            .icon(IconName::Plus)
-                                            .tooltip(format!("Volume +{vol_step}%"))
-                                            .on_click(cx.listener(move |this, _, _, _| {
-                                                let next = step_volume(current_vol, 1, vol_step);
-                                                this.dispatch(AppCommand::SetVolume(next));
                                             })),
                                     ),
                             )
@@ -507,7 +620,8 @@ impl Render for PlayerBarView {
                                     .selected(repeat_active)
                                     .toggled(repeat_active)
                                     .tooltip(repeat_tooltip)
-                                    .on_click(cx.listener(|this, _, _, _| {
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
                                         this.dispatch(AppCommand::CycleRepeatMode);
                                     }));
                                 if matches!(snap.repeat_mode, RepeatMode::One) {
@@ -523,7 +637,8 @@ impl Render for PlayerBarView {
                                     .selected(snap.shuffled)
                                     .toggled(snap.shuffled)
                                     .tooltip("Shuffle")
-                                    .on_click(cx.listener(|this, _, _, _| {
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
                                         this.dispatch(AppCommand::ToggleShuffle);
                                     })),
                             )
@@ -539,6 +654,7 @@ impl Render for PlayerBarView {
                                     .toggled(active)
                                     .tooltip("Up Next")
                                     .on_click(cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
                                         let _ = this.shell.update(cx, |shell, cx| {
                                             shell.toggle_right_panel_tab_from_bar(
                                                 RightPanelTab::Queue,
@@ -559,6 +675,7 @@ impl Render for PlayerBarView {
                                     .toggled(active)
                                     .tooltip("Lyrics")
                                     .on_click(cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
                                         let _ = this.shell.update(cx, |shell, cx| {
                                             shell.toggle_right_panel_tab_from_bar(
                                                 RightPanelTab::Lyrics,
@@ -579,6 +696,7 @@ impl Render for PlayerBarView {
                                     .toggled(active)
                                     .tooltip("Related")
                                     .on_click(cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
                                         let _ = this.shell.update(cx, |shell, cx| {
                                             shell.toggle_right_panel_tab_from_bar(
                                                 RightPanelTab::Related,
@@ -597,8 +715,29 @@ impl Render for PlayerBarView {
                                     .toggled(mini_player_mode)
                                     .tooltip("Mini-Player (Ctrl+Shift+P)")
                                     .on_click(cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
                                         let _ = this.shell.update(cx, |shell, cx| {
                                             shell.toggle_mini_player_mode_from_bar(cx);
+                                        });
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("pb-toggle-watch")
+                                    .ghost()
+                                    .small()
+                                    .label(if watch_page_open { "v" } else { "^" })
+                                    .selected(watch_page_open)
+                                    .toggled(watch_page_open)
+                                    .tooltip(if watch_page_open {
+                                        "Close Player Page"
+                                    } else {
+                                        "Open Player Page"
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        let _ = this.shell.update(cx, |shell, cx| {
+                                            shell.toggle_watch_page_from_bar(cx);
                                         });
                                         cx.notify();
                                     })),
@@ -606,6 +745,20 @@ impl Render for PlayerBarView {
                     }),
             )
     }
+}
+
+/// Maps a pointer X coordinate within the volume slider bounds into a clamped `0.0..=1.0` volume.
+#[must_use]
+fn volume_pointer_ratio(pointer_x: Pixels, bounds: Bounds<Pixels>) -> Option<f32> {
+    let width = bounds.size.width;
+    if width <= px(0.0) {
+        return None;
+    }
+    let ratio = (pointer_x - bounds.origin.x) / width;
+    if !ratio.is_finite() {
+        return None;
+    }
+    Some(ratio.clamp(0.0, 1.0))
 }
 
 /// Formats the player bar timestamp, omitting `/ 0:00` when a live track has unknown duration.
@@ -631,5 +784,16 @@ mod tests {
         assert_eq!(format_player_time(29_000, 0, true), "0:29");
         assert_eq!(format_player_time(29_000, 185_000, true), "0:29 / 3:05");
         assert_eq!(format_player_time(0, 0, false), "0:00 / 0:00");
+    }
+
+    #[test]
+    fn volume_pointer_ratio_clamps_to_unit_interval() {
+        let bounds = Bounds {
+            origin: gpui_kit::point(px(100.0), px(0.0)),
+            size: gpui_kit::size(px(100.0), px(20.0)),
+        };
+        assert_eq!(volume_pointer_ratio(px(50.0), bounds), Some(0.0));
+        assert_eq!(volume_pointer_ratio(px(150.0), bounds), Some(0.5));
+        assert_eq!(volume_pointer_ratio(px(260.0), bounds), Some(1.0));
     }
 }

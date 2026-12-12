@@ -1,9 +1,10 @@
 use std::ops::Range;
 
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
-    Role, StatefulInteractiveElement as _, Styled as _, div, px, uniform_list,
+    Role, StatefulInteractiveElement as _, Styled as _, div, hsla, px, uniform_list,
 };
 use pear_core::{AppCommand, PlaylistSummary, Track};
 
@@ -430,45 +431,10 @@ fn render_artists_tab(
 
 fn render_liked_tab(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElement {
     let ytm = ytm_palette(cx.theme());
-    let current_id = shell
-        .player_store
-        .read(cx)
-        .snapshot
-        .current_track
-        .as_ref()
-        .map(|t| t.id.clone());
-    let liked_tracks = shell.library_store.read(cx).liked_tracks.clone();
+    let is_dark = cx.theme().mode.is_dark();
+    let count = shell.library_store.read(cx).liked_tracks.len();
 
-    let liked_rows: Vec<_> = liked_tracks
-        .iter()
-        .enumerate()
-        .map(|(idx, track)| {
-            let is_playing = current_id.as_ref() == Some(&track.id);
-            let cover = track
-                .best_thumbnail(120)
-                .and_then(|t| shell.player_store.read(cx).cover_path(&t.url))
-                .map(std::path::Path::to_path_buf);
-            track_list::render_track_row(
-                "lib-liked-row",
-                idx,
-                track,
-                cover.as_deref(),
-                is_playing,
-                move |this, cx| {
-                    let tracks = this.library_store.read(cx).liked_tracks.clone();
-                    if idx < tracks.len() {
-                        this.dispatch(AppCommand::PlayTracks {
-                            tracks,
-                            start_index: idx,
-                        });
-                    }
-                },
-                cx,
-            )
-        })
-        .collect();
-
-    if liked_rows.is_empty() {
+    if count == 0 {
         return v_flex()
             .p_6()
             .rounded_lg()
@@ -484,12 +450,201 @@ fn render_liked_tab(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElement 
             .into_any_element();
     }
 
-    v_flex()
-        .id("lib-liked-scroll")
+    let meta = format!("Auto playlist - {count} songs");
+
+    h_flex()
+        .relative()
         .flex_1()
         .min_h_0()
-        .overflow_y_scroll()
-        .children(liked_rows)
+        .w_full()
+        .items_stretch()
+        .gap(px(40.0))
+        .when(is_dark, |row| {
+            const BANDS: [f32; 6] = [0.16, 0.13, 0.10, 0.07, 0.04, 0.015];
+            row.child(
+                v_flex()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .children(BANDS.into_iter().map(|alpha| {
+                        div()
+                            .w_full()
+                            .h(px(30.0))
+                            .bg(hsla(0.76, 0.56, 0.30, alpha))
+                    })),
+            )
+        })
+        // Left centered 340px hero column matching music.youtube.com/playlist?list=LM.
+        .child(
+            v_flex()
+                .w(px(340.0))
+                .flex_shrink_0()
+                .items_center()
+                .gap_4()
+                .pt_4()
+                .child(track_list::render_liked_music_cover_art(240.0))
+                .child(
+                    div()
+                        .w_full()
+                        .text_center()
+                        .text_2xl()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(ytm.text_primary)
+                        .child("Liked Music"),
+                )
+                .child(
+                    v_flex()
+                        .w_full()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(ytm.text_secondary)
+                                .text_center()
+                                .child(meta),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(ytm.text_muted)
+                                .text_center()
+                                .child("Music you like will appear here."),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .items_center()
+                        .justify_center()
+                        .gap_4()
+                        .pt_2()
+                        .child(
+                            div()
+                                .id("lib-liked-shuffle")
+                                .role(Role::Button)
+                                .size(px(40.0))
+                                .rounded_full()
+                                .bg(ytm.chip_bg)
+                                .text_color(ytm.text_primary)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(ytm.chip_hover))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let tracks = this.library_store.read(cx).liked_tracks.clone();
+                                    if !tracks.is_empty() {
+                                        this.dispatch(AppCommand::PlayTracks {
+                                            tracks,
+                                            start_index: 0,
+                                        });
+                                        this.dispatch(AppCommand::ToggleShuffle);
+                                    }
+                                }))
+                                .child(Icon::new(IconName::Replace).size_4()),
+                        )
+                        .child(
+                            div()
+                                .id("lib-liked-play-all")
+                                .role(Role::Button)
+                                .size(px(52.0))
+                                .rounded_full()
+                                .bg(ytm.pill_bg)
+                                .text_color(ytm.pill_fg)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let tracks = this.library_store.read(cx).liked_tracks.clone();
+                                    if !tracks.is_empty() {
+                                        this.dispatch(AppCommand::PlayTracks {
+                                            tracks,
+                                            start_index: 0,
+                                        });
+                                    }
+                                }))
+                                .child(Icon::new(IconName::Play).size_6()),
+                        )
+                        .child(
+                            div()
+                                .id("lib-liked-sync")
+                                .role(Role::Button)
+                                .size(px(40.0))
+                                .rounded_full()
+                                .bg(ytm.chip_bg)
+                                .text_color(ytm.text_primary)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(ytm.chip_hover))
+                                .on_click(cx.listener(|this, _, _, _| {
+                                    this.dispatch(AppCommand::SyncLibrary);
+                                }))
+                                .child(Icon::new(IconName::RotateCw).size_4()),
+                        ),
+                ),
+        )
+        // Right virtualized track list (newest-to-oldest).
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .h_full()
+                .child(
+                    uniform_list(
+                        "lib-liked-list",
+                        count,
+                        cx.processor(|this, range: Range<usize>, _window, cx| {
+                            let (current_id, slice): (Option<_>, Vec<_>) = {
+                                let lib = this.library_store.read(cx);
+                                let player = this.player_store.read(cx);
+                                let cid =
+                                    player.snapshot.current_track.as_ref().map(|t| t.id.clone());
+                                let items = range
+                                    .filter_map(|idx| {
+                                        let track = lib.liked_tracks.get(idx)?.clone();
+                                        let cover = track
+                                            .best_thumbnail(120)
+                                            .and_then(|t| player.cover_path(&t.url))
+                                            .map(std::path::Path::to_path_buf);
+                                        Some((idx, track, cover))
+                                    })
+                                    .collect();
+                                (cid, items)
+                            };
+                            let mut rows = Vec::with_capacity(slice.len());
+                            for (idx, track, cover) in slice {
+                                let is_playing = current_id.as_ref() == Some(&track.id);
+                                rows.push(track_list::render_track_row(
+                                    "lib-liked-row",
+                                    idx,
+                                    &track,
+                                    cover.as_deref(),
+                                    is_playing,
+                                    move |this, cx| {
+                                        let tracks =
+                                            this.library_store.read(cx).liked_tracks.clone();
+                                        if idx < tracks.len() {
+                                            this.dispatch(AppCommand::PlayTracks {
+                                                tracks,
+                                                start_index: idx,
+                                            });
+                                        }
+                                    },
+                                    cx,
+                                ));
+                            }
+                            rows
+                        }),
+                    )
+                    .flex_1()
+                    .h_full(),
+                ),
+        )
         .into_any_element()
 }
 
