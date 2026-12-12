@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -7,128 +7,47 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Bounds, Context, FontWeight, InteractiveElement as _,
+    AnyElement, App, AppContext as _, Bounds, Context, Entity, FontWeight, InteractiveElement as _,
     IntoElement, ObjectFit, ParentElement as _, Render, Role, StatefulInteractiveElement as _,
-    Styled as _, StyledImage as _, Window, WindowBounds, WindowControlArea, WindowOptions, div,
-    hsla, img, px, relative, size,
+    Styled as _, StyledImage as _, Subscription, Window, WindowBounds, WindowControlArea,
+    WindowOptions, div, hsla, img, px, relative, size,
 };
 
 const PIP_TITLEBAR_HEIGHT_PX: f32 = 28.0;
 const PIP_CAPTION_BUTTON_WIDTH_PX: f32 = 30.0;
-use pear_core::{AppCommand, AppEvent, EventBus, PlaybackStatus, PlayerSnapshot, format_duration};
+use pear_core::{AppCommand, EventBus, PlaybackStatus, format_duration};
 use tracing::error;
 
 use crate::app::AppShell;
-use crate::data::{CoverArtCache, UiDataClient};
+use crate::stores::PlayerStore;
 use crate::ui::{seek_bar, track_list};
 
-/// Standalone Picture-in-Picture mini-player window synchronized via `EventBus`.
+/// Standalone Picture-in-Picture mini-player window backed by the shared [`PlayerStore`].
 pub struct MiniPlayerWindow {
     bus: EventBus,
-    data_client: UiDataClient,
-    covers: CoverArtCache,
-    snapshot: PlayerSnapshot,
+    player_store: Entity<PlayerStore>,
+    _subscription: Subscription,
 }
 
 impl MiniPlayerWindow {
     pub fn new(
         bus: EventBus,
-        data_client: UiDataClient,
-        initial_snapshot: PlayerSnapshot,
+        player_store: Entity<PlayerStore>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let event_rx = bus.subscribe_events();
-        cx.spawn(async move |this, cx| {
-            while let Ok(event) = event_rx.recv_async().await {
-                let alive = this
-                    .update(cx, |mini, cx| {
-                        if mini.handle_event(event, cx) {
-                            cx.notify();
-                        }
-                    })
-                    .is_ok();
-                if !alive {
-                    break;
-                }
-            }
-        })
-        .detach();
-
-        let mut mini = Self {
+        let subscription = cx.observe(&player_store, |_, _, cx| {
+            cx.notify();
+        });
+        Self {
             bus,
-            data_client,
-            covers: CoverArtCache::new(),
-            snapshot: initial_snapshot,
-        };
-        if let Some(url) = mini
-            .snapshot
-            .current_track
-            .as_ref()
-            .and_then(|t| t.best_thumbnail(256))
-            .map(|thumb| thumb.url.clone())
-        {
-            mini.ensure_cover(&url, cx);
+            player_store,
+            _subscription: subscription,
         }
-        mini
     }
 
     fn dispatch(&self, command: AppCommand) {
         if let Err(err) = self.bus.send_command(command) {
             error!(%err, "failed to send command from mini-player");
-        }
-    }
-
-    fn ensure_cover(&mut self, url: &str, cx: &mut Context<Self>) {
-        if self.covers.begin_load(url) {
-            let url_owned = url.to_owned();
-            let rx = self.data_client.fetch_cover_path(url_owned.clone());
-            cx.spawn(async move |this, cx| {
-                let path = rx.recv_async().await.ok().flatten();
-                let _ = this.update(cx, |mini, cx| {
-                    mini.covers.finish_load(url_owned, path);
-                    cx.notify();
-                });
-            })
-            .detach();
-        }
-    }
-
-    fn handle_event(&mut self, event: AppEvent, cx: &mut Context<Self>) -> bool {
-        match event {
-            AppEvent::PlayerStateChanged(snapshot) => {
-                if let Some(url) = snapshot
-                    .current_track
-                    .as_ref()
-                    .and_then(|t| t.best_thumbnail(256))
-                    .map(|thumb| thumb.url.clone())
-                {
-                    self.ensure_cover(&url, cx);
-                }
-                self.snapshot = snapshot;
-                true
-            }
-            AppEvent::PlaybackPositionTick {
-                position_ms,
-                duration_ms,
-            } => {
-                let prev_sec = self.snapshot.position_ms / 1_000;
-                let prev_dur = self.snapshot.duration_ms;
-                self.snapshot.position_ms = position_ms;
-                self.snapshot.duration_ms = duration_ms;
-                (position_ms / 1_000) != prev_sec || duration_ms != prev_dur
-            }
-            AppEvent::TrackChanged(track) => {
-                if let Some(url) = track
-                    .as_ref()
-                    .and_then(|t| t.best_thumbnail(256))
-                    .map(|thumb| thumb.url.clone())
-                {
-                    self.ensure_cover(&url, cx);
-                }
-                self.snapshot.current_track = track;
-                true
-            }
-            _ => false,
         }
     }
 }
@@ -246,7 +165,8 @@ fn render_pip_cover(path: Option<&Path>, cx: &Context<MiniPlayerWindow>) -> impl
 
 impl Render for MiniPlayerWindow {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let snap = &self.snapshot;
+        let player = self.player_store.read(cx);
+        let snap = &player.snapshot;
         let has_track = snap.current_track.is_some();
         let title = snap
             .current_track
@@ -263,8 +183,8 @@ impl Render for MiniPlayerWindow {
             .current_track
             .as_ref()
             .and_then(|t| t.best_thumbnail(256))
-            .and_then(|thumb| self.covers.get_ready(&thumb.url))
-            .map(PathBuf::as_path);
+            .and_then(|thumb| player.cover_path(&thumb.url))
+            .map(Path::to_path_buf);
         let play_icon = if snap.is_playing() {
             IconName::Pause
         } else {
@@ -275,6 +195,9 @@ impl Render for MiniPlayerWindow {
         } else {
             ((snap.position_ms as f64) / (snap.duration_ms as f64)).clamp(0.0, 1.0) as f32
         };
+        let can_prev = snap.can_go_previous() || snap.position_ms > 3_000;
+        let can_next = snap.can_go_next();
+        let is_playing = snap.is_playing();
 
         v_flex()
             .id("pip-mini-player")
@@ -296,7 +219,7 @@ impl Render for MiniPlayerWindow {
                             .items_center()
                             .justify_between()
                             .gap_3()
-                            .child(render_pip_cover(cover_path, cx))
+                            .child(render_pip_cover(cover_path.as_deref(), cx))
                             .child(
                                 v_flex()
                                     .flex_1()
@@ -325,10 +248,7 @@ impl Render for MiniPlayerWindow {
                                             .ghost()
                                             .xsmall()
                                             .icon(IconName::ArrowLeft)
-                                            .disabled(
-                                                !snap.can_go_previous()
-                                                    && snap.position_ms <= 3_000,
-                                            )
+                                            .disabled(!can_prev)
                                             .tooltip("Previous Track")
                                             .on_click(cx.listener(|this, _, _, _| {
                                                 this.dispatch(AppCommand::PreviousTrack);
@@ -340,11 +260,7 @@ impl Render for MiniPlayerWindow {
                                             .small()
                                             .icon(play_icon)
                                             .disabled(!has_track)
-                                            .tooltip(if snap.is_playing() {
-                                                "Pause"
-                                            } else {
-                                                "Play"
-                                            })
+                                            .tooltip(if is_playing { "Pause" } else { "Play" })
                                             .on_click(cx.listener(|this, _, _, _| {
                                                 this.dispatch(AppCommand::TogglePlayPause);
                                             })),
@@ -354,7 +270,7 @@ impl Render for MiniPlayerWindow {
                                             .ghost()
                                             .xsmall()
                                             .icon(IconName::ArrowRight)
-                                            .disabled(!snap.can_go_next())
+                                            .disabled(!can_next)
                                             .tooltip("Next Track")
                                             .on_click(cx.listener(|this, _, _, _| {
                                                 this.dispatch(AppCommand::NextTrack);
@@ -380,20 +296,15 @@ impl Render for MiniPlayerWindow {
     }
 }
 
-/// Opens a secondary Picture-in-Picture mini-player window.
-pub fn open_pip_window(
-    bus: EventBus,
-    data_client: UiDataClient,
-    snapshot: PlayerSnapshot,
-    cx: &mut App,
-) {
+/// Opens a secondary Picture-in-Picture mini-player window sharing `player_store`.
+pub fn open_pip_window(bus: EventBus, player_store: Entity<PlayerStore>, cx: &mut App) {
     let bounds = Bounds::centered(None, size(px(420.0), px(152.0)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         ..TitleBar::window_options()
     };
     if let Err(err) = gpui_kit::open_window(options, cx, move |_window, cx| {
-        cx.new(|cx| MiniPlayerWindow::new(bus, data_client, snapshot, cx))
+        cx.new(|cx| MiniPlayerWindow::new(bus, player_store, cx))
     }) {
         error!(%err, "failed to open mini-player window");
     }
@@ -401,7 +312,8 @@ pub fn open_pip_window(
 
 /// Renders the in-window compact Mini-Player layout inside `AppShell`.
 pub fn render_compact_mini_player(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoElement {
-    let snap = &shell.snapshot;
+    let player = shell.player_store.read(cx);
+    let snap = &player.snapshot;
     let has_track = snap.current_track.is_some();
     let title = snap
         .current_track
@@ -415,13 +327,16 @@ pub fn render_compact_mini_player(shell: &AppShell, cx: &mut Context<AppShell>) 
         .current_track
         .as_ref()
         .and_then(|t| t.best_thumbnail(256))
-        .and_then(|thumb| shell.covers.get_ready(&thumb.url))
-        .map(PathBuf::as_path);
+        .and_then(|thumb| player.cover_path(&thumb.url))
+        .map(Path::to_path_buf);
     let play_icon = if snap.is_playing() {
         IconName::Pause
     } else {
         IconName::Play
     };
+    let can_prev = snap.can_go_previous() || snap.position_ms > 3_000;
+    let can_next = snap.can_go_next();
+    let is_playing = snap.is_playing();
     let display_pos_ms = shell.seek_scrub_ms.unwrap_or(snap.position_ms);
     let elapsed_str = format_duration(Duration::from_millis(display_pos_ms));
     let total_str = format_duration(Duration::from_millis(snap.duration_ms));
@@ -446,7 +361,11 @@ pub fn render_compact_mini_player(shell: &AppShell, cx: &mut Context<AppShell>) 
                 .border_1()
                 .border_color(cx.theme().border)
                 .items_center()
-                .child(track_list::render_cover_art(cover_path, 220.0, cx))
+                .child(track_list::render_cover_art(
+                    cover_path.as_deref(),
+                    220.0,
+                    cx,
+                ))
                 .child(
                     v_flex()
                         .w_full()
@@ -498,7 +417,7 @@ pub fn render_compact_mini_player(shell: &AppShell, cx: &mut Context<AppShell>) 
                                 .ghost()
                                 .small()
                                 .icon(IconName::ArrowLeft)
-                                .disabled(!snap.can_go_previous() && snap.position_ms <= 3_000)
+                                .disabled(!can_prev)
                                 .tooltip("Previous Track")
                                 .on_click(cx.listener(|this, _, _, _| {
                                     this.dispatch(AppCommand::PreviousTrack);
@@ -509,7 +428,7 @@ pub fn render_compact_mini_player(shell: &AppShell, cx: &mut Context<AppShell>) 
                                 .primary()
                                 .icon(play_icon)
                                 .disabled(!has_track)
-                                .tooltip(if snap.is_playing() { "Pause" } else { "Play" })
+                                .tooltip(if is_playing { "Pause" } else { "Play" })
                                 .on_click(cx.listener(|this, _, _, _| {
                                     this.dispatch(AppCommand::TogglePlayPause);
                                 })),
@@ -519,7 +438,7 @@ pub fn render_compact_mini_player(shell: &AppShell, cx: &mut Context<AppShell>) 
                                 .ghost()
                                 .small()
                                 .icon(IconName::ArrowRight)
-                                .disabled(!snap.can_go_next())
+                                .disabled(!can_next)
                                 .tooltip("Next Track")
                                 .on_click(cx.listener(|this, _, _, _| {
                                     this.dispatch(AppCommand::NextTrack);
@@ -560,10 +479,11 @@ mod tests {
 
     use gpui_kit::{AppContext as _, TestAppContext};
     use pear_core::{
-        Album, AlbumId, AppEvent, Artist, ArtistId, BrowseSection, EventBus,
-        PlayerSnapshot, Playlist, PlaylistId, SearchFilter, SearchResults, ToastLevel, Track,
+        Album, AlbumId, AppEvent, Artist, ArtistId, BrowseSection, EventBus, PlayerSnapshot,
+        Playlist, PlaylistId, PluginsConfig, SearchFilter, SearchResults, ToastLevel, Track,
         TrackId,
     };
+    use pear_plugins::new_shared_lyrics_store;
     use pear_storage::{CoverCache, StorageDb};
     use pear_ytm::{
         AudioQuality, LyricsResult, MoodCategory, ResolvedAudioStream, YtmError, YtmFuture,
@@ -573,6 +493,7 @@ mod tests {
 
     use super::MiniPlayerWindow;
     use crate::data::UiDataClient;
+    use crate::stores::PlayerStore;
 
     static PIP_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -650,7 +571,9 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    async fn handle_event_returns_true_only_when_visual_state_changes(cx: &mut TestAppContext) {
+    async fn player_store_and_mini_player_share_state_without_duplicate_subscriptions(
+        cx: &mut TestAppContext,
+    ) {
         let Ok(runtime) = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
@@ -677,35 +600,48 @@ mod tests {
             http_client,
         );
 
-        let mini = cx.new(|cx| MiniPlayerWindow::new(bus, data_client, PlayerSnapshot::default(), cx));
+        let player_store = cx.new(|cx| {
+            PlayerStore::new(
+                bus.clone(),
+                data_client,
+                &PluginsConfig::default(),
+                new_shared_lyrics_store(),
+                None,
+                cx,
+            )
+        });
+        let _mini = cx.new(|cx| MiniPlayerWindow::new(bus.clone(), player_store.clone(), cx));
 
-        mini.update(cx, |win, cx| {
+        // Only PlayerStore holds an EventBus subscription; MiniPlayerWindow observes PlayerStore.
+        assert_eq!(bus.subscriber_count(), 1);
+
+        player_store.update(cx, |store, cx| {
             // Unrelated events should not trigger a repaint.
-            assert!(!win.handle_event(
+            assert!(!store.handle_event(
                 AppEvent::Toast {
                     level: ToastLevel::Info,
                     message: "Ignored".to_owned(),
                 },
                 cx,
             ));
-            assert!(!win.handle_event(AppEvent::ConfigChanged(Box::default()), cx));
+            assert!(!store.handle_event(AppEvent::ConfigChanged(Box::default()), cx));
 
             // First tick with duration change triggers repaint; same-second tick does not.
-            assert!(win.handle_event(
+            assert!(store.handle_event(
                 AppEvent::PlaybackPositionTick {
                     position_ms: 1_100,
                     duration_ms: 180_000,
                 },
                 cx,
             ));
-            assert!(!win.handle_event(
+            assert!(!store.handle_event(
                 AppEvent::PlaybackPositionTick {
                     position_ms: 1_500,
                     duration_ms: 180_000,
                 },
                 cx,
             ));
-            assert!(win.handle_event(
+            assert!(store.handle_event(
                 AppEvent::PlaybackPositionTick {
                     position_ms: 2_050,
                     duration_ms: 180_000,
@@ -715,8 +651,8 @@ mod tests {
 
             // Track and state updates always trigger repaint.
             let track = Track::new(TrackId::new("pip-1"), "PiP Track");
-            assert!(win.handle_event(AppEvent::TrackChanged(Some(track)), cx));
-            assert!(win.handle_event(
+            assert!(store.handle_event(AppEvent::TrackChanged(Some(track)), cx));
+            assert!(store.handle_event(
                 AppEvent::PlayerStateChanged(PlayerSnapshot::default()),
                 cx,
             ));

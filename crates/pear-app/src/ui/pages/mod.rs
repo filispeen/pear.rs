@@ -38,7 +38,8 @@ pub fn render_active_page(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyEl
 
 fn render_album_page(shell: &AppShell, id: &AlbumId, cx: &mut Context<AppShell>) -> AnyElement {
     let album_id = id.clone();
-    match &shell.active_album {
+    let active_album = shell.catalog_store.read(cx).active_album.clone();
+    match &active_album {
         LoadState::Idle | LoadState::Loading => render_detail_loading("Loading album...", cx),
         LoadState::Error(err) => render_detail_error(
             "Could not load album",
@@ -49,8 +50,8 @@ fn render_album_page(shell: &AppShell, id: &AlbumId, cx: &mut Context<AppShell>)
         ),
         LoadState::Loaded(album) => {
             let cover = track_list::pick_thumbnail_url(&album.thumbnails, 256)
-                .and_then(|url| shell.covers.get_ready(url))
-                .map(std::path::PathBuf::as_path);
+                .and_then(|url| shell.player_store.read(cx).cover_path(url))
+                .map(std::path::Path::to_path_buf);
             let artists = if album.artists.is_empty() {
                 "Unknown artist".to_owned()
             } else {
@@ -78,7 +79,7 @@ fn render_album_page(shell: &AppShell, id: &AlbumId, cx: &mut Context<AppShell>)
                     h_flex()
                         .items_center()
                         .gap_5()
-                        .child(track_list::render_cover_art(cover, 136.0, cx))
+                        .child(track_list::render_cover_art(cover.as_deref(), 136.0, cx))
                         .child(
                             v_flex()
                                 .flex_1()
@@ -113,13 +114,16 @@ fn render_album_page(shell: &AppShell, id: &AlbumId, cx: &mut Context<AppShell>)
                                                 .small()
                                                 .icon(IconName::Play)
                                                 .label("Play All")
-                                                .on_click(cx.listener(|this, _, _, _| {
-                                                    if let LoadState::Loaded(album) =
-                                                        &this.active_album
-                                                        && !album.tracks.is_empty()
-                                                    {
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    let tracks = match &this.catalog_store.read(cx).active_album {
+                                                        LoadState::Loaded(album) if !album.tracks.is_empty() => {
+                                                            Some(album.tracks.clone())
+                                                        }
+                                                        _ => None,
+                                                    };
+                                                    if let Some(tracks) = tracks {
                                                         this.dispatch(AppCommand::PlayTracks {
-                                                            tracks: album.tracks.clone(),
+                                                            tracks,
                                                             start_index: 0,
                                                         });
                                                     }
@@ -148,23 +152,28 @@ fn render_album_page(shell: &AppShell, id: &AlbumId, cx: &mut Context<AppShell>)
                         "album-track-list",
                         count,
                         cx.processor(|this, range: Range<usize>, _window, cx| {
-                            let current_id =
-                                this.snapshot.current_track.as_ref().map(|t| t.id.clone());
-                            let tracks_slice: Vec<_> = match &this.active_album {
-                                LoadState::Loaded(album) => range
-                                    .clone()
-                                    .filter_map(|idx| album.tracks.get(idx).map(|t| (idx, t.clone())))
-                                    .collect(),
-                                _ => Vec::new(),
+                            let (current_id, tracks_slice): (Option<_>, Vec<_>) = {
+                                let player = this.player_store.read(cx);
+                                let catalog = this.catalog_store.read(cx);
+                                let current_id =
+                                    player.snapshot.current_track.as_ref().map(|t| t.id.clone());
+                                let rows = match &catalog.active_album {
+                                    LoadState::Loaded(album) => range
+                                        .filter_map(|idx| {
+                                            let track = album.tracks.get(idx)?.clone();
+                                            let cover_path = track
+                                                .best_thumbnail(120)
+                                                .and_then(|t| player.cover_path(&t.url))
+                                                .map(std::path::Path::to_path_buf);
+                                            Some((idx, track, cover_path))
+                                        })
+                                        .collect(),
+                                    _ => Vec::new(),
+                                };
+                                (current_id, rows)
                             };
                             let mut items = Vec::with_capacity(tracks_slice.len());
-                            for (idx, track) in tracks_slice {
-                                let cover_url =
-                                    track.best_thumbnail(120).map(|t| t.url.clone());
-                                let cover_path = cover_url
-                                    .as_deref()
-                                    .and_then(|url| this.ensure_cover(url, cx))
-                                    .map(std::path::Path::to_path_buf);
+                            for (idx, track, cover_path) in tracks_slice {
                                 let is_playing = current_id.as_ref() == Some(&track.id);
                                 items.push(track_list::render_track_row(
                                     "album-track-row",
@@ -172,10 +181,14 @@ fn render_album_page(shell: &AppShell, id: &AlbumId, cx: &mut Context<AppShell>)
                                     &track,
                                     cover_path.as_deref(),
                                     is_playing,
-                                    move |this, _| {
-                                        if let LoadState::Loaded(album) = &this.active_album {
+                                    move |this, cx| {
+                                        let tracks = match &this.catalog_store.read(cx).active_album {
+                                            LoadState::Loaded(album) => Some(album.tracks.clone()),
+                                            _ => None,
+                                        };
+                                        if let Some(tracks) = tracks {
                                             this.dispatch(AppCommand::PlayTracks {
-                                                tracks: album.tracks.clone(),
+                                                tracks,
                                                 start_index: idx,
                                             });
                                         }
@@ -202,7 +215,8 @@ fn render_playlist_page(
     cx: &mut Context<AppShell>,
 ) -> AnyElement {
     let playlist_id = id.clone();
-    match &shell.active_playlist {
+    let active_playlist = shell.catalog_store.read(cx).active_playlist.clone();
+    match &active_playlist {
         LoadState::Idle | LoadState::Loading => render_detail_loading("Loading playlist...", cx),
         LoadState::Error(err) => render_detail_error(
             "Could not load playlist",
@@ -213,8 +227,8 @@ fn render_playlist_page(
         ),
         LoadState::Loaded(playlist) => {
             let cover = track_list::pick_thumbnail_url(&playlist.thumbnails, 256)
-                .and_then(|url| shell.covers.get_ready(url))
-                .map(std::path::PathBuf::as_path);
+                .and_then(|url| shell.player_store.read(cx).cover_path(url))
+                .map(std::path::Path::to_path_buf);
             let author = playlist
                 .author
                 .as_ref()
@@ -240,7 +254,7 @@ fn render_playlist_page(
                     h_flex()
                         .items_center()
                         .gap_5()
-                        .child(track_list::render_cover_art(cover, 136.0, cx))
+                        .child(track_list::render_cover_art(cover.as_deref(), 136.0, cx))
                         .child(
                             v_flex()
                                 .flex_1()
@@ -275,13 +289,16 @@ fn render_playlist_page(
                                                 .small()
                                                 .icon(IconName::Play)
                                                 .label("Play All")
-                                                .on_click(cx.listener(|this, _, _, _| {
-                                                    if let LoadState::Loaded(pl) =
-                                                        &this.active_playlist
-                                                        && !pl.tracks.is_empty()
-                                                    {
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    let tracks = match &this.catalog_store.read(cx).active_playlist {
+                                                        LoadState::Loaded(pl) if !pl.tracks.is_empty() => {
+                                                            Some(pl.tracks.clone())
+                                                        }
+                                                        _ => None,
+                                                    };
+                                                    if let Some(tracks) = tracks {
                                                         this.dispatch(AppCommand::PlayTracks {
-                                                            tracks: pl.tracks.clone(),
+                                                            tracks,
                                                             start_index: 0,
                                                         });
                                                     }
@@ -310,23 +327,28 @@ fn render_playlist_page(
                         "playlist-track-list",
                         count,
                         cx.processor(|this, range: Range<usize>, _window, cx| {
-                            let current_id =
-                                this.snapshot.current_track.as_ref().map(|t| t.id.clone());
-                            let tracks_slice: Vec<_> = match &this.active_playlist {
-                                LoadState::Loaded(pl) => range
-                                    .clone()
-                                    .filter_map(|idx| pl.tracks.get(idx).map(|t| (idx, t.clone())))
-                                    .collect(),
-                                _ => Vec::new(),
+                            let (current_id, tracks_slice): (Option<_>, Vec<_>) = {
+                                let player = this.player_store.read(cx);
+                                let catalog = this.catalog_store.read(cx);
+                                let current_id =
+                                    player.snapshot.current_track.as_ref().map(|t| t.id.clone());
+                                let rows = match &catalog.active_playlist {
+                                    LoadState::Loaded(pl) => range
+                                        .filter_map(|idx| {
+                                            let track = pl.tracks.get(idx)?.clone();
+                                            let cover_path = track
+                                                .best_thumbnail(120)
+                                                .and_then(|t| player.cover_path(&t.url))
+                                                .map(std::path::Path::to_path_buf);
+                                            Some((idx, track, cover_path))
+                                        })
+                                        .collect(),
+                                    _ => Vec::new(),
+                                };
+                                (current_id, rows)
                             };
                             let mut items = Vec::with_capacity(tracks_slice.len());
-                            for (idx, track) in tracks_slice {
-                                let cover_url =
-                                    track.best_thumbnail(120).map(|t| t.url.clone());
-                                let cover_path = cover_url
-                                    .as_deref()
-                                    .and_then(|url| this.ensure_cover(url, cx))
-                                    .map(std::path::Path::to_path_buf);
+                            for (idx, track, cover_path) in tracks_slice {
                                 let is_playing = current_id.as_ref() == Some(&track.id);
                                 items.push(track_list::render_track_row(
                                     "playlist-track-row",
@@ -334,10 +356,14 @@ fn render_playlist_page(
                                     &track,
                                     cover_path.as_deref(),
                                     is_playing,
-                                    move |this, _| {
-                                        if let LoadState::Loaded(pl) = &this.active_playlist {
+                                    move |this, cx| {
+                                        let tracks = match &this.catalog_store.read(cx).active_playlist {
+                                            LoadState::Loaded(pl) => Some(pl.tracks.clone()),
+                                            _ => None,
+                                        };
+                                        if let Some(tracks) = tracks {
                                             this.dispatch(AppCommand::PlayTracks {
-                                                tracks: pl.tracks.clone(),
+                                                tracks,
                                                 start_index: idx,
                                             });
                                         }
@@ -360,7 +386,8 @@ fn render_playlist_page(
 
 fn render_artist_page(shell: &AppShell, id: &ArtistId, cx: &mut Context<AppShell>) -> AnyElement {
     let artist_id = id.clone();
-    match &shell.active_artist {
+    let active_artist = shell.catalog_store.read(cx).active_artist.clone();
+    match &active_artist {
         LoadState::Idle | LoadState::Loading => render_detail_loading("Loading artist...", cx),
         LoadState::Error(err) => render_detail_error(
             "Could not load artist",
@@ -371,14 +398,16 @@ fn render_artist_page(shell: &AppShell, id: &ArtistId, cx: &mut Context<AppShell
         ),
         LoadState::Loaded(artist) => {
             let cover = track_list::pick_thumbnail_url(&artist.thumbnails, 256)
-                .and_then(|url| shell.covers.get_ready(url))
-                .map(std::path::PathBuf::as_path);
+                .and_then(|url| shell.player_store.read(cx).cover_path(url))
+                .map(std::path::Path::to_path_buf);
             let name = artist.name.clone();
             let subscribers = artist
                 .subscribers
                 .clone()
                 .unwrap_or_else(|| "Artist".to_owned());
             let current_id = shell
+                .player_store
+                .read(cx)
                 .snapshot
                 .current_track
                 .as_ref()
@@ -396,7 +425,7 @@ fn render_artist_page(shell: &AppShell, id: &ArtistId, cx: &mut Context<AppShell
                     h_flex()
                         .items_center()
                         .gap_5()
-                        .child(track_list::render_cover_art(cover, 136.0, cx))
+                        .child(track_list::render_cover_art(cover.as_deref(), 136.0, cx))
                         .child(
                             v_flex()
                                 .flex_1()
@@ -432,13 +461,16 @@ fn render_artist_page(shell: &AppShell, id: &ArtistId, cx: &mut Context<AppShell
                                                     .small()
                                                     .icon(IconName::Play)
                                                     .label("Play Top Songs")
-                                                    .on_click(cx.listener(|this, _, _, _| {
-                                                        if let LoadState::Loaded(artist) =
-                                                            &this.active_artist
-                                                            && !artist.top_tracks.is_empty()
-                                                        {
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        let tracks = match &this.catalog_store.read(cx).active_artist {
+                                                            LoadState::Loaded(artist) if !artist.top_tracks.is_empty() => {
+                                                                Some(artist.top_tracks.clone())
+                                                            }
+                                                            _ => None,
+                                                        };
+                                                        if let Some(tracks) = tracks {
                                                             this.dispatch(AppCommand::PlayTracks {
-                                                                tracks: artist.top_tracks.clone(),
+                                                                tracks,
                                                                 start_index: 0,
                                                             });
                                                         }
@@ -466,18 +498,22 @@ fn render_artist_page(shell: &AppShell, id: &ArtistId, cx: &mut Context<AppShell
                             let is_playing = current_id.as_ref() == Some(&track.id);
                             let cover = track
                                 .best_thumbnail(120)
-                                .and_then(|t| shell.covers.get_ready(&t.url))
-                                .map(std::path::PathBuf::as_path);
+                                .and_then(|t| shell.player_store.read(cx).cover_path(&t.url))
+                                .map(std::path::Path::to_path_buf);
                             track_list::render_track_row(
                                 "artist-top-track",
                                 idx,
                                 track,
-                                cover,
+                                cover.as_deref(),
                                 is_playing,
-                                move |this, _| {
-                                    if let LoadState::Loaded(artist) = &this.active_artist {
+                                move |this, cx| {
+                                    let tracks = match &this.catalog_store.read(cx).active_artist {
+                                        LoadState::Loaded(artist) => Some(artist.top_tracks.clone()),
+                                        _ => None,
+                                    };
+                                    if let Some(tracks) = tracks {
                                         this.dispatch(AppCommand::PlayTracks {
-                                            tracks: artist.top_tracks.clone(),
+                                            tracks,
                                             start_index: idx,
                                         });
                                     }
@@ -506,8 +542,8 @@ fn render_artist_page(shell: &AppShell, id: &ArtistId, cx: &mut Context<AppShell
                         .enumerate()
                         .map(|(idx, album)| {
                             let cover = track_list::pick_thumbnail_url(&album.thumbnails, 256)
-                                .and_then(|url| shell.covers.get_ready(url))
-                                .map(std::path::PathBuf::as_path);
+                                .and_then(|url| shell.player_store.read(cx).cover_path(url))
+                                .map(std::path::Path::to_path_buf);
                             let subtitle = album
                                 .year
                                 .map(|y| y.to_string())
@@ -517,7 +553,7 @@ fn render_artist_page(shell: &AppShell, id: &ArtistId, cx: &mut Context<AppShell
                                 idx,
                                 album.title.clone(),
                                 subtitle,
-                                cover,
+                                cover.as_deref(),
                                 Route::Album(album.id.clone()),
                                 cx,
                             )
@@ -543,8 +579,8 @@ fn render_artist_page(shell: &AppShell, id: &ArtistId, cx: &mut Context<AppShell
                         .enumerate()
                         .map(|(idx, single)| {
                             let cover = track_list::pick_thumbnail_url(&single.thumbnails, 256)
-                                .and_then(|url| shell.covers.get_ready(url))
-                                .map(std::path::PathBuf::as_path);
+                                .and_then(|url| shell.player_store.read(cx).cover_path(url))
+                                .map(std::path::Path::to_path_buf);
                             let subtitle = single
                                 .year
                                 .map(|y| y.to_string())
@@ -554,7 +590,7 @@ fn render_artist_page(shell: &AppShell, id: &ArtistId, cx: &mut Context<AppShell
                                 idx,
                                 single.title.clone(),
                                 subtitle,
-                                cover,
+                                cover.as_deref(),
                                 Route::Album(single.id.clone()),
                                 cx,
                             )
@@ -580,8 +616,8 @@ fn render_artist_page(shell: &AppShell, id: &ArtistId, cx: &mut Context<AppShell
                         .enumerate()
                         .map(|(idx, rel)| {
                             let cover = track_list::pick_thumbnail_url(&rel.thumbnails, 256)
-                                .and_then(|url| shell.covers.get_ready(url))
-                                .map(std::path::PathBuf::as_path);
+                                .and_then(|url| shell.player_store.read(cx).cover_path(url))
+                                .map(std::path::Path::to_path_buf);
                             let subtitle = rel
                                 .subscribers
                                 .clone()
@@ -591,7 +627,7 @@ fn render_artist_page(shell: &AppShell, id: &ArtistId, cx: &mut Context<AppShell
                                 idx,
                                 rel.name.clone(),
                                 subtitle,
-                                cover,
+                                cover.as_deref(),
                                 Route::Artist(rel.id.clone()),
                                 cx,
                             )

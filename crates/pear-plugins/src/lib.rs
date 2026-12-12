@@ -45,6 +45,30 @@ pub fn plugin_secret_key(plugin_id: &str, key: &str) -> String {
     format!("plugin:{plugin_id}:{key}")
 }
 
+/// Builds read-only [`PluginDescriptor`] snapshots for all built-in plugins from a [`pear_core::PluginsConfig`].
+///
+/// This does not invoke any plugin lifecycle hooks and is safe to call on the UI thread.
+#[must_use]
+pub fn builtin_plugin_descriptors(config: &pear_core::PluginsConfig) -> Vec<PluginDescriptor> {
+    let mut manager = PluginManager::new();
+    register_builtin_plugins(&mut manager, new_shared_lyrics_store());
+    manager
+        .descriptors()
+        .into_iter()
+        .map(|mut desc| {
+            desc.enabled = config
+                .enabled
+                .get(desc.meta.id)
+                .copied()
+                .unwrap_or(desc.meta.default_enabled);
+            if let Some(raw) = config.settings.get(desc.meta.id) {
+                desc.settings.merge_json(desc.meta.id, desc.schema, raw);
+            }
+            desc
+        })
+        .collect()
+}
+
 /// Returns all `(plugin_id, setting_key)` pairs marked `secret: true` across built-in plugin schemas.
 #[must_use]
 pub fn builtin_secret_setting_keys() -> Vec<(&'static str, &'static str)> {

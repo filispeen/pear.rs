@@ -17,7 +17,15 @@ use crate::ui::track_list;
 
 /// Search screen with live GPUI text input, autocomplete suggestions, category filters, and results.
 pub fn render_search(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoElement {
-    let active_filter = shell.search_filter;
+    let (active_filter, search_query, search_suggestions, search_results) = {
+        let catalog = shell.catalog_store.read(cx);
+        (
+            catalog.search_filter,
+            catalog.search_query.clone(),
+            catalog.search_suggestions.clone(),
+            catalog.search_results.clone(),
+        )
+    };
 
     v_flex()
         .id("page-search-scroll")
@@ -51,9 +59,8 @@ pub fn render_search(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoE
                         })),
                 ),
         )
-        .when(!shell.search_suggestions.is_empty(), |col| {
-            let suggestion_chips: Vec<_> = shell
-                .search_suggestions
+        .when(!search_suggestions.is_empty(), |col| {
+            let suggestion_chips: Vec<_> = search_suggestions
                 .iter()
                 .take(8)
                 .enumerate()
@@ -92,7 +99,7 @@ pub fn render_search(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoE
                         }))
                 })),
         )
-        .child(match &shell.search_results {
+        .child(match &search_results {
             LoadState::Idle => v_flex()
                 .p_6()
                 .rounded_lg()
@@ -116,7 +123,7 @@ pub fn render_search(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoE
                     div()
                         .text_sm()
                         .text_color(cx.theme().muted_foreground)
-                        .child(format!("Searching for \"{}\"...", shell.search_query)),
+                        .child(format!("Searching for \"{search_query}\"...")),
                 )
                 .into_any_element(),
             LoadState::Error(err) => v_flex()
@@ -145,7 +152,7 @@ pub fn render_search(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoE
                             .small()
                             .label("Retry")
                             .on_click(cx.listener(|this, _, _, cx| {
-                                let q = this.search_query.clone();
+                                let q = this.catalog_store.read(cx).search_query.clone();
                                 this.submit_search(q, cx);
                             })),
                     ),
@@ -177,6 +184,8 @@ fn render_search_results(
     }
 
     let current_id = shell
+        .player_store
+        .read(cx)
         .snapshot
         .current_track
         .as_ref()
@@ -193,18 +202,22 @@ fn render_search_results(
                     let is_playing = current_id.as_ref() == Some(&track.id);
                     let cover = track
                         .best_thumbnail(120)
-                        .and_then(|t| shell.covers.get_ready(&t.url))
-                        .map(std::path::PathBuf::as_path);
+                        .and_then(|t| shell.player_store.read(cx).cover_path(&t.url))
+                        .map(std::path::Path::to_path_buf);
                     track_list::render_track_row(
                         "search-track-row",
                         idx,
                         track,
-                        cover,
+                        cover.as_deref(),
                         is_playing,
-                        move |this, _| {
-                            if let LoadState::Loaded(res) = &this.search_results {
+                        move |this, cx| {
+                            let tracks = match &this.catalog_store.read(cx).search_results {
+                                LoadState::Loaded(res) => Some(res.tracks.clone()),
+                                _ => None,
+                            };
+                            if let Some(tracks) = tracks {
                                 this.dispatch(AppCommand::PlayTracks {
-                                    tracks: res.tracks.clone(),
+                                    tracks,
                                     start_index: idx,
                                 });
                             }
@@ -233,8 +246,8 @@ fn render_search_results(
                 .enumerate()
                 .map(|(idx, album)| {
                     let cover = track_list::pick_thumbnail_url(&album.thumbnails, 256)
-                        .and_then(|url| shell.covers.get_ready(url))
-                        .map(std::path::PathBuf::as_path);
+                        .and_then(|url| shell.player_store.read(cx).cover_path(url))
+                        .map(std::path::Path::to_path_buf);
                     let subtitle = if album.artists.is_empty() {
                         "Album".to_owned()
                     } else {
@@ -250,7 +263,7 @@ fn render_search_results(
                         idx,
                         album.title.clone(),
                         subtitle,
-                        cover,
+                        cover.as_deref(),
                         Route::Album(album.id.clone()),
                         cx,
                     )
@@ -276,8 +289,8 @@ fn render_search_results(
                 .enumerate()
                 .map(|(idx, pl)| {
                     let cover = track_list::pick_thumbnail_url(&pl.thumbnails, 256)
-                        .and_then(|url| shell.covers.get_ready(url))
-                        .map(std::path::PathBuf::as_path);
+                        .and_then(|url| shell.player_store.read(cx).cover_path(url))
+                        .map(std::path::Path::to_path_buf);
                     let subtitle = pl
                         .author
                         .as_ref()
@@ -288,7 +301,7 @@ fn render_search_results(
                         idx,
                         pl.title.clone(),
                         subtitle,
-                        cover,
+                        cover.as_deref(),
                         Route::Playlist(pl.id.clone()),
                         cx,
                     )
@@ -314,8 +327,8 @@ fn render_search_results(
                 .enumerate()
                 .map(|(idx, artist)| {
                     let cover = track_list::pick_thumbnail_url(&artist.thumbnails, 256)
-                        .and_then(|url| shell.covers.get_ready(url))
-                        .map(std::path::PathBuf::as_path);
+                        .and_then(|url| shell.player_store.read(cx).cover_path(url))
+                        .map(std::path::Path::to_path_buf);
                     let subtitle = artist
                         .subscribers
                         .clone()
@@ -325,7 +338,7 @@ fn render_search_results(
                         idx,
                         artist.name.clone(),
                         subtitle,
-                        cover,
+                        cover.as_deref(),
                         Route::Artist(artist.id.clone()),
                         cx,
                     )

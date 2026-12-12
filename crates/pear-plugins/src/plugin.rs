@@ -208,6 +208,11 @@ pub trait PearPlugin: Send + Sync {
     /// Invoked when the plugin transitions from enabled to disabled (hot-toggle without restart).
     fn on_disable(&mut self, _ctx: &PluginContext) {}
 
+    /// Optional hook invoked whenever a single setting key is updated, allowing a plugin
+    /// to synchronize dependent settings (e.g. EQ preset <-> individual band gains) before
+    /// `on_settings_changed` runs.
+    fn on_setting_updated(&mut self, _key: &str, _settings: &mut PluginSettings) {}
+
     /// Invoked whenever a validated setting changes while the plugin is enabled.
     fn on_settings_changed(&mut self, _ctx: &PluginContext, _settings: &PluginSettings) {}
 

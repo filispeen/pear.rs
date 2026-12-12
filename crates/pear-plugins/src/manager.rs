@@ -129,6 +129,7 @@ impl PluginManager {
 
         let validated = field.validate(plugin_id, value)?;
         entry.settings.set_raw(key, validated.clone());
+        entry.plugin.on_setting_updated(key, &mut entry.settings);
         if entry.enabled {
             entry.plugin.on_settings_changed(ctx, &entry.settings);
         }
@@ -144,6 +145,16 @@ impl PluginManager {
             && entry.enabled
         {
             entry.plugin.on_settings_changed(ctx, &entry.settings);
+        }
+    }
+
+    /// Disables all currently enabled plugins (used during graceful shutdown).
+    pub fn disable_all(&mut self, ctx: &PluginContext) {
+        for entry in &mut self.entries {
+            if entry.enabled {
+                entry.enabled = false;
+                entry.plugin.on_disable(ctx);
+            }
         }
     }
 

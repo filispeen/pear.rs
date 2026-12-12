@@ -361,8 +361,8 @@ pub fn render_browse_section(
                 track_cursor += 1;
                 let cover = track
                     .best_thumbnail(256)
-                    .and_then(|t| shell.covers.get_ready(&t.url))
-                    .map(std::path::PathBuf::as_path);
+                    .and_then(|t| shell.player_store.read(cx).cover_path(&t.url))
+                    .map(std::path::Path::to_path_buf);
                 let tracks_ctx = section_tracks.clone();
                 let title = track.title.clone();
                 let subtitle = track.artists_display();
@@ -384,7 +384,7 @@ pub fn render_browse_section(
                                 start_index: start_idx,
                             });
                         }))
-                        .child(render_cover_art(cover, 158.0, cx))
+                        .child(render_cover_art(cover.as_deref(), 158.0, cx))
                         .child(
                             div()
                                 .text_sm()
@@ -404,8 +404,8 @@ pub fn render_browse_section(
             }
             BrowseItem::Album(album) => {
                 let cover = pick_thumbnail_url(&album.thumbnails, 256)
-                    .and_then(|url| shell.covers.get_ready(url))
-                    .map(std::path::PathBuf::as_path);
+                    .and_then(|url| shell.player_store.read(cx).cover_path(url))
+                    .map(std::path::Path::to_path_buf);
                 let id = album.id.clone();
                 let title = album.title.clone();
                 let subtitle = if album.artists.is_empty() {
@@ -423,15 +423,15 @@ pub fn render_browse_section(
                     card_key,
                     title,
                     subtitle,
-                    cover,
+                    cover.as_deref(),
                     Route::Album(id),
                     cx,
                 ));
             }
             BrowseItem::Playlist(playlist) => {
                 let cover = pick_thumbnail_url(&playlist.thumbnails, 256)
-                    .and_then(|url| shell.covers.get_ready(url))
-                    .map(std::path::PathBuf::as_path);
+                    .and_then(|url| shell.player_store.read(cx).cover_path(url))
+                    .map(std::path::Path::to_path_buf);
                 let id = playlist.id.clone();
                 let title = playlist.title.clone();
                 let subtitle = playlist
@@ -444,15 +444,15 @@ pub fn render_browse_section(
                     card_key,
                     title,
                     subtitle,
-                    cover,
+                    cover.as_deref(),
                     Route::Playlist(id),
                     cx,
                 ));
             }
             BrowseItem::Artist(artist) => {
                 let cover = pick_thumbnail_url(&artist.thumbnails, 256)
-                    .and_then(|url| shell.covers.get_ready(url))
-                    .map(std::path::PathBuf::as_path);
+                    .and_then(|url| shell.player_store.read(cx).cover_path(url))
+                    .map(std::path::Path::to_path_buf);
                 let id = artist.id.clone();
                 let title = artist.name.clone();
                 let subtitle = artist
@@ -464,7 +464,7 @@ pub fn render_browse_section(
                     card_key,
                     title,
                     subtitle,
-                    cover,
+                    cover.as_deref(),
                     Route::Artist(id),
                     cx,
                 ));

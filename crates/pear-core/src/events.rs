@@ -6,7 +6,7 @@ use tracing::{debug, trace, warn};
 const EVENT_SUBSCRIBER_CAPACITY: usize = 256;
 const POSITION_TICK_HIGH_WATERMARK: usize = 192;
 
-use crate::config::AppConfig;
+use crate::config::{AppConfig, PluginsConfig};
 use crate::error::{CoreError, CoreResult};
 use crate::models::{LikeStatus, QueueEntry, RepeatMode, Track, TrackId};
 use crate::state::{PlayerSnapshot, SponsorSegment};
@@ -54,6 +54,25 @@ pub enum AppCommand {
     SetLikeStatus { track_id: TrackId, status: LikeStatus },
     StartRadio(TrackId),
     SetPluginEnabled { plugin_id: String, enabled: bool },
+    UpdatePluginSetting {
+        plugin_id: String,
+        key: String,
+        value: serde_json::Value,
+    },
+    QueryPluginSecretStatus {
+        plugin_id: String,
+        key: String,
+    },
+    SavePluginSecret {
+        plugin_id: String,
+        key: String,
+        value: String,
+    },
+    ClearPluginSecret {
+        plugin_id: String,
+        key: String,
+    },
+    RequestDownload(Track),
     UpdateConfig(Box<AppConfig>),
     Shutdown(Sender<()>),
 }
@@ -79,6 +98,12 @@ pub enum AppEvent {
     PluginToggled {
         plugin_id: String,
         enabled: bool,
+    },
+    PluginsStateChanged(PluginsConfig),
+    PluginSecretStatusChanged {
+        plugin_id: String,
+        key: String,
+        configured: bool,
     },
     ConfigChanged(Box<AppConfig>),
     DownloadTrackRequested(Track),

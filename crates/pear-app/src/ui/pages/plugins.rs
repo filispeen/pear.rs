@@ -16,7 +16,7 @@ use crate::app::AppShell;
 
 /// Plugins Manager screen with hot-toggle and auto-generated typed settings UI.
 pub fn render_plugins(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoElement {
-    let descriptors = shell.plugin_manager.descriptors();
+    let descriptors = shell.plugin_descriptors.clone();
     let total_count = descriptors.len();
     let enabled_count = descriptors.iter().filter(|d| d.enabled).count();
     let expanded_id = shell.expanded_plugin_id.as_deref();
@@ -205,8 +205,8 @@ fn render_setting_row(
                 .label(if current { "On" } else { "Off" })
                 .selected(current)
                 .toggled(current)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.update_plugin_setting(plugin_id, key, json!(!current), cx);
+                .on_click(cx.listener(move |this, _, _, _| {
+                    this.update_plugin_setting(plugin_id, key, json!(!current));
                 }))
                 .into_any_element()
         }
@@ -233,8 +233,8 @@ fn render_setting_row(
                         .outline()
                         .xsmall()
                         .label("-")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.update_plugin_setting(plugin_id, key, json!(dec), cx);
+                        .on_click(cx.listener(move |this, _, _, _| {
+                            this.update_plugin_setting(plugin_id, key, json!(dec));
                         })),
                 )
                 .child(div().text_xs().font_weight(FontWeight::MEDIUM).child(formatted))
@@ -243,8 +243,8 @@ fn render_setting_row(
                         .outline()
                         .xsmall()
                         .label("+")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.update_plugin_setting(plugin_id, key, json!(inc), cx);
+                        .on_click(cx.listener(move |this, _, _, _| {
+                            this.update_plugin_setting(plugin_id, key, json!(inc));
                         })),
                 )
                 .into_any_element()
@@ -272,8 +272,8 @@ fn render_setting_row(
                         .outline()
                         .xsmall()
                         .label("-")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.update_plugin_setting(plugin_id, key, json!(dec), cx);
+                        .on_click(cx.listener(move |this, _, _, _| {
+                            this.update_plugin_setting(plugin_id, key, json!(dec));
                         })),
                 )
                 .child(div().text_xs().font_weight(FontWeight::MEDIUM).child(formatted))
@@ -282,8 +282,8 @@ fn render_setting_row(
                         .outline()
                         .xsmall()
                         .label("+")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.update_plugin_setting(plugin_id, key, json!(inc), cx);
+                        .on_click(cx.listener(move |this, _, _, _| {
+                            this.update_plugin_setting(plugin_id, key, json!(inc));
                         })),
                 )
                 .into_any_element()
@@ -302,8 +302,8 @@ fn render_setting_row(
                         .label(opt)
                         .selected(selected)
                         .toggled(selected)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.update_plugin_setting(plugin_id, key, json!(opt), cx);
+                        .on_click(cx.listener(move |this, _, _, _| {
+                            this.update_plugin_setting(plugin_id, key, json!(opt));
                         }))
                 }))
                 .into_any_element()
@@ -357,8 +357,8 @@ fn render_setting_row(
                                 .xsmall()
                                 .label("Clear")
                                 .disabled(!is_configured)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.clear_plugin_secret(plugin_id, key, cx);
+                                .on_click(cx.listener(move |this, _, _, _| {
+                                    this.clear_plugin_secret(plugin_id, key);
                                 })),
                         )
                     })

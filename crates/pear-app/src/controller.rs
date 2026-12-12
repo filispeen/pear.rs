@@ -12,7 +12,10 @@ use pear_core::{
     AppCommand, AppConfig, AppEvent, BotguardStatus, BrowseItem, EventBus, LikeStatus,
     PlaybackQueue, PlaybackStatus, PlayerSnapshot, RepeatMode, ToastLevel, Track, TrackId,
 };
-use pear_plugins::{builtin_secret_setting_keys, plugin_secret_key};
+use pear_plugins::{
+    PluginContext, PluginManager, SharedLyricsStore, builtin_secret_setting_keys,
+    new_shared_lyrics_store, plugin_secret_key, register_builtin_plugins,
+};
 use pear_storage::{AppPaths, ConfigStore, CoverCache, SecretVault, StorageDb};
 use pear_ytm::{
     AudioQuality, InnerTubeActionsClient, ResolvedAudioStream, RustyPipeYtmProvider, YtmActions,
@@ -36,6 +39,7 @@ pub struct ControllerDeps {
     pub secrets: SecretVault,
     pub http_client: Client,
     pub audio: AudioEngine,
+    pub lyrics_store: SharedLyricsStore,
 }
 
 /// Bootstrapped application configuration and background service handles.
@@ -59,7 +63,7 @@ pub fn bootstrap_production(bus: &EventBus, handle: &Handle) -> anyhow::Result<A
         .context("failed to create pear-rs data directories")?;
 
     let config_store = ConfigStore::new(paths.config_file_path());
-    let mut config = match config_store.load_or_default() {
+    let config = match config_store.load_or_default() {
         Ok(loaded) => loaded,
         Err(err) => {
             warn!(%err, "failed to load config.toml, using defaults");
@@ -68,7 +72,6 @@ pub fn bootstrap_production(bus: &EventBus, handle: &Handle) -> anyhow::Result<A
     };
 
     let secrets = SecretVault::system();
-    migrate_plaintext_plugin_secrets(&mut config, &secrets, &config_store);
 
     let db = StorageDb::open(paths.db_path()).context("failed to open SQLite database")?;
     let cover_cache = CoverCache::new(
@@ -192,6 +195,7 @@ pub fn bootstrap_production(bus: &EventBus, handle: &Handle) -> anyhow::Result<A
             secrets,
             http_client,
             audio,
+            lyrics_store: new_shared_lyrics_store(),
         },
         botguard_status,
     })
@@ -273,6 +277,42 @@ enum InternalMessage {
         tracks: Vec<Track>,
     },
     RadioFailed(String),
+    PluginSecretQueried {
+        plugin_id: String,
+        key: String,
+        configured: bool,
+        generation: u64,
+    },
+    PluginSecretUpdated {
+        plugin_id: String,
+        key: String,
+        configured: bool,
+        action: &'static str,
+        generation: u64,
+        result: Result<(), String>,
+    },
+}
+
+enum SecretOp {
+    Query {
+        plugin_id: String,
+        key: String,
+        secret_key: String,
+        generation: u64,
+    },
+    Save {
+        plugin_id: String,
+        key: String,
+        secret_key: String,
+        value: String,
+        generation: u64,
+    },
+    Clear {
+        plugin_id: String,
+        key: String,
+        secret_key: String,
+        generation: u64,
+    },
 }
 
 enum PersistOp {
@@ -300,6 +340,9 @@ struct AppController {
     internal_tx: flume::Sender<InternalMessage>,
     persist_tx: Option<flume::Sender<PersistOp>>,
     persist_handle: Option<tokio::task::JoinHandle<()>>,
+    secret_tx: Option<flume::Sender<SecretOp>>,
+    secret_handle: Option<tokio::task::JoinHandle<()>>,
+    secret_op_gen: HashMap<(String, String), u64>,
     config: AppConfig,
     queue: PlaybackQueue,
     ratings_cache: HashMap<TrackId, LikeStatus>,
@@ -308,6 +351,8 @@ struct AppController {
     pending_load_track: Option<TrackId>,
     load_generation: u64,
     crossfade_generation: u64,
+    plugin_manager: PluginManager,
+    plugin_ctx: PluginContext,
 }
 
 impl AppController {
@@ -357,6 +402,81 @@ impl AppController {
             }
         });
 
+        let plugin_ctx = PluginContext::new(bus.clone(), Some(deps.audio.dsp_sender()))
+            .with_runtime(handle.clone())
+            .with_http_client(deps.http_client.clone())
+            .with_ytm_provider(Arc::clone(&deps.provider))
+            .with_db(deps.db.clone())
+            .with_secrets(deps.secrets.clone())
+            .with_cover_cache(deps.cover_cache.clone());
+        let (secret_tx, secret_rx) = flume::unbounded::<SecretOp>();
+        let secret_vault = deps.secrets.clone();
+        let secret_internal_tx = internal_tx.clone();
+        let secret_handle = handle.spawn_blocking(move || {
+            while let Ok(op) = secret_rx.recv() {
+                match op {
+                    SecretOp::Query {
+                        plugin_id,
+                        key,
+                        secret_key,
+                        generation,
+                    } => {
+                        let configured = secret_vault
+                            .get(&secret_key)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|v| !v.is_empty());
+                        let _ = secret_internal_tx.send(InternalMessage::PluginSecretQueried {
+                            plugin_id,
+                            key,
+                            configured,
+                            generation,
+                        });
+                    }
+                    SecretOp::Save {
+                        plugin_id,
+                        key,
+                        secret_key,
+                        value,
+                        generation,
+                    } => {
+                        let result = secret_vault
+                            .set(&secret_key, &value)
+                            .map_err(|err| err.to_string());
+                        let _ = secret_internal_tx.send(InternalMessage::PluginSecretUpdated {
+                            plugin_id,
+                            key,
+                            configured: true,
+                            action: "save",
+                            generation,
+                            result,
+                        });
+                    }
+                    SecretOp::Clear {
+                        plugin_id,
+                        key,
+                        secret_key,
+                        generation,
+                    } => {
+                        let result = secret_vault
+                            .delete(&secret_key)
+                            .map_err(|err| err.to_string());
+                        let _ = secret_internal_tx.send(InternalMessage::PluginSecretUpdated {
+                            plugin_id,
+                            key,
+                            configured: false,
+                            action: "clear",
+                            generation,
+                            result,
+                        });
+                    }
+                }
+            }
+        });
+
+        let mut plugin_manager = PluginManager::new();
+        register_builtin_plugins(&mut plugin_manager, deps.lyrics_store.clone());
+
         let snapshot = PlayerSnapshot {
             volume: initial_config.audio.volume,
             muted: initial_config.audio.muted,
@@ -373,6 +493,9 @@ impl AppController {
             internal_tx,
             persist_tx: Some(persist_tx),
             persist_handle: Some(persist_handle),
+            secret_tx: Some(secret_tx),
+            secret_handle: Some(secret_handle),
+            secret_op_gen: HashMap::new(),
             config: initial_config,
             queue: PlaybackQueue::new(),
             ratings_cache: HashMap::new(),
@@ -381,6 +504,8 @@ impl AppController {
             pending_load_track: None,
             load_generation: 0,
             crossfade_generation: 0,
+            plugin_manager,
+            plugin_ctx,
         }
     }
 
@@ -394,15 +519,23 @@ impl AppController {
 
     async fn initialize(&mut self) {
         let db = self.deps.db.clone();
+        let secrets = self.deps.secrets.clone();
+        let config_store = self.deps.config_store.clone();
+        let mut cfg_for_migration = self.config.clone();
         let startup = tokio::task::spawn_blocking(move || {
+            migrate_plaintext_plugin_secrets(&mut cfg_for_migration, &secrets, &config_store);
             let ratings = db.list_all_track_ratings();
             let saved_queue = db.load_queue();
-            (ratings, saved_queue)
+            (cfg_for_migration.plugins, ratings, saved_queue)
         })
         .await;
 
         match startup {
-            Ok((ratings_res, queue_res)) => {
+            Ok((migrated_plugins, ratings_res, queue_res)) => {
+                self.config.plugins = migrated_plugins;
+                self.plugin_manager
+                    .apply_config(&self.config, &self.plugin_ctx);
+                self.config.plugins = self.plugin_manager.export_config();
                 match ratings_res {
                     Ok(ratings) => {
                         self.ratings_cache = ratings;
@@ -435,6 +568,9 @@ impl AppController {
             }
             Err(err) => {
                 warn!(%err, "startup storage restore task failed");
+                self.plugin_manager
+                    .apply_config(&self.config, &self.plugin_ctx);
+                self.config.plugins = self.plugin_manager.export_config();
                 self.spawn_initial_feed_fetch();
             }
         }
@@ -442,6 +578,23 @@ impl AppController {
         // Brief delay so the UI entity can register its EventBus subscription before initial sync.
         tokio::time::sleep(Duration::from_millis(60)).await;
         self.publish_queue_and_state();
+        self.bus
+            .publish_event(AppEvent::PluginsStateChanged(self.plugin_manager.export_config()));
+    }
+
+    fn next_secret_gen(&mut self, plugin_id: &str, key: &str) -> u64 {
+        let entry = self
+            .secret_op_gen
+            .entry((plugin_id.to_owned(), key.to_owned()))
+            .or_insert(0);
+        *entry = entry.wrapping_add(1);
+        *entry
+    }
+
+    fn is_current_secret_gen(&self, plugin_id: &str, key: &str, generation: u64) -> bool {
+        self.secret_op_gen
+            .get(&(plugin_id.to_owned(), key.to_owned()))
+            .is_some_and(|&current| current == generation)
     }
 
     fn invalidate_crossfade(&mut self) {
@@ -973,17 +1126,102 @@ impl AppController {
                 });
             }
             AppCommand::SetPluginEnabled { plugin_id, enabled } => {
-                self.config.set_plugin_enabled(plugin_id.clone(), enabled);
-                self.persist_config_async();
-                self.bus
-                    .publish_event(AppEvent::PluginToggled { plugin_id, enabled });
+                match self
+                    .plugin_manager
+                    .set_enabled(&plugin_id, enabled, &self.plugin_ctx)
+                {
+                    Ok(_) => {
+                        self.config.plugins = self.plugin_manager.export_config();
+                        self.persist_config_async();
+                        self.bus
+                            .publish_event(AppEvent::PluginToggled { plugin_id, enabled });
+                        self.bus.publish_event(AppEvent::PluginsStateChanged(
+                            self.config.plugins.clone(),
+                        ));
+                    }
+                    Err(err) => {
+                        warn!(%plugin_id, %err, "failed to toggle plugin");
+                    }
+                }
             }
-            AppCommand::UpdateConfig(new_config) => {
+            AppCommand::UpdatePluginSetting {
+                plugin_id,
+                key,
+                value,
+            } => {
+                match self
+                    .plugin_manager
+                    .update_setting(&plugin_id, &key, value, &self.plugin_ctx)
+                {
+                    Ok(_) => {
+                        self.config.plugins = self.plugin_manager.export_config();
+                        self.persist_config_async();
+                        self.bus.publish_event(AppEvent::PluginsStateChanged(
+                            self.config.plugins.clone(),
+                        ));
+                    }
+                    Err(err) => {
+                        warn!(%plugin_id, %key, %err, "failed to update plugin setting");
+                    }
+                }
+            }
+            AppCommand::QueryPluginSecretStatus { plugin_id, key } => {
+                let generation = self.next_secret_gen(&plugin_id, &key);
+                let secret_key = plugin_secret_key(&plugin_id, &key);
+                if let Some(tx) = &self.secret_tx {
+                    let _ = tx.send(SecretOp::Query {
+                        plugin_id,
+                        key,
+                        secret_key,
+                        generation,
+                    });
+                }
+            }
+            AppCommand::SavePluginSecret {
+                plugin_id,
+                key,
+                value,
+            } => {
+                if value.is_empty() {
+                    return;
+                }
+                let generation = self.next_secret_gen(&plugin_id, &key);
+                let secret_key = plugin_secret_key(&plugin_id, &key);
+                if let Some(tx) = &self.secret_tx {
+                    let _ = tx.send(SecretOp::Save {
+                        plugin_id,
+                        key,
+                        secret_key,
+                        value,
+                        generation,
+                    });
+                }
+            }
+            AppCommand::ClearPluginSecret { plugin_id, key } => {
+                let generation = self.next_secret_gen(&plugin_id, &key);
+                let secret_key = plugin_secret_key(&plugin_id, &key);
+                if let Some(tx) = &self.secret_tx {
+                    let _ = tx.send(SecretOp::Clear {
+                        plugin_id,
+                        key,
+                        secret_key,
+                        generation,
+                    });
+                }
+            }
+            AppCommand::RequestDownload(track) => {
+                self.bus
+                    .publish_event(AppEvent::DownloadTrackRequested(track));
+            }
+            AppCommand::UpdateConfig(mut new_config) => {
                 if new_config.validate().is_err() {
                     return;
                 }
                 let device_changed =
                     new_config.audio.preferred_device != self.config.audio.preferred_device;
+                // Plugin state is managed exclusively by SetPluginEnabled / UpdatePluginSetting
+                // so stale wholesale UpdateConfig commands from UI cannot revert async plugin changes.
+                new_config.plugins = self.config.plugins.clone();
                 self.config = *new_config;
                 self.snapshot.volume = self.config.audio.volume;
                 self.snapshot.muted = self.config.audio.muted;
@@ -1107,6 +1345,58 @@ impl AppController {
                     message: format!("Failed to start radio: {err_msg}"),
                 });
             }
+            InternalMessage::PluginSecretQueried {
+                plugin_id,
+                key,
+                configured,
+                generation,
+            } => {
+                if self.is_current_secret_gen(&plugin_id, &key, generation) {
+                    self.bus.publish_event(AppEvent::PluginSecretStatusChanged {
+                        plugin_id,
+                        key,
+                        configured,
+                    });
+                }
+            }
+            InternalMessage::PluginSecretUpdated {
+                plugin_id,
+                key,
+                configured,
+                action,
+                generation,
+                result,
+            } => match result {
+                Ok(()) => {
+                    self.plugin_manager
+                        .notify_settings_changed(&plugin_id, &self.plugin_ctx);
+                    if self.is_current_secret_gen(&plugin_id, &key, generation) {
+                        self.bus.publish_event(AppEvent::PluginSecretStatusChanged {
+                            plugin_id,
+                            key,
+                            configured,
+                        });
+                    }
+                }
+                Err(err) => {
+                    self.bus.publish_event(AppEvent::Toast {
+                        level: ToastLevel::Error,
+                        message: format!("Failed to {action} secret: {err}"),
+                    });
+                    if self.is_current_secret_gen(&plugin_id, &key, generation)
+                        && let Some(tx) = self.secret_tx.clone()
+                    {
+                        let secret_key = pear_plugins::plugin_secret_key(&plugin_id, &key);
+                        let refresh_gen = self.next_secret_gen(&plugin_id, &key);
+                        let _ = tx.send(SecretOp::Query {
+                            plugin_id,
+                            key,
+                            secret_key,
+                            generation: refresh_gen,
+                        });
+                    }
+                }
+            },
         }
     }
 
@@ -1313,10 +1603,13 @@ pub fn spawn_app_controller(
     deps: ControllerDeps,
 ) {
     let audio_rx = deps.audio.subscribe_events();
+    let plugin_event_rx = bus.subscribe_events();
     let (internal_tx, internal_rx) = flume::unbounded();
-    let mut controller = AppController::new(handle.clone(), bus, initial_config, deps, internal_tx);
+    let bg_handle = handle.clone();
 
     handle.spawn(async move {
+        let mut controller =
+            AppController::new(bg_handle, bus, initial_config, deps, internal_tx);
         info!("app controller started");
         controller.initialize().await;
 
@@ -1330,10 +1623,17 @@ pub fn spawn_app_controller(
                     if let AppCommand::Shutdown(ack) = command {
                         controller.sync_live_position();
                         controller.persist_queue_async();
+                        controller
+                            .plugin_manager
+                            .disable_all(&controller.plugin_ctx);
                         let audio = controller.deps.audio.clone();
                         let _ = tokio::task::spawn_blocking(move || audio.shutdown()).await;
                         drop(controller.persist_tx.take());
                         if let Some(h) = controller.persist_handle.take() {
+                            let _ = h.await;
+                        }
+                        drop(controller.secret_tx.take());
+                        if let Some(h) = controller.secret_handle.take() {
                             let _ = h.await;
                         }
                         let _ = ack.send(());
@@ -1354,14 +1654,34 @@ pub fn spawn_app_controller(
                     };
                     controller.handle_audio_event(event);
                 }
+                res = plugin_event_rx.recv_async() => {
+                    match res {
+                        Ok(event) => {
+                            controller
+                                .plugin_manager
+                                .dispatch_event(&event, &controller.plugin_ctx);
+                        }
+                        Err(err) => {
+                            warn!(%err, "plugin event subscriber closed");
+                            break;
+                        }
+                    }
+                }
             }
         }
 
         if !shutdown_done {
+            controller
+                .plugin_manager
+                .disable_all(&controller.plugin_ctx);
             let audio = controller.deps.audio.clone();
             let _ = tokio::task::spawn_blocking(move || audio.shutdown()).await;
             drop(controller.persist_tx.take());
             if let Some(h) = controller.persist_handle.take() {
+                let _ = h.await;
+            }
+            drop(controller.secret_tx.take());
+            if let Some(h) = controller.secret_handle.take() {
                 let _ = h.await;
             }
         }
@@ -1601,6 +1921,7 @@ mod tests {
             secrets: SecretVault::in_memory(),
             http_client,
             audio,
+            lyrics_store: new_shared_lyrics_store(),
         };
         Ok((deps, db, config_store))
     }
@@ -2342,6 +2663,274 @@ mod tests {
         ctrl_active.deps.audio.shutdown();
         let _ = std::fs::remove_dir_all(&root_active);
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn update_plugin_setting_syncs_equalizer_and_emits_plugins_state_changed()
+    -> anyhow::Result<()> {
+        let root = temp_test_dir("eq-setting");
+        let (bus, _cmd_rx) = EventBus::new();
+        let events = bus.subscribe_events();
+        let handle = Handle::current();
+        let (deps, _db, _store) = make_test_deps(&bus, &handle, &root, Vec::new())?;
+        let (tx, _rx) = flume::unbounded();
+        let mut ctrl = AppController::new(handle, bus, AppConfig::default(), deps, tx);
+
+        ctrl.handle_command(AppCommand::UpdatePluginSetting {
+            plugin_id: "equalizer".to_owned(),
+            key: "preset".to_owned(),
+            value: serde_json::json!("BassBoost"),
+        });
+
+        let mut emitted_plugins = None;
+        while let Ok(ev) = events.try_recv() {
+            if let AppEvent::PluginsStateChanged(cfg) = ev {
+                emitted_plugins = Some(cfg);
+            }
+        }
+        let plugins_cfg = emitted_plugins.ok_or_else(|| anyhow::anyhow!("missing PluginsStateChanged"))?;
+        let eq_settings = plugins_cfg
+            .settings
+            .get("equalizer")
+            .ok_or_else(|| anyhow::anyhow!("missing equalizer settings"))?;
+        assert_eq!(
+            eq_settings.get("preset"),
+            Some(&serde_json::json!("BassBoost"))
+        );
+        let expected_b0 = f64::from(pear_audio::EqualizerPreset::BassBoost.gains_db()[0]);
+        assert_eq!(
+            eq_settings.get("band_0"),
+            Some(&serde_json::json!(expected_b0))
+        );
+
+        ctrl.deps.audio.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn request_download_emits_download_event() -> anyhow::Result<()> {
+        let root = temp_test_dir("req-download");
+        let (bus, _cmd_rx) = EventBus::new();
+        let events = bus.subscribe_events();
+        let handle = Handle::current();
+        let (deps, _db, _store) = make_test_deps(&bus, &handle, &root, Vec::new())?;
+        let (tx, _rx) = flume::unbounded();
+        let mut ctrl = AppController::new(handle, bus, AppConfig::default(), deps, tx);
+
+        let track = Track::new(TrackId::new("dl-1"), "Download Me");
+        ctrl.handle_command(AppCommand::RequestDownload(track));
+
+        let mut saw_download = false;
+        while let Ok(ev) = events.try_recv() {
+            if let AppEvent::DownloadTrackRequested(t) = ev
+                && t.id.as_str() == "dl-1"
+            {
+                saw_download = true;
+            }
+        }
+        assert!(saw_download, "RequestDownload must emit DownloadTrackRequested");
+
+        ctrl.deps.audio.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn secret_commands_serialize_save_query_clear_and_ignore_empty() -> anyhow::Result<()> {
+        let root = temp_test_dir("secret-cmds");
+        let (bus, _cmd_rx) = EventBus::new();
+        let events = bus.subscribe_events();
+        let handle = Handle::current();
+        let (deps, _db, _store) = make_test_deps(&bus, &handle, &root, Vec::new())?;
+        let secrets = deps.secrets.clone();
+        let (tx, rx) = flume::unbounded();
+        let mut ctrl = AppController::new(handle, bus, AppConfig::default(), deps, tx);
+
+        // Empty save must be a no-op.
+        ctrl.handle_command(AppCommand::SavePluginSecret {
+            plugin_id: "scrobbler".to_owned(),
+            key: "listenbrainz_token".to_owned(),
+            value: String::new(),
+        });
+        assert!(rx.try_recv().is_err(), "empty secret save must be ignored");
+
+        // Save -> Query -> Clear in strict FIFO order on the blocking worker.
+        ctrl.handle_command(AppCommand::SavePluginSecret {
+            plugin_id: "scrobbler".to_owned(),
+            key: "listenbrainz_token".to_owned(),
+            value: "lb-secret-123".to_owned(),
+        });
+        let msg1 = rx.recv_async().await?;
+        ctrl.handle_internal(msg1);
+        assert_eq!(
+            secrets.get(&plugin_secret_key("scrobbler", "listenbrainz_token"))?.as_deref(),
+            Some("lb-secret-123")
+        );
+
+        ctrl.handle_command(AppCommand::QueryPluginSecretStatus {
+            plugin_id: "scrobbler".to_owned(),
+            key: "listenbrainz_token".to_owned(),
+        });
+        let msg2 = rx.recv_async().await?;
+        ctrl.handle_internal(msg2);
+
+        ctrl.handle_command(AppCommand::ClearPluginSecret {
+            plugin_id: "scrobbler".to_owned(),
+            key: "listenbrainz_token".to_owned(),
+        });
+        let msg3 = rx.recv_async().await?;
+        ctrl.handle_internal(msg3);
+        assert_eq!(secrets.get(&plugin_secret_key("scrobbler", "listenbrainz_token"))?, None);
+
+        // Simulated keyring error must emit Error Toast.
+        ctrl.handle_internal(InternalMessage::PluginSecretUpdated {
+            plugin_id: "scrobbler".to_owned(),
+            key: "listenbrainz_token".to_owned(),
+            configured: true,
+            action: "save",
+            generation: 999,
+            result: Err("keyring locked".to_owned()),
+        });
+
+        let mut statuses = Vec::new();
+        let mut saw_err_toast = false;
+        while let Ok(ev) = events.try_recv() {
+            match ev {
+                AppEvent::PluginSecretStatusChanged {
+                    plugin_id,
+                    key,
+                    configured,
+                } if plugin_id == "scrobbler" && key == "listenbrainz_token" => {
+                    statuses.push(configured);
+                }
+                AppEvent::Toast {
+                    level: ToastLevel::Error,
+                    message,
+                } if message.contains("keyring locked") => {
+                    saw_err_toast = true;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(statuses, vec![true, true, false]);
+        assert!(saw_err_toast, "secret error must emit Error toast");
+
+        ctrl.deps.audio.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn initialize_migrates_plaintext_plugin_secret_before_applying_plugins() -> anyhow::Result<()> {
+        let root = temp_test_dir("init-migrate-secret");
+        let (bus, cmd_rx) = EventBus::new();
+        let events = bus.subscribe_events();
+        let handle = Handle::current();
+        let (deps, _db, config_store) = make_test_deps(&bus, &handle, &root, Vec::new())?;
+        let secrets = deps.secrets.clone();
+
+        let mut cfg = AppConfig::default();
+        cfg.plugins.enabled.insert("scrobbler".to_owned(), true);
+        cfg.plugins.settings.insert(
+            "scrobbler".to_owned(),
+            serde_json::json!({
+                "lastfm_api_key": "pub-key",
+                "lastfm_api_secret": "legacy-plaintext-secret"
+            }),
+        );
+        config_store.save(&cfg)?;
+
+        spawn_app_controller(&handle, bus.clone(), cmd_rx, cfg, deps);
+
+        let plugins_event = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(AppEvent::PluginsStateChanged(plugins)) = events.recv_async().await {
+                    break plugins;
+                }
+            }
+        })
+        .await?;
+
+        let scrobbler = plugins_event
+            .settings
+            .get("scrobbler")
+            .and_then(|v| v.as_object());
+        assert!(scrobbler.and_then(|m| m.get("lastfm_api_secret")).is_none());
+        assert_eq!(
+            secrets.get("plugin:scrobbler:lastfm_api_secret")?,
+            Some("legacy-plaintext-secret".to_owned())
+        );
+
+        let persisted = config_store.load_or_default()?;
+        assert!(
+            persisted
+                .plugins
+                .settings
+                .get("scrobbler")
+                .and_then(|v| v.get("lastfm_api_secret"))
+                .is_none()
+        );
+
+        bus.send_command(AppCommand::QueryPluginSecretStatus {
+            plugin_id: "scrobbler".to_owned(),
+            key: "lastfm_api_secret".to_owned(),
+        })?;
+        let configured = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(AppEvent::PluginSecretStatusChanged {
+                    plugin_id,
+                    key,
+                    configured,
+                }) = events.recv_async().await
+                    && plugin_id == "scrobbler"
+                    && key == "lastfm_api_secret"
+                {
+                    break configured;
+                }
+            }
+        })
+        .await?;
+        assert!(configured);
+
+        let (done_tx, done_rx) = flume::bounded(1);
+        bus.send_command(AppCommand::Shutdown(done_tx))?;
+        let _ = tokio::time::timeout(Duration::from_secs(2), done_rx.recv_async()).await;
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn update_config_preserves_controller_plugin_state() -> anyhow::Result<()> {
+        let root = temp_test_dir("update-cfg-plugins");
+        let (bus, _cmd_rx) = EventBus::new();
+        let handle = Handle::current();
+        let (deps, _db, _store) = make_test_deps(&bus, &handle, &root, Vec::new())?;
+        let (tx, _rx) = flume::unbounded();
+        let mut ctrl = AppController::new(handle, bus, AppConfig::default(), deps, tx);
+
+        ctrl.handle_command(AppCommand::SetPluginEnabled {
+            plugin_id: "equalizer".to_owned(),
+            enabled: true,
+        });
+        assert!(ctrl.plugin_manager.is_enabled("equalizer"));
+
+        // Send a stale AppConfig where equalizer is disabled.
+        let mut stale_cfg = AppConfig::default();
+        stale_cfg.theme.compact_sidebar = true;
+        stale_cfg.set_plugin_enabled("equalizer", false);
+        ctrl.handle_command(AppCommand::UpdateConfig(Box::new(stale_cfg)));
+
+        assert!(ctrl.config.theme.compact_sidebar);
+        assert!(
+            ctrl.plugin_manager.is_enabled("equalizer"),
+            "UpdateConfig must not revert plugin state"
+        );
+        assert_eq!(ctrl.config.plugins.enabled.get("equalizer"), Some(&true));
+
+        ctrl.deps.audio.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
         Ok(())
     }
 }

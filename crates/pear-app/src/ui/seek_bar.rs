@@ -70,15 +70,21 @@ pub fn handle_seek_scrub_move(
     let Some(prev_ms) = this.seek_scrub_ms else {
         return;
     };
-    let dur = this.snapshot.duration_ms;
-    if this.snapshot.current_track.is_none() || dur == 0 {
+    let (has_track, dur) = {
+        let snap = &this.player_store.read(cx).snapshot;
+        (snap.current_track.is_some(), snap.duration_ms)
+    };
+    if !has_track || dur == 0 {
         this.seek_scrub_ms = None;
         cx.notify();
         return;
     }
     if event.pressed_button != Some(MouseButton::Left) {
         this.seek_scrub_ms = None;
-        this.snapshot.position_ms = prev_ms;
+        this.player_store.update(cx, |player, cx| {
+            player.snapshot.position_ms = prev_ms;
+            cx.notify();
+        });
         this.dispatch(AppCommand::SeekTo {
             position_ms: prev_ms,
         });
@@ -104,7 +110,7 @@ pub fn finish_seek_scrub(
     let Some(scrub_ms) = this.seek_scrub_ms.take() else {
         return;
     };
-    let dur = this.snapshot.duration_ms;
+    let dur = this.player_store.read(cx).snapshot.duration_ms;
     let final_ms = if dur > 0 {
         let bounds = this.seek_bar_bounds.get();
         pointer_x_to_ratio(event.position.x, bounds)
@@ -112,7 +118,10 @@ pub fn finish_seek_scrub(
     } else {
         scrub_ms
     };
-    this.snapshot.position_ms = final_ms;
+    this.player_store.update(cx, |player, cx| {
+        player.snapshot.position_ms = final_ms;
+        cx.notify();
+    });
     this.dispatch(AppCommand::SeekTo {
         position_ms: final_ms,
     });
@@ -121,7 +130,7 @@ pub fn finish_seek_scrub(
 
 /// Pixel-accurate interactive seek bar with buffering overlays and SponsorBlock markers.
 pub fn render_seek_bar(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoElement {
-    let snap = &shell.snapshot;
+    let snap = shell.player_store.read(cx).snapshot.clone();
     let has_track = snap.current_track.is_some();
     let duration_ms = snap.duration_ms;
     let display_pos_ms = shell.seek_scrub_ms.unwrap_or(snap.position_ms);
@@ -170,8 +179,11 @@ pub fn render_seek_bar(shell: &AppShell, cx: &mut Context<AppShell>) -> impl Int
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(|this, event: &MouseDownEvent, _window, cx| {
-                let dur = this.snapshot.duration_ms;
-                if this.snapshot.current_track.is_none() || dur == 0 {
+                let (has_track, dur) = {
+                    let snap = &this.player_store.read(cx).snapshot;
+                    (snap.current_track.is_some(), snap.duration_ms)
+                };
+                if !has_track || dur == 0 {
                     return;
                 }
                 let bounds = this.seek_bar_bounds.get();

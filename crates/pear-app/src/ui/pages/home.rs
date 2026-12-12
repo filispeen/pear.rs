@@ -13,7 +13,24 @@ use crate::ui::track_list;
 
 /// Home screen displaying live YouTube Music shelves and active queue quick picks.
 pub fn render_home(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoElement {
-    let current_idx = shell.queue_current_index;
+    let home_sections = shell.catalog_store.read(cx).home_sections.clone();
+    let (current_idx, quick_queue): (Option<usize>, Vec<_>) = {
+        let player = shell.player_store.read(cx);
+        let quick = player
+            .queue_entries
+            .iter()
+            .take(8)
+            .map(|entry| {
+                let cover = entry
+                    .track
+                    .best_thumbnail(96)
+                    .and_then(|t| player.cover_path(&t.url))
+                    .map(std::path::Path::to_path_buf);
+                (entry.track.clone(), cover)
+            })
+            .collect();
+        (player.queue_current_index, quick)
+    };
 
     v_flex()
         .id("page-home-scroll")
@@ -42,7 +59,7 @@ pub fn render_home(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoEle
                         })),
                 ),
         )
-        .child(match &shell.home_sections {
+        .child(match &home_sections {
             LoadState::Idle | LoadState::Loading => v_flex()
                 .p_6()
                 .rounded_lg()
@@ -112,24 +129,17 @@ pub fn render_home(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoEle
                 )
                 .into_any_element(),
         })
-        .when(!shell.queue_entries.is_empty(), |col| {
-            let quick_rows: Vec<_> = shell
-                .queue_entries
+        .when(!quick_queue.is_empty(), |col| {
+            let quick_rows: Vec<_> = quick_queue
                 .iter()
-                .take(8)
                 .enumerate()
-                .map(|(index, entry)| {
+                .map(|(index, (track, cover))| {
                     let is_current = current_idx == Some(index);
-                    let cover = entry
-                        .track
-                        .best_thumbnail(120)
-                        .and_then(|t| shell.covers.get_ready(&t.url))
-                        .map(std::path::PathBuf::as_path);
                     track_list::render_track_row(
                         "home-queue-row",
                         index,
-                        &entry.track,
-                        cover,
+                        track,
+                        cover.as_deref(),
                         is_current,
                         move |this, _| {
                             this.dispatch(AppCommand::JumpToQueueIndex(index));

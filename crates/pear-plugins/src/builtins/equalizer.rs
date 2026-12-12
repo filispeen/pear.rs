@@ -209,6 +209,18 @@ impl PearPlugin for EqualizerPlugin {
         ctx.send_dsp(DspCommand::SetEqEnabled(false));
     }
 
+    fn on_setting_updated(&mut self, key: &str, settings: &mut PluginSettings) {
+        if key == "preset" {
+            if let Some(preset) = parse_eq_preset(settings.get_str("preset", "Flat")) {
+                for (band_key, gain_db) in BAND_KEYS.iter().zip(preset.gains_db()) {
+                    settings.set_raw(*band_key, serde_json::json!(f64::from(gain_db)));
+                }
+            }
+        } else if key.starts_with("band_") {
+            settings.set_raw("preset", serde_json::json!("Custom"));
+        }
+    }
+
     fn on_settings_changed(&mut self, ctx: &PluginContext, settings: &PluginSettings) {
         Self::apply_curve(ctx, settings);
     }
@@ -258,5 +270,28 @@ mod tests {
 
         plugin.on_disable(&ctx);
         assert!(matches!(dsp_rx.try_recv().ok(), Some(DspCommand::SetEqEnabled(false))));
+    }
+
+    #[test]
+    fn equalizer_synchronizes_preset_and_band_settings() {
+        let (bus, _rx) = EventBus::new();
+        let ctx = PluginContext::new(bus, None);
+        let mut manager = crate::PluginManager::new();
+        manager.register(Box::new(EqualizerPlugin::new()));
+
+        let _ = manager.update_setting("equalizer", "preset", json!("BassBoost"), &ctx);
+        let settings = manager.settings("equalizer");
+        assert!(settings.is_some());
+        if let Some(s) = settings {
+            let expected = EqualizerPreset::BassBoost.gains_db();
+            for (idx, gain) in expected.into_iter().enumerate() {
+                let key = format!("band_{idx}");
+                assert!((s.get_f64(&key, 0.0) - f64::from(gain)).abs() < 1e-4);
+            }
+        }
+
+        let _ = manager.update_setting("equalizer", "band_3", json!(4.5), &ctx);
+        let settings = manager.settings("equalizer");
+        assert_eq!(settings.map(|s| s.get_str("preset", "")), Some("Custom"));
     }
 }

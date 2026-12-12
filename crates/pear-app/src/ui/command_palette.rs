@@ -199,7 +199,7 @@ fn matches_query(needle: &str, primary: &str, secondary: &str) -> bool {
 
 /// Renders the modal Command Palette overlay (`Ctrl+K` / `Cmd+K`).
 pub fn render_command_palette(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoElement {
-    let entries = build_palette_entries(&shell.palette_query, &shell.queue_entries);
+    let entries = build_palette_entries(&shell.palette_query, &shell.player_store.read(cx).queue_entries);
     let selected_idx = if entries.is_empty() {
         0
     } else {

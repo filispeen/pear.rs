@@ -81,7 +81,7 @@ pub fn render_right_panel(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyEl
 }
 
 fn render_queue_tab(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoElement {
-    let count = shell.queue_entries.len();
+    let count = shell.player_store.read(cx).queue_entries.len();
     if count == 0 {
         return v_flex()
             .flex_1()
@@ -102,17 +102,23 @@ fn render_queue_tab(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoEl
         "rp-queue-list",
         count,
         cx.processor(|this, range: Range<usize>, _window, cx| {
-            let current_idx = this.queue_current_index;
-            let mut rows = Vec::with_capacity(range.len());
-            for index in range {
-                let Some(track) = this.queue_entries.get(index).map(|e| e.track.clone()) else {
-                    continue;
-                };
+            let (current_idx, slice): (Option<usize>, Vec<_>) = {
+                let player = this.player_store.read(cx);
+                let items = range
+                    .filter_map(|index| {
+                        let track = player.queue_entries.get(index)?.track.clone();
+                        let cover_path = track
+                            .best_thumbnail(96)
+                            .and_then(|thumb| player.cover_path(&thumb.url))
+                            .map(std::path::Path::to_path_buf);
+                        Some((index, track, cover_path))
+                    })
+                    .collect();
+                (player.queue_current_index, items)
+            };
+            let mut rows = Vec::with_capacity(slice.len());
+            for (index, track, cover_path) in slice {
                 let is_current = current_idx == Some(index);
-                let cover_path = track
-                    .best_thumbnail(96)
-                    .map(|thumb| thumb.url.clone())
-                    .and_then(|url| this.ensure_cover(&url, cx).map(std::path::Path::to_path_buf));
                 rows.push(track_list::render_queue_row(
                     index,
                     &track,
@@ -131,17 +137,20 @@ fn render_queue_tab(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoEl
 }
 
 fn render_lyrics_tab(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoElement {
-    let track_label = shell
-        .snapshot
-        .current_track
-        .as_ref()
-        .map_or_else(|| "No active track".to_owned(), |t| t.title.clone());
-
-    let lyrics_state = shell
-        .lyrics_store
-        .lock()
-        .map(|guard| guard.clone())
-        .unwrap_or(LyricsState::Idle);
+    let (track_label, position_ms, lyrics_state) = {
+        let player = shell.player_store.read(cx);
+        let track_label = player
+            .snapshot
+            .current_track
+            .as_ref()
+            .map_or_else(|| "No active track".to_owned(), |t| t.title.clone());
+        let lyrics_state = player
+            .lyrics_store
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or(LyricsState::Idle);
+        (track_label, player.snapshot.position_ms, lyrics_state)
+    };
 
     match lyrics_state {
         LyricsState::Idle => v_flex()
@@ -205,7 +214,6 @@ fn render_lyrics_tab(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoE
             )
             .into_any_element(),
         LyricsState::Loaded(snapshot) => {
-            let position_ms = shell.snapshot.position_ms;
             let active_idx = active_line_index(&snapshot.synced, position_ms);
 
             let mut container = v_flex()

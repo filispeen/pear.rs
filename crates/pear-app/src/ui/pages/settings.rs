@@ -27,7 +27,7 @@ pub fn render_settings(shell: &AppShell, cx: &mut Context<AppShell>) -> impl Int
     let compact_sidebar = shell.compact_sidebar;
     let dynamic_accent = shell.config.theme.dynamic_accent;
     let custom_accent_rgb = shell.config.theme.custom_accent_rgb;
-    let current_speed = shell.snapshot.playback_speed;
+    let current_speed = shell.player_store.read(cx).snapshot.playback_speed;
     let buffer_kb = shell.config.audio.buffer_size_kb;
     let schema_ver = shell.config.schema_version;
     let botguard_label = match &shell.botguard_status {

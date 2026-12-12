@@ -93,7 +93,8 @@ pub fn render_library(shell: &AppShell, cx: &mut Context<AppShell>) -> impl Into
 }
 
 fn render_playlists_tab(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElement {
-    if shell.local_playlists.is_empty() {
+    let local_playlists = shell.library_store.read(cx).local_playlists.clone();
+    if local_playlists.is_empty() {
         return v_flex()
             .p_6()
             .gap_2()
@@ -116,14 +117,13 @@ fn render_playlists_tab(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElem
             .into_any_element();
     }
 
-    let cards: Vec<_> = shell
-        .local_playlists
+    let cards: Vec<_> = local_playlists
         .iter()
         .enumerate()
         .map(|(idx, pl)| {
             let cover = track_list::pick_thumbnail_url(&pl.thumbnails, 256)
-                .and_then(|url| shell.covers.get_ready(url))
-                .map(std::path::PathBuf::as_path);
+                .and_then(|url| shell.player_store.read(cx).cover_path(url))
+                .map(std::path::Path::to_path_buf);
             let subtitle = match pl.track_count {
                 Some(n) => format!("{n} tracks"),
                 None => "Local playlist".to_owned(),
@@ -133,7 +133,7 @@ fn render_playlists_tab(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElem
                 idx,
                 pl.title.clone(),
                 subtitle,
-                cover,
+                cover.as_deref(),
                 Route::Playlist(pl.id.clone()),
                 cx,
             )
@@ -151,29 +151,31 @@ fn render_playlists_tab(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElem
 
 fn render_liked_tab(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElement {
     let current_id = shell
+        .player_store
+        .read(cx)
         .snapshot
         .current_track
         .as_ref()
         .map(|t| t.id.clone());
+    let liked_tracks = shell.library_store.read(cx).liked_tracks.clone();
 
-    let liked_rows: Vec<_> = shell
-        .liked_tracks
+    let liked_rows: Vec<_> = liked_tracks
         .iter()
         .enumerate()
         .map(|(idx, track)| {
             let is_playing = current_id.as_ref() == Some(&track.id);
             let cover = track
                 .best_thumbnail(120)
-                .and_then(|t| shell.covers.get_ready(&t.url))
-                .map(std::path::PathBuf::as_path);
+                .and_then(|t| shell.player_store.read(cx).cover_path(&t.url))
+                .map(std::path::Path::to_path_buf);
             track_list::render_track_row(
                 "lib-liked-row",
                 idx,
                 track,
-                cover,
+                cover.as_deref(),
                 is_playing,
-                move |this, _| {
-                    let tracks = this.liked_tracks.clone();
+                move |this, cx| {
+                    let tracks = this.library_store.read(cx).liked_tracks.clone();
                     if idx < tracks.len() {
                         this.dispatch(AppCommand::PlayTracks {
                             tracks,
@@ -213,7 +215,7 @@ fn render_liked_tab(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElement 
 }
 
 fn render_history_tab(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElement {
-    let count = shell.play_history.len();
+    let count = shell.library_store.read(cx).play_history.len();
     if count == 0 {
         return v_flex()
             .p_6()
@@ -234,18 +236,24 @@ fn render_history_tab(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElemen
         "lib-history-list",
         count,
         cx.processor(|this, range: Range<usize>, _window, cx| {
-            let current_id = this.snapshot.current_track.as_ref().map(|t| t.id.clone());
-            let mut items = Vec::with_capacity(range.len());
-            for idx in range {
-                let Some(entry) = this.play_history.get(idx) else {
-                    continue;
-                };
-                let track = entry.track.clone();
-                let cover_url = track.best_thumbnail(120).map(|t| t.url.clone());
-                let cover_path = cover_url
-                    .as_deref()
-                    .and_then(|url| this.ensure_cover(url, cx))
-                    .map(std::path::Path::to_path_buf);
+            let (current_id, slice): (Option<_>, Vec<_>) = {
+                let player = this.player_store.read(cx);
+                let library = this.library_store.read(cx);
+                let current_id = player.snapshot.current_track.as_ref().map(|t| t.id.clone());
+                let rows = range
+                    .filter_map(|idx| {
+                        let track = library.play_history.get(idx)?.track.clone();
+                        let cover_path = track
+                            .best_thumbnail(120)
+                            .and_then(|t| player.cover_path(&t.url))
+                            .map(std::path::Path::to_path_buf);
+                        Some((idx, track, cover_path))
+                    })
+                    .collect();
+                (current_id, rows)
+            };
+            let mut items = Vec::with_capacity(slice.len());
+            for (idx, track, cover_path) in slice {
                 let is_playing = current_id.as_ref() == Some(&track.id);
                 items.push(track_list::render_track_row(
                     "lib-history-row",
@@ -253,9 +261,14 @@ fn render_history_tab(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElemen
                     &track,
                     cover_path.as_deref(),
                     is_playing,
-                    move |this, _| {
-                        let tracks: Vec<Track> =
-                            this.play_history.iter().map(|h| h.track.clone()).collect();
+                    move |this, cx| {
+                        let tracks: Vec<Track> = this
+                            .library_store
+                            .read(cx)
+                            .play_history
+                            .iter()
+                            .map(|h| h.track.clone())
+                            .collect();
                         if idx < tracks.len() {
                             this.dispatch(AppCommand::PlayTracks {
                                 tracks,

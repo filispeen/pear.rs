@@ -3,6 +3,7 @@ mod controller;
 mod data;
 mod os_integration;
 mod router;
+mod stores;
 mod theme;
 mod ui;
 
@@ -74,11 +75,10 @@ fn main() -> anyhow::Result<()> {
     let bootstrap = controller::bootstrap_production(&bus, runtime.handle())?;
     let config = bootstrap.config;
     let botguard_status = bootstrap.botguard_status;
-    let dsp_tx = bootstrap.deps.audio.dsp_sender();
+    let lyrics_store = bootstrap.deps.lyrics_store.clone();
     let spectrum_analyzer = std::sync::Arc::new(std::sync::Mutex::new(
         bootstrap.deps.audio.take_spectrum_analyzer(),
     ));
-    let app_secrets = bootstrap.deps.secrets.clone();
     let data_client = UiDataClient::new(
         runtime.handle().clone(),
         Arc::clone(&bootstrap.deps.provider),
@@ -113,8 +113,7 @@ fn main() -> anyhow::Result<()> {
             let app_bus = bus.clone();
             let app_config = config.clone();
             let app_data = data_client.clone();
-            let app_secrets = app_secrets.clone();
-            let app_dsp_tx = dsp_tx.clone();
+            let app_lyrics = lyrics_store.clone();
             let app_analyzer = spectrum_analyzer
                 .lock()
                 .ok()
@@ -126,8 +125,7 @@ fn main() -> anyhow::Result<()> {
                         app_bus,
                         app_config,
                         app_data,
-                        app_secrets,
-                        Some(app_dsp_tx),
+                        app_lyrics,
                         app_analyzer,
                         app_botguard_status,
                         window,

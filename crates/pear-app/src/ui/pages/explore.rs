@@ -12,7 +12,15 @@ use crate::ui::track_list;
 
 /// Explore screen with live YouTube Music moods/genres and browse shelves.
 pub fn render_explore(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoElement {
-    let active_mood = shell.active_mood_id.as_deref();
+    let (active_mood_id, explore_moods, explore_sections) = {
+        let catalog = shell.catalog_store.read(cx);
+        (
+            catalog.active_mood_id.clone(),
+            catalog.explore_moods.clone(),
+            catalog.explore_sections.clone(),
+        )
+    };
+    let active_mood = active_mood_id.as_deref();
 
     v_flex()
         .id("page-explore-scroll")
@@ -41,10 +49,9 @@ pub fn render_explore(shell: &AppShell, cx: &mut Context<AppShell>) -> impl Into
                         })),
                 ),
         )
-        .when(!shell.explore_moods.is_empty(), |col| {
+        .when(!explore_moods.is_empty(), |col| {
             let all_selected = active_mood.is_none();
-            let mood_buttons: Vec<_> = shell
-                .explore_moods
+            let mood_buttons: Vec<_> = explore_moods
                 .iter()
                 .enumerate()
                 .map(|(idx, mood)| {
@@ -96,7 +103,7 @@ pub fn render_explore(shell: &AppShell, cx: &mut Context<AppShell>) -> impl Into
                     ),
             )
         })
-        .child(match &shell.explore_sections {
+        .child(match &explore_sections {
             LoadState::Idle | LoadState::Loading => v_flex()
                 .p_6()
                 .rounded_lg()

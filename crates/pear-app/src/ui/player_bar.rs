@@ -15,7 +15,17 @@ use crate::ui::{seek_bar, track_list};
 /// Bottom player bar with metadata, transport controls, timeline, volume, and right-panel toggles.
 #[inline(never)]
 pub fn render_player_bar(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElement {
-    let snap = &shell.snapshot;
+    let (snap, cover_path, visualizer_bars) = {
+        let player = shell.player_store.read(cx);
+        let snap = player.snapshot.clone();
+        let cover_path = snap
+            .current_track
+            .as_ref()
+            .and_then(|t| t.best_thumbnail(256))
+            .and_then(|thumb| player.cover_path(&thumb.url))
+            .map(std::path::Path::to_path_buf);
+        (snap, cover_path, player.visualizer_bars.clone())
+    };
     let has_track = snap.current_track.is_some();
     let title = snap
         .current_track
@@ -34,13 +44,7 @@ pub fn render_player_bar(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyEle
     };
     let current_track = snap.current_track.clone();
     let track_id = current_track.as_ref().map(|t| t.id.clone());
-    let downloader_enabled = shell.plugin_manager.is_enabled("downloader");
-    let cover_path = snap
-        .current_track
-        .as_ref()
-        .and_then(|t| t.best_thumbnail(256))
-        .and_then(|thumb| shell.covers.get_ready(&thumb.url))
-        .map(std::path::PathBuf::as_path);
+    let downloader_enabled = shell.is_plugin_enabled("downloader");
     let like_status = snap
         .current_track
         .as_ref()
@@ -89,7 +93,7 @@ pub fn render_player_bar(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyEle
                 .min_w_0()
                 .items_center()
                 .gap_3()
-                .child(track_list::render_cover_art(cover_path, 48.0, cx))
+                .child(track_list::render_cover_art(cover_path.as_deref(), 48.0, cx))
                 .child(
                     v_flex()
                         .flex_1()
@@ -185,8 +189,8 @@ pub fn render_player_bar(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyEle
         )
         // Center section: optional FFT visualizer, transport controls, and timeline
         .child({
-            let show_viz = shell.plugin_manager.is_enabled("audio-visualizer")
-                && !shell.visualizer_bars.is_empty();
+            let show_viz = shell.is_plugin_enabled("audio-visualizer")
+                && !visualizer_bars.is_empty();
             let mut center = v_flex()
                 .flex_1()
                 .max_w(px(560.0))
@@ -201,7 +205,7 @@ pub fn render_player_bar(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyEle
                         .items_end()
                         .justify_center()
                         .gap(px(2.0))
-                        .children(shell.visualizer_bars.iter().copied().map(|level| {
+                        .children(visualizer_bars.iter().copied().map(|level| {
                             let h = 2.0 + level.clamp(0.0, 1.0) * 16.0;
                             div()
                                 .flex_1()
@@ -333,19 +337,17 @@ pub fn render_player_bar(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyEle
         })
         // Right section: playback speed, volume, and right-panel toggles (Queue / Lyrics / Related)
         .child({
-            let precise_enabled = shell.plugin_manager.is_enabled("precise-volume");
+            let precise_enabled = shell.is_plugin_enabled("precise-volume");
             let vol_step = if precise_enabled {
                 shell
-                    .plugin_manager
-                    .settings("precise-volume")
+                    .plugin_settings("precise-volume")
                     .map_or(2, |s| s.get_i64("step_percent", 2))
             } else {
                 10
             };
-            let speed_enabled = shell.plugin_manager.is_enabled("playback-speed");
+            let speed_enabled = shell.is_plugin_enabled("playback-speed");
             let current_speed = shell
-                .plugin_manager
-                .settings("playback-speed")
+                .plugin_settings("playback-speed")
                 .map_or(snap.playback_speed, |s| s.get_f64("speed", 1.0) as f32);
 
             let mut right = h_flex()
@@ -365,12 +367,11 @@ pub fn render_player_bar(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyEle
                         .selected((current_speed - 1.0).abs() > 0.01)
                         .toggled((current_speed - 1.0).abs() > 0.01)
                         .tooltip("Cycle Playback Speed")
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_click(cx.listener(move |this, _, _, _| {
                             this.update_plugin_setting(
                                 "playback-speed",
                                 "speed",
                                 json!(f64::from(next_speed)),
-                                cx,
                             );
                         })),
                 );

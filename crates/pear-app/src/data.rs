@@ -11,10 +11,12 @@ use pear_storage::{CoverCache, HistoryEntry, StorageDb};
 use pear_ytm::{MoodCategory, YtmProvider};
 use reqwest::Client;
 use tokio::runtime::Handle;
+use tokio::sync::Semaphore;
 use tracing::debug;
 
 const LOCAL_HISTORY_LIMIT: usize = 200;
 const DEFAULT_COVER_INDEX_CAPACITY: usize = 512;
+const MAX_CONCURRENT_COVER_DOWNLOADS: usize = 12;
 
 /// Combined Explore feed sections and mood/genre categories.
 pub type ExploreData = (Vec<BrowseSection>, Vec<MoodCategory>);
@@ -37,6 +39,7 @@ pub struct UiDataClient {
     db: StorageDb,
     cover_cache: CoverCache,
     http_client: Client,
+    cover_download_semaphore: Arc<Semaphore>,
 }
 
 impl UiDataClient {
@@ -54,32 +57,8 @@ impl UiDataClient {
             db,
             cover_cache,
             http_client,
+            cover_download_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_COVER_DOWNLOADS)),
         }
-    }
-
-    #[must_use]
-    pub fn runtime_handle(&self) -> &Handle {
-        &self.handle
-    }
-
-    #[must_use]
-    pub fn http_client(&self) -> &Client {
-        &self.http_client
-    }
-
-    #[must_use]
-    pub fn provider(&self) -> &Arc<dyn YtmProvider> {
-        &self.provider
-    }
-
-    #[must_use]
-    pub fn db(&self) -> &StorageDb {
-        &self.db
-    }
-
-    #[must_use]
-    pub fn cover_cache(&self) -> &CoverCache {
-        &self.cover_cache
     }
 
     /// Resolves a cover image URL to a local PNG path via the disk [`CoverCache`].
@@ -93,6 +72,7 @@ impl UiDataClient {
 
         let cover_cache = self.cover_cache.clone();
         let http_client = self.http_client.clone();
+        let semaphore = Arc::clone(&self.cover_download_semaphore);
 
         self.handle.spawn(async move {
             let check_url = url.clone();
@@ -105,6 +85,11 @@ impl UiDataClient {
                 let _ = tx.send(Some(path));
                 return;
             }
+
+            let Ok(_permit) = semaphore.acquire_owned().await else {
+                let _ = tx.send(None);
+                return;
+            };
 
             let downloaded = match http_client.get(&url).send().await {
                 Ok(resp) if resp.status().is_success() => match resp.bytes().await {
