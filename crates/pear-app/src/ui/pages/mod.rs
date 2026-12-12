@@ -84,6 +84,7 @@ fn render_album_page(shell: &AppShell, id: &AlbumId, cx: &mut Context<AppShell>)
                         .child(track_list::render_card_cover_art(
                             cover.as_deref(),
                             224.0,
+                            false,
                             cx,
                         ))
                         .child(
@@ -291,6 +292,7 @@ fn render_playlist_page(
                         .child(track_list::render_card_cover_art(
                             cover.as_deref(),
                             224.0,
+                            false,
                             cx,
                         ))
                         .child(

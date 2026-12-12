@@ -1,8 +1,9 @@
 use gpui_kit::component::input::Input;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    Context, ElementId, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _, px,
+    AnyElement, Context, ElementId, FontWeight, InteractiveElement as _, IntoElement,
+    ParentElement as _, StatefulInteractiveElement as _, Styled as _, div,
+    prelude::FluentBuilder as _, px,
 };
 use pear_core::{AppCommand, AudioQuality, AuthState, BotguardStatus, ThemeMode};
 
@@ -29,7 +30,7 @@ fn render_ytm_pill(
     ytm: YtmPalette,
     on_click: impl Fn(&mut AppShell, &mut gpui_kit::Window, &mut Context<AppShell>) + 'static,
     cx: &mut Context<AppShell>,
-) -> impl IntoElement {
+) -> AnyElement {
     let height = if compact { 28.0 } else { 32.0 };
     h_flex()
         .id(id)
@@ -57,6 +58,7 @@ fn render_ytm_pill(
             on_click(this, window, cx);
         }))
         .child(label.into())
+        .into_any_element()
 }
 
 /// Settings screen: theme, accent palette, Compact Sidebar, playback speed, and config options.

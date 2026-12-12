@@ -371,6 +371,7 @@ pub fn render_compact_mini_player(shell: &AppShell, cx: &mut Context<AppShell>) 
                 .child(track_list::render_card_cover_art(
                     cover_path.as_deref(),
                     220.0,
+                    false,
                     cx,
                 ))
                 .child(
