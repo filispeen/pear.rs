@@ -28,9 +28,15 @@ pub const DEFAULT_SIGN_IN_TIMEOUT: Duration = Duration::from_secs(300);
 /// Default interval between CDP `Storage.getCookies` polls.
 pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
-/// Settle delay after `SAPISID` + `SID` first appear so the redirect to
-/// `music.youtube.com` can finish writing host and rotated session cookies.
-const DEFAULT_SETTLE_DELAY: Duration = Duration::from_secs(1);
+/// Brief delay after the interactive browser closes so Windows/Chromium finishes
+/// releasing SingletonLock and flushing the SQLite cookie journal.
+const PHASE1_FLUSH_SETTLE: Duration = Duration::from_millis(250);
+
+/// Maximum time spent reading persisted cookies from the headless CDP instance.
+const HEADLESS_EXTRACT_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Poll interval for the headless CDP cookie extraction phase.
+const HEADLESS_POLL_INTERVAL: Duration = Duration::from_millis(200);
 
 const DEVTOOLS_PORT_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 const DEVTOOLS_PORT_POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -630,6 +636,13 @@ impl BrowserSessionGuard {
         matches!(tokio::time::timeout(grace, child.wait()).await, Ok(Ok(_)))
     }
 
+    /// Transfers ownership of the profile `TempDir` after the child process has
+    /// already exited (used to hand the profile directory into Phase 2).
+    fn take_temp_dir_after_exit(mut self) -> Option<TempDir> {
+        self.child = None;
+        self.temp_dir.take()
+    }
+
     async fn shutdown(mut self, ws: Option<&mut CdpWebSocket>) {
         if let Some(ws) = ws {
             let _ = tokio::time::timeout(
@@ -674,8 +687,43 @@ impl Drop for BrowserSessionGuard {
     }
 }
 
-/// Launches an isolated Chromium `--app` window and polls CDP until YouTube Music
-/// sign-in cookies are available, the user cancels, closes the window, or times out.
+/// Builds CLI arguments for Phase 1: a clean interactive Chromium window with
+/// no remote-debugging or automation flags so Google Sign-In accepts it normally.
+#[must_use]
+fn build_phase1_sign_in_args(user_data_arg: &str) -> Vec<String> {
+    vec![
+        format!("--user-data-dir={user_data_arg}"),
+        "--no-first-run".to_owned(),
+        "--no-default-browser-check".to_owned(),
+        "--disable-background-mode".to_owned(),
+        "--new-window".to_owned(),
+        YTM_SIGN_IN_URL.to_owned(),
+    ]
+}
+
+/// Builds CLI arguments for Phase 2: a short-lived headless Chromium process on
+/// the same profile directory that decrypts its own cookies via CDP.
+#[must_use]
+fn build_phase2_headless_cdp_args(user_data_arg: &str) -> Vec<String> {
+    vec![
+        "--headless=new".to_owned(),
+        format!("--user-data-dir={user_data_arg}"),
+        "--remote-debugging-port=0".to_owned(),
+        "--no-first-run".to_owned(),
+        "--no-default-browser-check".to_owned(),
+        "--disable-background-mode".to_owned(),
+        "--disable-gpu".to_owned(),
+        "about:blank".to_owned(),
+    ]
+}
+
+/// Launches an isolated two-phase Chromium sign-in flow:
+///
+/// 1. Opens a clean interactive browser window (without `--remote-debugging-port`)
+///    so Google's sign-in page does not reject the browser as insecure.
+/// 2. Once the user signs in and closes the window, briefly launches the same
+///    browser in `--headless=new` mode on the same temporary profile to read
+///    the decrypted `HttpOnly` cookies via CDP, then cleans up the profile.
 pub async fn sign_in_with_browser(
     browser: &ChromiumBrowser,
     cancel_rx: watch::Receiver<bool>,
@@ -684,7 +732,7 @@ pub async fn sign_in_with_browser(
         browser,
         cancel_rx,
         DEFAULT_SIGN_IN_TIMEOUT,
-        DEFAULT_POLL_INTERVAL,
+        HEADLESS_POLL_INTERVAL,
     )
     .await
 }
@@ -701,16 +749,11 @@ pub async fn sign_in_with_browser_config(
     }
 
     let (temp_dir, user_data_arg) = create_profile_temp_dir(browser).await?;
-    let port_file = temp_dir.path().join("DevToolsActivePort");
 
-    let mut cmd = Command::new(&browser.executable);
-    cmd.arg(format!("--user-data-dir={user_data_arg}"))
-        .arg("--remote-debugging-port=0")
-        .arg("--no-first-run")
-        .arg("--no-default-browser-check")
-        .arg("--disable-default-apps")
-        .arg("--disable-extensions")
-        .arg(format!("--app={YTM_SIGN_IN_URL}"))
+    // Phase 1: clean interactive sign-in without remote debugging flags.
+    let mut interactive_cmd = Command::new(&browser.executable);
+    interactive_cmd
+        .args(build_phase1_sign_in_args(&user_data_arg))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -718,14 +761,84 @@ pub async fn sign_in_with_browser_config(
     #[cfg(target_os = "windows")]
     {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
+        interactive_cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
-    info!(browser = %browser.name, "launching isolated browser window for YouTube Music sign-in");
-    let child = cmd
+    info!(
+        browser = %browser.name,
+        "launching clean browser window for YouTube Music sign-in (phase 1)"
+    );
+    let interactive_child = interactive_cmd
         .spawn()
         .map_err(|err| BrowserAuthError::LaunchFailed(err.to_string()))?;
-    let mut guard = BrowserSessionGuard::new(child, temp_dir);
+    let mut phase1_guard = BrowserSessionGuard::new(interactive_child, temp_dir);
+
+    let phase1_wait = async {
+        let Some(child) = phase1_guard.child.as_mut() else {
+            return Ok(());
+        };
+        child
+            .wait()
+            .await
+            .map(|_| ())
+            .map_err(|err| BrowserAuthError::Io(err.to_string()))
+    };
+
+    let phase1_res = tokio::select! {
+        res = phase1_wait => res,
+        () = wait_for_cancel(&mut cancel_rx) => Err(BrowserAuthError::Cancelled),
+        () = tokio::time::sleep(timeout) => Err(BrowserAuthError::Timeout),
+    };
+
+    if let Err(err) = phase1_res {
+        phase1_guard.shutdown(None).await;
+        return Err(err);
+    }
+
+    let Some(temp_dir) = phase1_guard.take_temp_dir_after_exit() else {
+        return Err(BrowserAuthError::Io(
+            "temporary browser profile was unexpectedly released".to_owned(),
+        ));
+    };
+
+    // Give Chromium a brief moment to flush its cookie journal and release locks.
+    tokio::select! {
+        () = tokio::time::sleep(PHASE1_FLUSH_SETTLE) => {}
+        () = wait_for_cancel(&mut cancel_rx) => {
+            drop(temp_dir);
+            return Err(BrowserAuthError::Cancelled);
+        }
+    }
+
+    let port_file = temp_dir.path().join("DevToolsActivePort");
+    let _ = std::fs::remove_file(&port_file);
+
+    // Phase 2: brief headless CDP pass on the same profile to read decrypted cookies.
+    let mut headless_cmd = Command::new(&browser.executable);
+    headless_cmd
+        .args(build_phase2_headless_cdp_args(&user_data_arg))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    #[cfg(target_os = "windows")]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        headless_cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    debug!(
+        browser = %browser.name,
+        "launching headless CDP pass to read persisted YouTube Music cookies (phase 2)"
+    );
+    let headless_child = match headless_cmd.spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            drop(temp_dir);
+            return Err(BrowserAuthError::LaunchFailed(err.to_string()));
+        }
+    };
+    let mut guard = BrowserSessionGuard::new(headless_child, temp_dir);
 
     let (port, ws_path) = match wait_for_devtools_port(&port_file, &mut guard, &mut cancel_rx).await
     {
@@ -736,7 +849,7 @@ pub async fn sign_in_with_browser_config(
         }
     };
 
-    debug!(port, "connecting to browser CDP WebSocket endpoint");
+    debug!(port, "connecting to headless browser CDP WebSocket endpoint");
     let connect_limit = WS_CONNECT_TIMEOUT.min(timeout);
     let connect_res = tokio::select! {
         res = tokio::time::timeout(connect_limit, CdpWebSocket::connect("127.0.0.1", port, &ws_path)) => {
@@ -764,20 +877,28 @@ pub async fn sign_in_with_browser_config(
         }
     };
 
+    let extract_timeout = HEADLESS_EXTRACT_TIMEOUT.min(timeout);
     let poll_result = poll_cdp_for_cookies_with_guard(
         &mut ws,
         Some(&mut guard),
         &mut cancel_rx,
-        timeout,
+        extract_timeout,
         poll_interval,
-        DEFAULT_SETTLE_DELAY,
+        Duration::ZERO,
     )
     .await;
 
     guard.shutdown(Some(&mut ws)).await;
 
-    let cookie_header = poll_result?;
-    info!(browser = %browser.name, "captured YouTube Music session cookies via CDP");
+    // If Phase 2 times out without finding SAPISID+SID, the user closed the Phase 1
+    // browser window before completing Google sign-in.
+    let cookie_header = match poll_result {
+        Ok(header) => header,
+        Err(BrowserAuthError::Timeout) => return Err(BrowserAuthError::WindowClosed),
+        Err(err) => return Err(err),
+    };
+
+    info!(browser = %browser.name, "captured YouTube Music session cookies via two-phase CDP");
     Ok(BrowserAuthOutcome {
         browser_name: browser.name.clone(),
         cookie_header,
@@ -1940,5 +2061,27 @@ mod tests {
         .await;
 
         assert!(matches!(result, Err(BrowserAuthError::Timeout)));
+    }
+
+    #[test]
+    fn phase1_args_omit_cdp_and_automation_flags_and_phase2_uses_headless_cdp() {
+        let p1 = build_phase1_sign_in_args("/tmp/pear-profile");
+        assert!(p1.iter().any(|a| a == "--user-data-dir=/tmp/pear-profile"));
+        assert!(p1.iter().any(|a| a == "--disable-background-mode"));
+        assert!(p1.iter().any(|a| a == YTM_SIGN_IN_URL));
+        assert!(
+            !p1.iter().any(|a| a.starts_with("--remote-debugging-port")
+                || a == "--disable-extensions"
+                || a == "--disable-default-apps"
+                || a == "--enable-automation"
+                || a.starts_with("--app=")),
+            "Phase 1 args must not include remote debugging or automation flags: {p1:?}"
+        );
+
+        let p2 = build_phase2_headless_cdp_args("/tmp/pear-profile");
+        assert!(p2.iter().any(|a| a == "--headless=new"));
+        assert!(p2.iter().any(|a| a == "--user-data-dir=/tmp/pear-profile"));
+        assert!(p2.iter().any(|a| a == "--remote-debugging-port=0"));
+        assert!(p2.iter().any(|a| a == "about:blank"));
     }
 }
