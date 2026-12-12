@@ -2656,26 +2656,25 @@ mod tests {
         )?;
         let events = engine.subscribe_events();
 
-        // Crossfade disabled (default); short 350ms WAV immediately enters the 4s gapless window.
-        let wav1 = build_sine_wav(48_000, 16_800, 440.0);
-        let wav2 = build_sine_wav(48_000, 12_000, 660.0);
-        let prepared = rt.block_on(engine.prepare_track(
-            AudioSource::Bytes {
-                data: wav2,
-                hint: DecodeHint::from_extension("wav"),
-            },
-            Some(TrackId::new("gapless-2")),
-            Some(250),
-        ))?;
-
+        // Crossfade disabled (default); 2s WAV immediately enters the 4s gapless window.
+        let wav1 = build_sine_wav(48_000, 96_000, 440.0);
+        let wav2 = build_sine_wav(48_000, 19_200, 660.0);
         engine.load_and_play(
             AudioSource::Bytes {
                 data: wav1,
                 hint: DecodeHint::from_extension("wav"),
             },
             Some(TrackId::new("gapless-1")),
-            Some(350),
+            Some(2_000),
         )?;
+        let prepared = rt.block_on(engine.prepare_track(
+            AudioSource::Bytes {
+                data: wav2,
+                hint: DecodeHint::from_extension("wav"),
+            },
+            Some(TrackId::new("gapless-2")),
+            Some(400),
+        ))?;
         engine.queue_gapless_next(prepared)?;
 
         let mut saw_prepare = false;
@@ -2714,24 +2713,24 @@ mod tests {
         )?;
         let events = engine.subscribe_events();
 
-        let wav1 = build_sine_wav(48_000, 12_000, 440.0);
-        let wav2 = build_sine_wav(48_000, 12_000, 660.0);
-        let prepared = rt.block_on(engine.prepare_track(
-            AudioSource::Bytes {
-                data: wav2,
-                hint: DecodeHint::from_extension("wav"),
-            },
-            Some(TrackId::new("gapless-cancelled")),
-            Some(250),
-        ))?;
+        let wav1 = build_sine_wav(48_000, 48_000, 440.0);
+        let wav2 = build_sine_wav(48_000, 19_200, 660.0);
         engine.load_and_play(
             AudioSource::Bytes {
                 data: wav1,
                 hint: DecodeHint::from_extension("wav"),
             },
             Some(TrackId::new("gapless-only")),
-            Some(250),
+            Some(1_000),
         )?;
+        let prepared = rt.block_on(engine.prepare_track(
+            AudioSource::Bytes {
+                data: wav2,
+                hint: DecodeHint::from_extension("wav"),
+            },
+            Some(TrackId::new("gapless-cancelled")),
+            Some(400),
+        ))?;
         engine.queue_gapless_next(prepared)?;
         engine.cancel_gapless_next();
 

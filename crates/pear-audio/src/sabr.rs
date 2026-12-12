@@ -4007,8 +4007,42 @@ mod tests {
                 match listener.accept() {
                     Ok((mut sock, _)) => {
                         let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
-                        let mut buf = [0u8; 4096];
-                        let _ = sock.read(&mut buf);
+                        let mut req_buf = Vec::new();
+                        let mut tmp = [0u8; 1024];
+                        let mut header_end = None;
+                        while header_end.is_none() {
+                            match sock.read(&mut tmp) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => {
+                                    req_buf.extend_from_slice(&tmp[..n]);
+                                    if let Some(pos) =
+                                        req_buf.windows(4).position(|w| w == b"\r\n\r\n")
+                                    {
+                                        header_end = Some(pos + 4);
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(h_end) = header_end {
+                            let hdr_text = String::from_utf8_lossy(&req_buf[..h_end]);
+                            let content_len = hdr_text
+                                .lines()
+                                .find_map(|line| {
+                                    let (k, v) = line.split_once(':')?;
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        v.trim().parse::<usize>().ok()
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or(0);
+                            while req_buf.len().saturating_sub(h_end) < content_len {
+                                match sock.read(&mut tmp) {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(n) => req_buf.extend_from_slice(&tmp[..n]),
+                                }
+                            }
+                        }
                         let body = if req_idx == 0 { &ump1 } else { &ump2 };
                         req_idx += 1;
                         let resp = format!(
