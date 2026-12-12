@@ -16,11 +16,8 @@ pub struct LibraryStore {
     pub auth_state: AuthState,
     pub local_playlists: Vec<PlaylistSummary>,
     pub synced_playlists: Vec<PlaylistSummary>,
-    #[allow(dead_code)]
     pub synced_albums: Vec<AlbumSummary>,
-    #[allow(dead_code)]
     pub synced_artists: Vec<ArtistSummary>,
-    #[allow(dead_code)]
     pub subscriptions: Vec<ArtistSummary>,
     pub play_history: Vec<HistoryEntry>,
     pub synced_history: Vec<Track>,

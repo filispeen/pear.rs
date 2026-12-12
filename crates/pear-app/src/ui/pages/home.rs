@@ -1,19 +1,27 @@
-use gpui_kit::component::button::Button;
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, div,
+    StatefulInteractiveElement as _, Styled as _, div, px,
 };
 use pear_core::AppCommand;
 
 use crate::app::AppShell;
 use crate::data::LoadState;
+use crate::theme::ytm_palette;
 use crate::ui::track_list;
 
-/// Home screen displaying live YouTube Music shelves and active queue quick picks.
+/// Home screen displaying live YouTube Music shelves, continuations, and quick queue resume.
 pub fn render_home(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoElement {
-    let home_sections = shell.catalog_store.read(cx).home_sections.clone();
+    let ytm = ytm_palette(cx.theme());
+    let (home_sections, has_more) = {
+        let catalog = shell.catalog_store.read(cx);
+        (
+            catalog.home_sections.clone(),
+            catalog.home_continuation.is_some(),
+        )
+    };
     let (current_idx, quick_queue): (Option<usize>, Vec<_>) = {
         let player = shell.player_store.read(cx);
         let quick = player
@@ -37,22 +45,18 @@ pub fn render_home(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoEle
         .flex_1()
         .min_h_0()
         .overflow_y_scroll()
-        .p_6()
-        .gap_6()
+        .px_8()
+        .py_6()
+        .gap_8()
         .child(
             h_flex()
                 .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .text_2xl()
-                        .font_weight(FontWeight::BOLD)
-                        .child("Home"),
-                )
+                .justify_end()
                 .child(
                     Button::new("home-refresh")
-                        .outline()
-                        .small()
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::RotateCw)
                         .label("Refresh")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.load_home(cx);
@@ -63,13 +67,11 @@ pub fn render_home(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoEle
             LoadState::Idle | LoadState::Loading => v_flex()
                 .p_6()
                 .rounded_lg()
-                .bg(cx.theme().sidebar)
-                .border_1()
-                .border_color(cx.theme().border)
+                .bg(ytm.surface)
                 .child(
                     div()
                         .text_sm()
-                        .text_color(cx.theme().muted_foreground)
+                        .text_color(ytm.text_secondary)
                         .child("Loading YouTube Music home feed..."),
                 )
                 .into_any_element(),
@@ -77,19 +79,18 @@ pub fn render_home(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoEle
                 .p_6()
                 .gap_3()
                 .rounded_lg()
-                .bg(cx.theme().sidebar)
-                .border_1()
-                .border_color(cx.theme().border)
+                .bg(ytm.surface)
                 .child(
                     div()
                         .text_sm()
                         .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(ytm.text_primary)
                         .child("Could not load Home feed"),
                 )
                 .child(
                     div()
                         .text_xs()
-                        .text_color(cx.theme().muted_foreground)
+                        .text_color(ytm.text_secondary)
                         .child(err.clone()),
                 )
                 .child(
@@ -107,18 +108,16 @@ pub fn render_home(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoEle
             LoadState::Loaded(sections) if sections.is_empty() => v_flex()
                 .p_6()
                 .rounded_lg()
-                .bg(cx.theme().sidebar)
-                .border_1()
-                .border_color(cx.theme().border)
+                .bg(ytm.surface)
                 .child(
                     div()
                         .text_sm()
-                        .text_color(cx.theme().muted_foreground)
+                        .text_color(ytm.text_secondary)
                         .child("No sections returned by YouTube Music."),
                 )
                 .into_any_element(),
             LoadState::Loaded(sections) => v_flex()
-                .gap_6()
+                .gap_8()
                 .children(
                     sections
                         .iter()
@@ -127,6 +126,31 @@ pub fn render_home(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoEle
                             track_list::render_browse_section(idx, section, shell, cx)
                         }),
                 )
+                .when(has_more, |col| {
+                    col.child(
+                        h_flex().justify_center().pt_2().child(
+                            div()
+                                .id("home-load-more")
+                                .h(px(36.0))
+                                .px_5()
+                                .rounded_full()
+                                .bg(ytm.chip_bg)
+                                .text_color(ytm.text_primary)
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .flex()
+                                .items_center()
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(ytm.chip_hover))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.catalog_store.update(cx, |catalog, cx| {
+                                        catalog.load_home_more(cx);
+                                    });
+                                }))
+                                .child("Load more"),
+                        ),
+                    )
+                })
                 .into_any_element(),
         })
         .when(!quick_queue.is_empty(), |col| {
@@ -154,11 +178,12 @@ pub fn render_home(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoEle
                     .gap_3()
                     .child(
                         div()
-                            .text_lg()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Continue Listening"),
+                            .text_2xl()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(ytm.text_primary)
+                            .child("Continue listening"),
                     )
-                    .child(v_flex().gap_1().children(quick_rows)),
+                    .child(v_flex().children(quick_rows)),
             )
         })
 }

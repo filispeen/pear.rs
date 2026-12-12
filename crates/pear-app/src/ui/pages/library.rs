@@ -1,7 +1,7 @@
 use std::ops::Range;
 
-use gpui_kit::component::button::Button;
-use gpui_kit::component::{ActiveTheme as _, Selectable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, div, uniform_list,
@@ -10,34 +10,60 @@ use pear_core::{AppCommand, Track};
 
 use crate::app::{AppShell, LibraryTab};
 use crate::router::Route;
+use crate::theme::ytm_palette;
 use crate::ui::track_list;
 
-/// Library screen with local SQLite playlists, liked songs, and virtualized playback history.
+/// Library screen with YouTube Music category chips and real playlists, songs, albums, artists, and history.
 pub fn render_library(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoElement {
+    let ytm = ytm_palette(cx.theme());
     let active_tab = shell.library_tab;
 
     v_flex()
         .flex_1()
         .min_h_0()
-        .p_6()
-        .gap_5()
+        .px_8()
+        .py_6()
+        .gap_6()
         .child(
             h_flex()
                 .items_center()
                 .justify_between()
+                .gap_4()
                 .child(
-                    div()
-                        .text_2xl()
-                        .font_weight(FontWeight::BOLD)
-                        .child("Library"),
+                    h_flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .children(LibraryTab::all().iter().copied().enumerate().map(|(idx, tab)| {
+                            let selected = active_tab == tab;
+                            track_list::render_ytm_chip(
+                                ("lib-tab", idx),
+                                tab.label(),
+                                selected,
+                                move |this, _, cx| {
+                                    this.library_tab = tab;
+                                    if matches!(
+                                        tab,
+                                        LibraryTab::Playlists
+                                            | LibraryTab::Liked
+                                            | LibraryTab::History
+                                    ) {
+                                        this.load_library(cx);
+                                    }
+                                    cx.notify();
+                                },
+                                cx,
+                            )
+                        })),
                 )
                 .child(
                     h_flex()
                         .gap_2()
+                        .flex_shrink_0()
                         .child(
                             Button::new("library-sync-ytm")
-                                .outline()
+                                .ghost()
                                 .small()
+                                .icon(IconName::RotateCw)
                                 .label("Sync YTM")
                                 .on_click(cx.listener(|this, _, _, _| {
                                     this.dispatch(AppCommand::SyncLibrary);
@@ -45,7 +71,7 @@ pub fn render_library(shell: &AppShell, cx: &mut Context<AppShell>) -> impl Into
                         )
                         .child(
                             Button::new("library-refresh")
-                                .outline()
+                                .ghost()
                                 .small()
                                 .label("Refresh")
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -54,58 +80,17 @@ pub fn render_library(shell: &AppShell, cx: &mut Context<AppShell>) -> impl Into
                         ),
                 ),
         )
-        .child(
-            h_flex()
-                .flex_wrap()
-                .gap_2()
-                .children(LibraryTab::all().iter().copied().enumerate().map(|(idx, tab)| {
-                    let selected = active_tab == tab;
-                    Button::new(("lib-tab", idx))
-                        .outline()
-                        .small()
-                        .label(tab.label())
-                        .selected(selected)
-                        .toggled(selected)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.library_tab = tab;
-                            if matches!(
-                                tab,
-                                LibraryTab::Playlists | LibraryTab::Liked | LibraryTab::History
-                            ) {
-                                this.load_library(cx);
-                            }
-                            cx.notify();
-                        }))
-                })),
-        )
         .child(match active_tab {
             LibraryTab::Playlists => render_playlists_tab(shell, cx),
             LibraryTab::Liked => render_liked_tab(shell, cx),
+            LibraryTab::Albums => render_albums_tab(shell, ytm, cx),
+            LibraryTab::Artists => render_artists_tab(shell, ytm, cx),
             LibraryTab::History => render_history_tab(shell, cx),
-            other => v_flex()
-                .p_6()
-                .gap_2()
-                .rounded_lg()
-                .bg(cx.theme().sidebar)
-                .border_1()
-                .border_color(cx.theme().border)
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(other.label()),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child("Remote account library sync will be enabled once YouTube Music authentication is configured. You can browse albums and artists via Home, Explore, or Search."),
-                )
-                .into_any_element(),
         })
 }
 
 fn render_playlists_tab(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElement {
+    let ytm = ytm_palette(cx.theme());
     let (local_playlists, synced_playlists) = {
         let lib = shell.library_store.read(cx);
         (lib.local_playlists.clone(), lib.synced_playlists.clone())
@@ -119,19 +104,18 @@ fn render_playlists_tab(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElem
             .p_6()
             .gap_2()
             .rounded_lg()
-            .bg(cx.theme().sidebar)
-            .border_1()
-            .border_color(cx.theme().border)
+            .bg(ytm.surface)
             .child(
                 div()
                     .text_sm()
                     .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(ytm.text_primary)
                     .child("No playlists yet"),
             )
             .child(
                 div()
                     .text_xs()
-                    .text_color(cx.theme().muted_foreground)
+                    .text_color(ytm.text_secondary)
                     .child("Local playlists and synced YouTube Music playlists will appear here."),
             )
             .into_any_element();
@@ -145,7 +129,7 @@ fn render_playlists_tab(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElem
                 .and_then(|url| shell.player_store.read(cx).cover_path(url))
                 .map(std::path::Path::to_path_buf);
             let subtitle = match pl.track_count {
-                Some(n) => format!("{n} tracks"),
+                Some(n) => format!("{n} songs"),
                 None if pl.is_local => "Local playlist".to_owned(),
                 None => "YouTube Music".to_owned(),
             };
@@ -166,11 +150,148 @@ fn render_playlists_tab(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElem
         .flex_1()
         .min_h_0()
         .overflow_y_scroll()
-        .child(h_flex().flex_wrap().gap_3().children(cards))
+        .child(h_flex().flex_wrap().gap_4().children(cards))
+        .into_any_element()
+}
+
+fn render_albums_tab(
+    shell: &AppShell,
+    ytm: crate::theme::YtmPalette,
+    cx: &mut Context<AppShell>,
+) -> AnyElement {
+    let albums = shell.library_store.read(cx).synced_albums.clone();
+    if albums.is_empty() {
+        return v_flex()
+            .p_6()
+            .gap_2()
+            .rounded_lg()
+            .bg(ytm.surface)
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(ytm.text_primary)
+                    .child("No saved albums yet"),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(ytm.text_secondary)
+                    .child("Sign in and click Sync YTM to load your saved YouTube Music albums."),
+            )
+            .into_any_element();
+    }
+
+    let cards: Vec<_> = albums
+        .iter()
+        .enumerate()
+        .map(|(idx, album)| {
+            let cover = track_list::pick_thumbnail_url(&album.thumbnails, 256)
+                .and_then(|url| shell.player_store.read(cx).cover_path(url))
+                .map(std::path::Path::to_path_buf);
+            let subtitle = if album.artists.is_empty() {
+                "Album".to_owned()
+            } else {
+                album
+                    .artists
+                    .iter()
+                    .map(|a| a.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            track_list::render_nav_card(
+                "lib-album",
+                idx,
+                album.title.clone(),
+                subtitle,
+                cover.as_deref(),
+                Route::Album(album.id.clone()),
+                cx,
+            )
+        })
+        .collect();
+
+    v_flex()
+        .id("lib-albums-scroll")
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .child(h_flex().flex_wrap().gap_4().children(cards))
+        .into_any_element()
+}
+
+fn render_artists_tab(
+    shell: &AppShell,
+    ytm: crate::theme::YtmPalette,
+    cx: &mut Context<AppShell>,
+) -> AnyElement {
+    let artists = {
+        let lib = shell.library_store.read(cx);
+        let mut combined = lib.subscriptions.clone();
+        for artist in &lib.synced_artists {
+            if !combined.iter().any(|existing| existing.id == artist.id) {
+                combined.push(artist.clone());
+            }
+        }
+        combined
+    };
+
+    if artists.is_empty() {
+        return v_flex()
+            .p_6()
+            .gap_2()
+            .rounded_lg()
+            .bg(ytm.surface)
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(ytm.text_primary)
+                    .child("No artists or subscriptions yet"),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(ytm.text_secondary)
+                    .child("Sign in and click Sync YTM to load your subscribed artists."),
+            )
+            .into_any_element();
+    }
+
+    let cards: Vec<_> = artists
+        .iter()
+        .enumerate()
+        .map(|(idx, artist)| {
+            let cover = track_list::pick_thumbnail_url(&artist.thumbnails, 256)
+                .and_then(|url| shell.player_store.read(cx).cover_path(url))
+                .map(std::path::Path::to_path_buf);
+            let subtitle = artist
+                .subscribers
+                .clone()
+                .unwrap_or_else(|| "Artist".to_owned());
+            track_list::render_artist_card(
+                "lib-artist",
+                idx,
+                artist.name.clone(),
+                subtitle,
+                cover.as_deref(),
+                Route::Artist(artist.id.clone()),
+                cx,
+            )
+        })
+        .collect();
+
+    v_flex()
+        .id("lib-artists-scroll")
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .child(h_flex().flex_wrap().gap_4().children(cards))
         .into_any_element()
 }
 
 fn render_liked_tab(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElement {
+    let ytm = ytm_palette(cx.theme());
     let current_id = shell
         .player_store
         .read(cx)
@@ -213,13 +334,11 @@ fn render_liked_tab(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElement 
         return v_flex()
             .p_6()
             .rounded_lg()
-            .bg(cx.theme().sidebar)
-            .border_1()
-            .border_color(cx.theme().border)
+            .bg(ytm.surface)
             .child(
                 div()
                     .text_sm()
-                    .text_color(cx.theme().muted_foreground)
+                    .text_color(ytm.text_secondary)
                     .child("No liked songs yet. Click thumbs-up in the player bar to like a track."),
             )
             .into_any_element();
@@ -230,12 +349,12 @@ fn render_liked_tab(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElement 
         .flex_1()
         .min_h_0()
         .overflow_y_scroll()
-        .gap_1()
         .children(liked_rows)
         .into_any_element()
 }
 
 fn render_history_tab(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElement {
+    let ytm = ytm_palette(cx.theme());
     let (local_count, synced_count) = {
         let lib = shell.library_store.read(cx);
         (lib.play_history.len(), lib.synced_history.len())
@@ -246,13 +365,11 @@ fn render_history_tab(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElemen
         return v_flex()
             .p_6()
             .rounded_lg()
-            .bg(cx.theme().sidebar)
-            .border_1()
-            .border_color(cx.theme().border)
+            .bg(ytm.surface)
             .child(
                 div()
                     .text_sm()
-                    .text_color(cx.theme().muted_foreground)
+                    .text_color(ytm.text_secondary)
                     .child("Playback history is empty. Play a song or sync your YouTube Music library."),
             )
             .into_any_element();

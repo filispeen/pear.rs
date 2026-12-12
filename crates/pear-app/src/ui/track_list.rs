@@ -4,15 +4,16 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, FontWeight, InteractiveElement as _, IntoElement,
-    ObjectFit, ParentElement as _, Render, Role, StatefulInteractiveElement as _, Styled as _,
-    StyledImage as _, Window, div, img, px,
+    AnyElement, App, AppContext as _, Context, ElementId, FontWeight, InteractiveElement as _,
+    IntoElement, ObjectFit, ParentElement as _, Render, Role, StatefulInteractiveElement as _,
+    Styled as _, StyledImage as _, Window, div, img, px,
 };
 use pear_core::{AppCommand, BrowseItem, BrowseSection, Thumbnail, Track};
 
 use crate::app::AppShell;
-use crate::ui::right_panel::RightPanelView;
 use crate::router::Route;
+use crate::theme::ytm_palette;
+use crate::ui::right_panel::RightPanelView;
 
 /// Drag payload for reordering tracks in the playback queue.
 #[derive(Clone)]
@@ -27,22 +28,23 @@ struct QueueDragPreview {
 
 impl Render for QueueDragPreview {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let ytm = ytm_palette(cx.theme());
         div()
             .px_3()
             .py_1()
             .rounded_md()
-            .bg(cx.theme().secondary)
+            .bg(ytm.surface_elevated)
             .border_1()
             .border_color(cx.theme().primary)
             .text_xs()
             .font_weight(FontWeight::MEDIUM)
-            .text_color(cx.theme().foreground)
+            .text_color(ytm.text_primary)
             .child(format!("Move: {}", self.title))
     }
 }
 
 /// Fixed row height in pixels for virtualized `uniform_list` track rows.
-pub const QUEUE_ROW_HEIGHT_PX: f32 = 52.0;
+pub const QUEUE_ROW_HEIGHT_PX: f32 = 56.0;
 
 /// Picks the best thumbnail URL from a slice of [`Thumbnail`] entries.
 #[must_use]
@@ -61,16 +63,53 @@ pub fn pick_thumbnail_url(thumbnails: &[Thumbnail], target_width: u32) -> Option
         .map(|t| t.url.as_str())
 }
 
-/// Renders a rounded cover-art thumbnail from a cached local PNG path, or a styled placeholder.
+/// Renders a YouTube Music style filter chip (white fill / dark ink when active).
+pub fn render_ytm_chip(
+    id: impl Into<ElementId>,
+    label: impl Into<String>,
+    active: bool,
+    on_click: impl Fn(&mut AppShell, &mut Window, &mut Context<AppShell>) + 'static,
+    cx: &mut Context<AppShell>,
+) -> AnyElement {
+    let ytm = ytm_palette(cx.theme());
+    let text = label.into();
+
+    div()
+        .id(id.into())
+        .role(Role::Button)
+        .h(px(32.0))
+        .px_3()
+        .rounded_lg()
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .text_xs()
+        .font_weight(FontWeight::MEDIUM)
+        .cursor_pointer()
+        .bg(if active { ytm.pill_bg } else { ytm.chip_bg })
+        .text_color(if active {
+            ytm.pill_fg
+        } else {
+            ytm.text_primary
+        })
+        .when(!active, |el| el.hover(move |s| s.bg(ytm.chip_hover)))
+        .on_click(cx.listener(move |this, _, window, cx| {
+            on_click(this, window, cx);
+        }))
+        .child(text)
+        .into_any_element()
+}
+
+/// Renders a rounded square cover-art thumbnail from a cached local PNG path, or a clean placeholder.
 pub fn render_cover_art(path: Option<&Path>, size_px: f32, cx: &App) -> AnyElement {
+    let ytm = ytm_palette(cx.theme());
     let container = div()
         .size(px(size_px))
         .flex_shrink_0()
-        .rounded_md()
+        .rounded_sm()
         .overflow_hidden()
-        .bg(cx.theme().secondary)
-        .border_1()
-        .border_color(cx.theme().border)
+        .bg(ytm.surface_elevated)
         .flex()
         .items_center()
         .justify_center();
@@ -85,6 +124,36 @@ pub fn render_cover_art(path: Option<&Path>, size_px: f32, cx: &App) -> AnyEleme
             .into_any_element()
     } else {
         container
+            .text_color(ytm.text_muted)
+            .child(Icon::new(IconName::Play).size_4())
+            .into_any_element()
+    }
+}
+
+/// Renders a circular artist avatar thumbnail from a cached local PNG path, or a clean placeholder.
+pub fn render_circle_cover_art(path: Option<&Path>, size_px: f32, cx: &App) -> AnyElement {
+    let ytm = ytm_palette(cx.theme());
+    let container = div()
+        .size(px(size_px))
+        .flex_shrink_0()
+        .rounded_full()
+        .overflow_hidden()
+        .bg(ytm.surface_elevated)
+        .flex()
+        .items_center()
+        .justify_center();
+
+    if let Some(local_path) = path {
+        container
+            .child(
+                img(local_path.to_path_buf())
+                    .size_full()
+                    .object_fit(ObjectFit::Cover),
+            )
+            .into_any_element()
+    } else {
+        container
+            .text_color(ytm.text_muted)
             .child(Icon::new(IconName::Play).size_4())
             .into_any_element()
     }
@@ -98,6 +167,7 @@ pub fn render_queue_row(
     is_current: bool,
     cx: &mut Context<RightPanelView>,
 ) -> AnyElement {
+    let ytm = ytm_palette(cx.theme());
     let title = track.title.clone();
     let artists = track.artists_display();
     let duration = track.duration_display();
@@ -113,12 +183,13 @@ pub fn render_queue_row(
         .h(px(QUEUE_ROW_HEIGHT_PX))
         .items_center()
         .justify_between()
-        .gap_2()
+        .gap_3()
         .px_2()
-        .rounded_md()
+        .border_b_1()
+        .border_color(ytm.divider)
         .cursor_pointer()
-        .when(is_current, |row| row.bg(cx.theme().secondary))
-        .hover(|s| s.bg(cx.theme().muted))
+        .when(is_current, |row| row.bg(ytm.active))
+        .hover(move |s| s.bg(ytm.hover))
         .on_drag(
             DraggedQueueRow {
                 index,
@@ -150,24 +221,8 @@ pub fn render_queue_row(
                 .flex_1()
                 .min_w_0()
                 .items_center()
-                .gap_2()
-                .child(
-                    div()
-                        .w(px(20.0))
-                        .flex_shrink_0()
-                        .text_xs()
-                        .text_color(if is_current {
-                            cx.theme().primary
-                        } else {
-                            cx.theme().muted_foreground
-                        })
-                        .child(if is_current {
-                            ">".to_owned()
-                        } else {
-                            format!("{}", index + 1)
-                        }),
-                )
-                .child(render_cover_art(cover_path, 36.0, cx))
+                .gap_3()
+                .child(render_cover_art(cover_path, 40.0, cx))
                 .child(
                     v_flex()
                         .flex_1()
@@ -178,12 +233,12 @@ pub fn render_queue_row(
                                 .font_weight(if is_current {
                                     FontWeight::SEMIBOLD
                                 } else {
-                                    FontWeight::NORMAL
+                                    FontWeight::MEDIUM
                                 })
                                 .text_color(if is_current {
                                     cx.theme().primary
                                 } else {
-                                    cx.theme().foreground
+                                    ytm.text_primary
                                 })
                                 .truncate()
                                 .child(title),
@@ -191,7 +246,7 @@ pub fn render_queue_row(
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(cx.theme().muted_foreground)
+                                .text_color(ytm.text_secondary)
                                 .truncate()
                                 .child(artists),
                         ),
@@ -205,7 +260,7 @@ pub fn render_queue_row(
                 .child(
                     div()
                         .text_xs()
-                        .text_color(cx.theme().muted_foreground)
+                        .text_color(ytm.text_muted)
                         .child(duration),
                 )
                 .child(
@@ -223,7 +278,7 @@ pub fn render_queue_row(
         .into_any_element()
 }
 
-/// Renders a fixed-height catalog track row suitable for `uniform_list` virtualization.
+/// Renders a clean borderless YouTube Music catalog track row suitable for `uniform_list`.
 pub fn render_track_row(
     id_prefix: &'static str,
     index: usize,
@@ -233,6 +288,7 @@ pub fn render_track_row(
     on_activate: impl Fn(&mut AppShell, &mut Context<AppShell>) + 'static,
     cx: &mut Context<AppShell>,
 ) -> AnyElement {
+    let ytm = ytm_palette(cx.theme());
     let title = track.title.clone();
     let artists = track.artists_display();
     let album = track
@@ -250,20 +306,11 @@ pub fn render_track_row(
         .justify_between()
         .gap_3()
         .px_3()
-        .rounded_md()
-        .bg(if is_playing_track {
-            cx.theme().secondary
-        } else {
-            cx.theme().sidebar
-        })
-        .border_1()
-        .border_color(if is_playing_track {
-            cx.theme().primary
-        } else {
-            cx.theme().border
-        })
+        .border_b_1()
+        .border_color(ytm.divider)
+        .when(is_playing_track, |row| row.bg(ytm.active))
         .cursor_pointer()
-        .hover(|s| s.border_color(cx.theme().primary))
+        .hover(move |s| s.bg(ytm.hover))
         .on_click(cx.listener(move |this, _, _, cx| {
             on_activate(this, cx);
         }))
@@ -281,7 +328,7 @@ pub fn render_track_row(
                         .text_color(if is_playing_track {
                             cx.theme().primary
                         } else {
-                            cx.theme().muted_foreground
+                            ytm.text_muted
                         })
                         .child(if is_playing_track {
                             ">".to_owned()
@@ -289,7 +336,7 @@ pub fn render_track_row(
                             format!("{}", index + 1)
                         }),
                 )
-                .child(render_cover_art(cover_path, 36.0, cx))
+                .child(render_cover_art(cover_path, 40.0, cx))
                 .child(
                     v_flex()
                         .flex_1()
@@ -301,7 +348,7 @@ pub fn render_track_row(
                                 .text_color(if is_playing_track {
                                     cx.theme().primary
                                 } else {
-                                    cx.theme().foreground
+                                    ytm.text_primary
                                 })
                                 .truncate()
                                 .child(title),
@@ -309,7 +356,7 @@ pub fn render_track_row(
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(cx.theme().muted_foreground)
+                                .text_color(ytm.text_secondary)
                                 .truncate()
                                 .child(artists),
                         ),
@@ -318,10 +365,10 @@ pub fn render_track_row(
         .when(!album.is_empty(), |row| {
             row.child(
                 div()
-                    .w(px(180.0))
+                    .w(px(200.0))
                     .flex_shrink_0()
                     .text_xs()
-                    .text_color(cx.theme().muted_foreground)
+                    .text_color(ytm.text_secondary)
                     .truncate()
                     .child(album),
             )
@@ -330,19 +377,21 @@ pub fn render_track_row(
             div()
                 .flex_shrink_0()
                 .text_xs()
-                .text_color(cx.theme().muted_foreground)
+                .text_color(ytm.text_muted)
                 .child(duration),
         )
         .into_any_element()
 }
 
-/// Renders a [`BrowseSection`] shelf of clickable albums, playlists, artists, and tracks.
+/// Renders a [`BrowseSection`] shelf in YouTube Music style: compact song rows for
+/// track-only shelves (e.g., Quick picks) and clean borderless media/artist cards for others.
 pub fn render_browse_section(
     section_idx: usize,
     section: &BrowseSection,
     shell: &AppShell,
     cx: &mut Context<AppShell>,
 ) -> AnyElement {
+    let ytm = ytm_palette(cx.theme());
     let section_tracks: Vec<Track> = section
         .items
         .iter()
@@ -352,155 +401,247 @@ pub fn render_browse_section(
         })
         .collect();
 
-    let mut track_cursor = 0usize;
-    let mut cards = Vec::with_capacity(section.items.len());
-    for (item_idx, item) in section.items.iter().enumerate() {
-        let card_key = section_idx.saturating_mul(1000).saturating_add(item_idx);
-        match item {
-            BrowseItem::Track(track) => {
-                let start_idx = track_cursor;
-                track_cursor += 1;
-                let cover = track
-                    .best_thumbnail(256)
-                    .and_then(|t| shell.player_store.read(cx).cover_path(&t.url))
-                    .map(std::path::Path::to_path_buf);
-                let tracks_ctx = section_tracks.clone();
-                let title = track.title.clone();
-                let subtitle = track.artists_display();
-                cards.push(
-                    v_flex()
-                        .id(("browse-track", card_key))
-                        .w(px(184.0))
-                        .p_3()
-                        .gap_2()
-                        .rounded_lg()
-                        .bg(cx.theme().sidebar)
-                        .border_1()
-                        .border_color(cx.theme().border)
-                        .cursor_pointer()
-                        .hover(|s| s.border_color(cx.theme().primary))
-                        .on_click(cx.listener(move |this, _, _, _| {
-                            this.dispatch(AppCommand::PlayTracks {
-                                tracks: tracks_ctx.clone(),
-                                start_index: start_idx,
-                            });
-                        }))
-                        .child(render_cover_art(cover.as_deref(), 158.0, cx))
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .truncate()
-                                .child(title),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .truncate()
-                                .child(subtitle),
-                        )
-                        .into_any_element(),
-                );
-            }
-            BrowseItem::Album(album) => {
-                let cover = pick_thumbnail_url(&album.thumbnails, 256)
-                    .and_then(|url| shell.player_store.read(cx).cover_path(url))
-                    .map(std::path::Path::to_path_buf);
-                let id = album.id.clone();
-                let title = album.title.clone();
-                let subtitle = if album.artists.is_empty() {
-                    "Album".to_owned()
-                } else {
-                    album
-                        .artists
-                        .iter()
-                        .map(|a| a.name.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                };
-                cards.push(render_nav_card(
-                    "browse-album",
-                    card_key,
-                    title,
-                    subtitle,
-                    cover.as_deref(),
-                    Route::Album(id),
-                    cx,
-                ));
-            }
-            BrowseItem::Playlist(playlist) => {
-                let cover = pick_thumbnail_url(&playlist.thumbnails, 256)
-                    .and_then(|url| shell.player_store.read(cx).cover_path(url))
-                    .map(std::path::Path::to_path_buf);
-                let id = playlist.id.clone();
-                let title = playlist.title.clone();
-                let subtitle = playlist
-                    .author
-                    .as_ref()
-                    .map(|a| a.name.clone())
-                    .unwrap_or_else(|| "Playlist".to_owned());
-                cards.push(render_nav_card(
-                    "browse-playlist",
-                    card_key,
-                    title,
-                    subtitle,
-                    cover.as_deref(),
-                    Route::Playlist(id),
-                    cx,
-                ));
-            }
-            BrowseItem::Artist(artist) => {
-                let cover = pick_thumbnail_url(&artist.thumbnails, 256)
-                    .and_then(|url| shell.player_store.read(cx).cover_path(url))
-                    .map(std::path::Path::to_path_buf);
-                let id = artist.id.clone();
-                let title = artist.name.clone();
-                let subtitle = artist
-                    .subscribers
-                    .clone()
-                    .unwrap_or_else(|| "Artist".to_owned());
-                cards.push(render_nav_card(
-                    "browse-artist",
-                    card_key,
-                    title,
-                    subtitle,
-                    cover.as_deref(),
-                    Route::Artist(id),
-                    cx,
-                ));
-            }
-        }
-    }
+    let all_tracks = !section.items.is_empty() && section_tracks.len() == section.items.len();
 
     let heading = section.title.clone();
     let subtitle = section.subtitle.clone();
+
+    let body = if all_tracks {
+        // Quick picks / Trending songs: compact 2-column YouTube Music track grid.
+        let current_id = shell
+            .player_store
+            .read(cx)
+            .snapshot
+            .current_track
+            .as_ref()
+            .map(|t| t.id.clone());
+        let rows: Vec<_> = section_tracks
+            .iter()
+            .enumerate()
+            .map(|(idx, track)| {
+                let card_key = section_idx.saturating_mul(1000).saturating_add(idx);
+                let cover = track
+                    .best_thumbnail(120)
+                    .and_then(|t| shell.player_store.read(cx).cover_path(&t.url))
+                    .map(std::path::Path::to_path_buf);
+                let is_playing = current_id.as_ref() == Some(&track.id);
+                let tracks_ctx = section_tracks.clone();
+                let title = track.title.clone();
+                let artists = track.artists_display();
+                let duration = track.duration_display();
+
+                h_flex()
+                    .id(("browse-quick-track", card_key))
+                    .w(px(360.0))
+                    .h(px(58.0))
+                    .px_2()
+                    .gap_3()
+                    .items_center()
+                    .justify_between()
+                    .rounded_md()
+                    .when(is_playing, |el| el.bg(ytm.active))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(ytm.hover))
+                    .on_click(cx.listener(move |this, _, _, _| {
+                        this.dispatch(AppCommand::PlayTracks {
+                            tracks: tracks_ctx.clone(),
+                            start_index: idx,
+                        });
+                    }))
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .gap_3()
+                            .child(render_cover_art(cover.as_deref(), 48.0, cx))
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(if is_playing {
+                                                cx.theme().primary
+                                            } else {
+                                                ytm.text_primary
+                                            })
+                                            .truncate()
+                                            .child(title),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(ytm.text_secondary)
+                                            .truncate()
+                                            .child(artists),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(ytm.text_muted)
+                            .flex_shrink_0()
+                            .child(duration),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
+        h_flex().flex_wrap().gap_x_4().gap_y_1().children(rows)
+    } else {
+        let mut track_cursor = 0usize;
+        let mut cards = Vec::with_capacity(section.items.len());
+        for (item_idx, item) in section.items.iter().enumerate() {
+            let card_key = section_idx.saturating_mul(1000).saturating_add(item_idx);
+            match item {
+                BrowseItem::Track(track) => {
+                    let start_idx = track_cursor;
+                    track_cursor += 1;
+                    let cover = track
+                        .best_thumbnail(256)
+                        .and_then(|t| shell.player_store.read(cx).cover_path(&t.url))
+                        .map(std::path::Path::to_path_buf);
+                    let tracks_ctx = section_tracks.clone();
+                    let title = track.title.clone();
+                    let sub = track.artists_display();
+                    cards.push(
+                        v_flex()
+                            .id(("browse-track", card_key))
+                            .w(px(184.0))
+                            .p_2()
+                            .gap_2()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(ytm.hover))
+                            .on_click(cx.listener(move |this, _, _, _| {
+                                this.dispatch(AppCommand::PlayTracks {
+                                    tracks: tracks_ctx.clone(),
+                                    start_index: start_idx,
+                                });
+                            }))
+                            .child(render_cover_art(cover.as_deref(), 168.0, cx))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(ytm.text_primary)
+                                    .truncate()
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(ytm.text_secondary)
+                                    .truncate()
+                                    .child(sub),
+                            )
+                            .into_any_element(),
+                    );
+                }
+                BrowseItem::Album(album) => {
+                    let cover = pick_thumbnail_url(&album.thumbnails, 256)
+                        .and_then(|url| shell.player_store.read(cx).cover_path(url))
+                        .map(std::path::Path::to_path_buf);
+                    let id = album.id.clone();
+                    let title = album.title.clone();
+                    let sub = if album.artists.is_empty() {
+                        "Album".to_owned()
+                    } else {
+                        album
+                            .artists
+                            .iter()
+                            .map(|a| a.name.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    };
+                    cards.push(render_nav_card(
+                        "browse-album",
+                        card_key,
+                        title,
+                        sub,
+                        cover.as_deref(),
+                        Route::Album(id),
+                        cx,
+                    ));
+                }
+                BrowseItem::Playlist(playlist) => {
+                    let cover = pick_thumbnail_url(&playlist.thumbnails, 256)
+                        .and_then(|url| shell.player_store.read(cx).cover_path(url))
+                        .map(std::path::Path::to_path_buf);
+                    let id = playlist.id.clone();
+                    let title = playlist.title.clone();
+                    let sub = playlist
+                        .author
+                        .as_ref()
+                        .map(|a| a.name.clone())
+                        .unwrap_or_else(|| "Playlist".to_owned());
+                    cards.push(render_nav_card(
+                        "browse-playlist",
+                        card_key,
+                        title,
+                        sub,
+                        cover.as_deref(),
+                        Route::Playlist(id),
+                        cx,
+                    ));
+                }
+                BrowseItem::Artist(artist) => {
+                    let cover = pick_thumbnail_url(&artist.thumbnails, 256)
+                        .and_then(|url| shell.player_store.read(cx).cover_path(url))
+                        .map(std::path::Path::to_path_buf);
+                    let id = artist.id.clone();
+                    let title = artist.name.clone();
+                    let sub = artist
+                        .subscribers
+                        .clone()
+                        .unwrap_or_else(|| "Artist".to_owned());
+                    cards.push(render_artist_card(
+                        "browse-artist",
+                        card_key,
+                        title,
+                        sub,
+                        cover.as_deref(),
+                        Route::Artist(id),
+                        cx,
+                    ));
+                }
+            }
+        }
+        h_flex().flex_wrap().gap_4().children(cards)
+    };
+
     v_flex()
         .flex_shrink_0()
-        .gap_3()
+        .gap_4()
         .child(
             v_flex()
                 .gap_1()
-                .child(
-                    div()
-                        .text_lg()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(heading),
-                )
                 .when_some(subtitle, |col, sub| {
                     col.child(
                         div()
                             .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(sub),
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ytm.text_muted)
+                            .child(sub.to_uppercase()),
                     )
-                }),
+                })
+                .child(
+                    div()
+                        .text_2xl()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(ytm.text_primary)
+                        .child(heading),
+                ),
         )
-        .child(h_flex().flex_wrap().gap_3().children(cards))
+        .child(body)
         .into_any_element()
 }
 
-/// Renders a clickable catalog card (album, playlist, or artist) navigating to `route`.
+/// Renders a borderless YouTube Music media card (album or playlist) navigating to `route`.
 pub fn render_nav_card(
     id_prefix: &'static str,
     key: usize,
@@ -510,32 +651,77 @@ pub fn render_nav_card(
     route: Route,
     cx: &mut Context<AppShell>,
 ) -> AnyElement {
+    let ytm = ytm_palette(cx.theme());
     v_flex()
         .id((id_prefix, key))
         .w(px(184.0))
-        .p_3()
+        .p_2()
         .gap_2()
-        .rounded_lg()
-        .bg(cx.theme().sidebar)
-        .border_1()
-        .border_color(cx.theme().border)
+        .rounded_md()
         .cursor_pointer()
-        .hover(|s| s.border_color(cx.theme().primary))
+        .hover(move |s| s.bg(ytm.hover))
         .on_click(cx.listener(move |this, _, _, cx| {
             this.navigate(route.clone(), cx);
         }))
-        .child(render_cover_art(cover, 158.0, cx))
+        .child(render_cover_art(cover, 168.0, cx))
         .child(
             div()
                 .text_sm()
                 .font_weight(FontWeight::SEMIBOLD)
+                .text_color(ytm.text_primary)
                 .truncate()
                 .child(title),
         )
         .child(
             div()
                 .text_xs()
-                .text_color(cx.theme().muted_foreground)
+                .text_color(ytm.text_secondary)
+                .truncate()
+                .child(subtitle),
+        )
+        .into_any_element()
+}
+
+/// Renders a circular YouTube Music artist card with centered name and subscriber count.
+pub fn render_artist_card(
+    id_prefix: &'static str,
+    key: usize,
+    name: String,
+    subtitle: String,
+    cover: Option<&Path>,
+    route: Route,
+    cx: &mut Context<AppShell>,
+) -> AnyElement {
+    let ytm = ytm_palette(cx.theme());
+    v_flex()
+        .id((id_prefix, key))
+        .w(px(184.0))
+        .p_2()
+        .gap_2()
+        .items_center()
+        .rounded_md()
+        .cursor_pointer()
+        .hover(move |s| s.bg(ytm.hover))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.navigate(route.clone(), cx);
+        }))
+        .child(render_circle_cover_art(cover, 160.0, cx))
+        .child(
+            div()
+                .w_full()
+                .text_center()
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(ytm.text_primary)
+                .truncate()
+                .child(name),
+        )
+        .child(
+            div()
+                .w_full()
+                .text_center()
+                .text_xs()
+                .text_color(ytm.text_secondary)
                 .truncate()
                 .child(subtitle),
         )

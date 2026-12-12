@@ -1,8 +1,6 @@
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::Input;
-use gpui_kit::component::{
-    ActiveTheme as _, IconName, Selectable as _, Sizable as _, h_flex, v_flex,
-};
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
@@ -13,10 +11,12 @@ use pear_core::{AppCommand, SearchFilter, SearchResults};
 use crate::app::AppShell;
 use crate::data::LoadState;
 use crate::router::Route;
+use crate::theme::ytm_palette;
 use crate::ui::track_list;
 
-/// Search screen with live GPUI text input, autocomplete suggestions, category filters, and results.
+/// Search screen with YouTube Music style input, filter chips, Top Result card, and continuations.
 pub fn render_search(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoElement {
+    let ytm = ytm_palette(cx.theme());
     let (active_filter, search_query, search_suggestions, search_results) = {
         let catalog = shell.catalog_store.read(cx);
         (
@@ -32,14 +32,9 @@ pub fn render_search(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoE
         .flex_1()
         .min_h_0()
         .overflow_y_scroll()
-        .p_6()
-        .gap_5()
-        .child(
-            div()
-                .text_2xl()
-                .font_weight(FontWeight::BOLD)
-                .child("Search"),
-        )
+        .px_8()
+        .py_6()
+        .gap_6()
         .child(
             h_flex()
                 .w_full()
@@ -48,15 +43,25 @@ pub fn render_search(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoE
                 .gap_2()
                 .child(div().flex_1().min_w_0().child(Input::new(&shell.search_input)))
                 .child(
-                    Button::new("search-submit")
-                        .outline()
-                        .small()
-                        .icon(IconName::Search)
-                        .label("Search")
+                    div()
+                        .id("search-submit")
+                        .h(px(34.0))
+                        .px_4()
+                        .rounded_full()
+                        .bg(ytm.pill_bg)
+                        .text_color(ytm.pill_fg)
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .cursor_pointer()
                         .on_click(cx.listener(|this, _, _, cx| {
                             let query = this.search_input.read(cx).value().to_string();
                             this.submit_search(query, cx);
-                        })),
+                        }))
+                        .child(Icon::new(IconName::Search).size_3())
+                        .child("Search"),
                 ),
         )
         .when(!search_suggestions.is_empty(), |col| {
@@ -66,17 +71,19 @@ pub fn render_search(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoE
                 .enumerate()
                 .map(|(idx, suggestion)| {
                     let text = suggestion.clone();
-                    Button::new(("search-suggest", idx))
-                        .outline()
-                        .xsmall()
-                        .label(text.clone())
-                        .on_click(cx.listener(move |this, _, window, cx| {
+                    track_list::render_ytm_chip(
+                        ("search-suggest", idx),
+                        text.clone(),
+                        false,
+                        move |this, window, cx| {
                             let selected_query = text.clone();
                             this.search_input.update(cx, |input, cx| {
                                 input.set_value(selected_query.clone(), window, cx);
                             });
                             this.submit_search(selected_query, cx);
-                        }))
+                        },
+                        cx,
+                    )
                 })
                 .collect();
 
@@ -88,41 +95,37 @@ pub fn render_search(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoE
                 .gap_2()
                 .children(SearchFilter::all().iter().copied().enumerate().map(|(idx, filter)| {
                     let selected = active_filter == filter;
-                    Button::new(("search-filter", idx))
-                        .outline()
-                        .small()
-                        .label(filter.label())
-                        .selected(selected)
-                        .toggled(selected)
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                    track_list::render_ytm_chip(
+                        ("search-filter", idx),
+                        filter.label(),
+                        selected,
+                        move |this, _, cx| {
                             this.set_search_filter(filter, cx);
-                        }))
+                        },
+                        cx,
+                    )
                 })),
         )
         .child(match &search_results {
             LoadState::Idle => v_flex()
                 .p_6()
                 .rounded_lg()
-                .bg(cx.theme().sidebar)
-                .border_1()
-                .border_color(cx.theme().border)
+                .bg(ytm.surface)
                 .child(
                     div()
                         .text_sm()
-                        .text_color(cx.theme().muted_foreground)
+                        .text_color(ytm.text_secondary)
                         .child("Type a query above and press Enter to search YouTube Music."),
                 )
                 .into_any_element(),
             LoadState::Loading => v_flex()
                 .p_6()
                 .rounded_lg()
-                .bg(cx.theme().sidebar)
-                .border_1()
-                .border_color(cx.theme().border)
+                .bg(ytm.surface)
                 .child(
                     div()
                         .text_sm()
-                        .text_color(cx.theme().muted_foreground)
+                        .text_color(ytm.text_secondary)
                         .child(format!("Searching for \"{search_query}\"...")),
                 )
                 .into_any_element(),
@@ -130,19 +133,18 @@ pub fn render_search(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoE
                 .p_6()
                 .gap_3()
                 .rounded_lg()
-                .bg(cx.theme().sidebar)
-                .border_1()
-                .border_color(cx.theme().border)
+                .bg(ytm.surface)
                 .child(
                     div()
                         .text_sm()
                         .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(ytm.text_primary)
                         .child("Search failed"),
                 )
                 .child(
                     div()
                         .text_xs()
-                        .text_color(cx.theme().muted_foreground)
+                        .text_color(ytm.text_secondary)
                         .child(err.clone()),
                 )
                 .child(
@@ -167,17 +169,16 @@ fn render_search_results(
     results: &SearchResults,
     cx: &mut Context<AppShell>,
 ) -> AnyElement {
+    let ytm = ytm_palette(cx.theme());
     if results.is_empty() {
         return v_flex()
             .p_6()
             .rounded_lg()
-            .bg(cx.theme().sidebar)
-            .border_1()
-            .border_color(cx.theme().border)
+            .bg(ytm.surface)
             .child(
                 div()
                     .text_sm()
-                    .text_color(cx.theme().muted_foreground)
+                    .text_color(ytm.text_secondary)
                     .child(format!("No results found for \"{}\".", results.query)),
             )
             .into_any_element();
@@ -190,9 +191,115 @@ fn render_search_results(
         .current_track
         .as_ref()
         .map(|t| t.id.clone());
+    let has_more = results.continuation.is_some();
 
     v_flex()
-        .gap_6()
+        .gap_8()
+        // YouTube Music Top Result spotlight card when a primary song match exists.
+        .when_some(results.tracks.first().cloned(), |col, top_track| {
+            let cover = top_track
+                .best_thumbnail(256)
+                .and_then(|t| shell.player_store.read(cx).cover_path(&t.url))
+                .map(std::path::Path::to_path_buf);
+            let title = top_track.title.clone();
+            let subtitle = format!(
+                "Song - {} - {}",
+                top_track.artists_display(),
+                top_track.duration_display()
+            );
+            let play_track = top_track.clone();
+            let radio_track = top_track;
+
+            col.child(
+                v_flex()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_xl()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(ytm.text_primary)
+                            .child("Top result"),
+                    )
+                    .child(
+                        h_flex()
+                            .max_w(px(640.0))
+                            .p_4()
+                            .gap_4()
+                            .items_center()
+                            .rounded_lg()
+                            .bg(ytm.surface)
+                            .child(track_list::render_cover_art(cover.as_deref(), 88.0, cx))
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_lg()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(ytm.text_primary)
+                                            .truncate()
+                                            .child(title),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(ytm.text_secondary)
+                                            .truncate()
+                                            .child(subtitle),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .pt_1()
+                                            .child(
+                                                h_flex()
+                                                    .id("search-top-play")
+                                                    .h(px(32.0))
+                                                    .px_4()
+                                                    .gap_2()
+                                                    .items_center()
+                                                    .rounded_full()
+                                                    .bg(ytm.pill_bg)
+                                                    .text_color(ytm.pill_fg)
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(move |this, _, _, _| {
+                                                        this.dispatch(AppCommand::PlayTrack(
+                                                            play_track.clone(),
+                                                        ));
+                                                    }))
+                                                    .child(Icon::new(IconName::Play).size_3())
+                                                    .child("Play"),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .id("search-top-radio")
+                                                    .h(px(32.0))
+                                                    .px_4()
+                                                    .items_center()
+                                                    .rounded_full()
+                                                    .border_1()
+                                                    .border_color(ytm.search_border)
+                                                    .text_color(ytm.text_primary)
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .cursor_pointer()
+                                                    .hover(move |s| s.bg(ytm.hover))
+                                                    .on_click(cx.listener(move |this, _, _, _| {
+                                                        this.dispatch(AppCommand::StartRadio(
+                                                            radio_track.clone(),
+                                                        ));
+                                                    }))
+                                                    .child("Radio"),
+                                            ),
+                                    ),
+                            ),
+                    ),
+            )
+        })
         .when(!results.tracks.is_empty(), |col| {
             let rows: Vec<_> = results
                 .tracks
@@ -229,14 +336,15 @@ fn render_search_results(
 
             col.child(
                 v_flex()
-                    .gap_2()
+                    .gap_3()
                     .child(
                         div()
-                            .text_lg()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Songs & Videos"),
+                            .text_xl()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(ytm.text_primary)
+                            .child("Songs"),
                     )
-                    .child(v_flex().gap_1().children(rows)),
+                    .child(v_flex().children(rows)),
             )
         })
         .when(!results.albums.is_empty(), |col| {
@@ -275,11 +383,12 @@ fn render_search_results(
                     .gap_3()
                     .child(
                         div()
-                            .text_lg()
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_xl()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(ytm.text_primary)
                             .child("Albums"),
                     )
-                    .child(h_flex().flex_wrap().gap_3().children(cards)),
+                    .child(h_flex().flex_wrap().gap_4().children(cards)),
             )
         })
         .when(!results.playlists.is_empty(), |col| {
@@ -313,11 +422,12 @@ fn render_search_results(
                     .gap_3()
                     .child(
                         div()
-                            .text_lg()
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_xl()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(ytm.text_primary)
                             .child("Playlists"),
                     )
-                    .child(h_flex().flex_wrap().gap_3().children(cards)),
+                    .child(h_flex().flex_wrap().gap_4().children(cards)),
             )
         })
         .when(!results.artists.is_empty(), |col| {
@@ -333,7 +443,7 @@ fn render_search_results(
                         .subscribers
                         .clone()
                         .unwrap_or_else(|| "Artist".to_owned());
-                    track_list::render_nav_card(
+                    track_list::render_artist_card(
                         "search-artist-card",
                         idx,
                         artist.name.clone(),
@@ -350,11 +460,37 @@ fn render_search_results(
                     .gap_3()
                     .child(
                         div()
-                            .text_lg()
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_xl()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(ytm.text_primary)
                             .child("Artists"),
                     )
-                    .child(h_flex().flex_wrap().gap_3().children(cards)),
+                    .child(h_flex().flex_wrap().gap_4().children(cards)),
+            )
+        })
+        .when(has_more, |col| {
+            col.child(
+                h_flex().justify_center().pt_2().child(
+                    div()
+                        .id("search-load-more")
+                        .h(px(36.0))
+                        .px_5()
+                        .rounded_full()
+                        .bg(ytm.chip_bg)
+                        .text_color(ytm.text_primary)
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .flex()
+                        .items_center()
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(ytm.chip_hover))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.catalog_store.update(cx, |catalog, cx| {
+                                catalog.load_search_more(cx);
+                            });
+                        }))
+                        .child("Load more"),
+                ),
             )
         })
         .into_any_element()
